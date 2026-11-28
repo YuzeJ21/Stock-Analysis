@@ -3,7 +3,7 @@
 Reviewed November 28, 2026. The product remains an advanced local research beta.
 This stage closes a reproduced test-runtime failure before further feature work.
 
-## Current evidence
+## Historical failure evidence
 
 PR126 revision `db414bb1` passed 175 SAP/FX checks, all 109 research-journey
 checks with six mandatory cases, and 115 release regressions. Its
@@ -79,20 +79,52 @@ The cross-industry browser, observation-boundary and full release-documentation
 checks now run in early CI. That expanded job has a 30-minute execution budget;
 the full engineering job retains its 90-minute budget and all later checks.
 Focused publication, documentation, store and workflow integration passed
-171 checks with one existing warning. Exact-head full CI remains required.
+171 checks with one existing warning. Exact-head full CI was still required
+at that intermediate revision; the completed result is recorded below.
 
 The corrected store/tools/workflow integration passed 99 checks; the broader
 store, numeric-proof, UI, auth and workflow run passed 160 checks, each with one
 existing dateutil warning. A local browser attempt stopped at the sandbox
 localhost-bind restriction before launch; no browser pass is inferred from it.
-Current-revision declared-runtime desktop/phone,
-strict journey, full engineering and subsequent smoke/render checks must be
-inspected before this release stage is closed. No new full-suite pass is claimed
-until that result exists. Canonical data/output/asset bytes remain protected.
+The completed declared-runtime CI below supersedes that local environment
+limitation for the named release revision. Canonical data/output/asset bytes
+remain protected.
+
+## Verified release revision
+
+Inspected November 28, 2026. The consolidated release candidate
+`81b150b42cb4d424810d3e6f9f874532c9a5a5c8` has tree
+`5001def4da0373deaf489aae53fd7107fc70e69e`, identical to local revision
+`5f473b55e90bec9e52398926d3ddc28895edaadd`.
+[Run 46102535430](https://github.com/YuzeJ21/Stock-Analysis/actions/runs/46102535430)
+completed successfully in all three jobs:
+
+| Gate | Observed result |
+| --- | --- |
+| Full suite | 10,766 passed, three skipped, four existing warnings; 4,560.03 seconds |
+| Desktop/phone research journey | 109 passed; all six mandatory cases passed |
+| SAP source, price and historical FX review | 175 passed |
+| Expanded release regressions | 221 passed |
+| Dashboard startup | Import and isolated-server health checks passed |
+| Personal Research render | Research Desk, Discover, Company Workbench, Monitor, Research Data Health and Research Proof History passed |
+| Public wording, committed-range hygiene and whitespace | All passed |
+
+The ECB workflow was skipped; no source acquisition was needed. The protected
+data/output/asset comparison retained all 137 baseline manifest entries.
+The earlier failed runs remain historical failures rather than being relabelled
+as successes. These results establish engineering closure for the exact revision
+above, not a later commit, a default-branch merge or operated-pilot readiness.
+
+The separate documentation handoff updates this status and the next goal without
+changing the verified product, tests, dependencies or workflows. It is checked
+with the documentation suite, wording, hygiene and whitespace gates. It does not
+claim a new full-suite result. Independent human engineering review is absent;
+integration and any deployment remain separate owner decisions.
 
 ## Next stages
 
-1. Close exact-revision release verification before changing financial behavior.
+1. Review and integrate the verified release candidate. Do not repeat its
+   completed engineering program without changed bytes or a new regression.
 2. Review remaining vendor issuer identity, security continuity, price adjustment
    and accounting comparability requirements. A later ordinary-share FX review
    does not establish an approved ADS/ADR valuation method or historical availability.
@@ -101,4 +133,5 @@ until that result exists. Canonical data/output/asset bytes remain protected.
 4. Complete actual independent researcher sessions and later returns. Existing
    protocols and automated checks cannot substitute for those operating outcomes.
 
-[Execution prompt](goals/MONITOR_RELEASE_RELIABILITY_GOAL.md).
+[Completed repair prompt](goals/MONITOR_RELEASE_RELIABILITY_GOAL.md) ·
+[Next execution prompt](goals/OPERATED_RESEARCH_PILOT_GOAL.md).
