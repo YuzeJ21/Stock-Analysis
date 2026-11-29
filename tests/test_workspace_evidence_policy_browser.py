@@ -58,6 +58,11 @@ def test_retained_owner_trial_replays_returns_and_enforces_revocation(
             _absent(page, expect, note, foreign_note, 'Unapproved retained research marker.')
             _settle(page, width)
 
+        page.goto(address + _workbench(approved['snapshot_id'], section='notes')
+            + '&research_baseline=' + unapproved['snapshot_id'])
+        expect(page.get_by_text('Approved saved research is unavailable.', exact=False)).to_be_visible()
+        _absent(page, expect, note, 'Unapproved retained research marker.')
+
         policy['grants'][0]['expires_at'] = '2000-01-01T00:00:00Z'
         _write_json(config_file, config)
         page.goto(address + _workbench(approved['snapshot_id'], section='notes'))
@@ -74,6 +79,7 @@ def test_retained_owner_trial_replays_returns_and_enforces_revocation(
         expect(page.get_by_text('Approved saved research is unavailable.', exact=False)).to_be_visible()
         _absent(page, expect, note)
         page.goto(address + _monitor(approved['snapshot_id']))
+        expect(page.get_by_role('heading', name='Monitor', exact=True)).to_be_visible()
         expect(page.get_by_role('button', name='Reopen exact saved research', exact=True)).to_have_count(0)
         _absent(page, expect, note, foreign_note, 'Unapproved retained research marker.')
         _settle(page, width)
