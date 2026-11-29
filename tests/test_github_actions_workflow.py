@@ -8,6 +8,30 @@ import yaml
 WORKFLOW_PATH = Path(".github/workflows/commercial-research-beta.yml")
 
 
+def test_public_demo_has_a_focused_read_only_pull_request_gate():
+    path = Path(".github/workflows/public-demo.yml")
+    assert path.is_file(), "offline public demo workflow is missing"
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"pull_request"}
+    assert set(workflow["on"]["pull_request"]["paths"]) >= {
+        str(path),
+        "scripts/build_amd_demo.py",
+        "scripts/build_company_demo.py",
+        "scripts/company_demo_interactions.js",
+        "tests/test_company_public_demo.py",
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    job, = workflow["jobs"].values()
+    assert "continue-on-error" not in job
+    checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+    assert checkout["with"]["persist-credentials"] == "false"
+    commands = [step["run"] for step in job["steps"] if "run" in step]
+    assert any("STOCK_RESEARCH_BROWSER_EXECUTABLE" in command for command in commands)
+    assert any("tests/test_company_public_demo.py" in command for command in commands)
+    assert not any("make test" in command for command in commands)
+
+
 def test_commercial_research_beta_workflow_is_minimal_pr_only_gate():
     assert WORKFLOW_PATH.exists(), "commercial research beta PR workflow is missing"
     source = WORKFLOW_PATH.read_text(encoding="utf-8")

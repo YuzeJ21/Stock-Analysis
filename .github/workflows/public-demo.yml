@@ -1,0 +1,65 @@
+name: Public Demo Browser Verification
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/public-demo.yml
+      - pyproject.toml
+      - scripts/build_amd_demo.py
+      - scripts/build_company_demo.py
+      - scripts/company_demo_interactions.js
+      - src/no_write_artifact_guard.py
+      - src/public_performance_gate.py
+      - tests/test_company_public_demo.py
+      - tests/test_github_actions_workflow.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-demo-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  offline-demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Check out pull request revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install declared development dependencies
+        run: python3 -m pip install -e '.[dev]'
+      - name: Install Playwright Chromium
+        run: python3 -m playwright install --with-deps chromium
+      - name: Select installed Playwright Chromium
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as runtime:
+              browser = Path(runtime.chromium.executable_path).resolve()
+          if not browser.is_file() or not os.access(browser, os.X_OK):
+              raise RuntimeError('Installed Playwright Chromium is unavailable')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as handle:
+              handle.write(f'STOCK_RESEARCH_BROWSER_EXECUTABLE={browser}\n')
+          PY
+      - name: Verify offline filing evidence and fictional Monitor
+        run: >-
+          python3 -B -m src.no_write_artifact_guard --project-root . --
+          python3 -m pytest -q -p no:cacheprovider --tb=short
+          tests/test_company_public_demo.py
+          tests/test_github_actions_workflow.py
+          tests/test_public_v1_release_docs.py
+      - name: Check public wording
+        run: make public-wording-check
