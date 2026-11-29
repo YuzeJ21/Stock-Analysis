@@ -43,6 +43,10 @@ def retain_saved_tool_inputs(state,profile_scope,ticker,*,identity_scope=None):
 def load_workbench_observations(ticker, state, *, refresh_financials=False, refresh_prices=False,
                                 exact_quarter_requested=False, expected_cik=None, user_agent=None):
     """Only explicit actions reach transport; ordinary section reruns reuse attempts."""
+    from src.workspace_authorization import selected_workspace_session
+    from src.workspace_evidence_policy import require_new_evidence_allowed
+
+    require_new_evidence_allowed(selected_workspace_session())
     user_agent=user_agent if user_agent is not None else os.getenv('SEC_USER_AGENT')
     reason=_mode_reason('research')
     if reason:
@@ -69,7 +73,7 @@ def _separate_saved_link(ticker):
     return '<p><a href="'+escape(url,quote=True)+'" target="_self">Open the saved research workspace</a></p>'
 
 
-def render_saved_company_replay(st, snapshot, *, baseline=None):
+def render_saved_company_replay(st, snapshot, *, baseline=None, retained_only=False):
     """Render a validated historical context without consulting current observations."""
     from src.online_research_tools_ui import (
         _business_trend, _forward_decision, _scenario, _scenario_key, _scenario_result,
@@ -111,8 +115,9 @@ def render_saved_company_replay(st, snapshot, *, baseline=None):
                          label_visibility='collapsed', key=nav_key, on_change=select_section)
             current_url = '?' + urlencode(dict(mode='research', page='company-workbench',
                                                 ticker=ticker, online='1', section=selected))
-            st.markdown(f'<p><a href="{escape(current_url, quote=True)}" target="_self">Open current research</a></p>',
-                        unsafe_allow_html=True)
+            if not retained_only:
+                st.markdown(f'<p><a href="{escape(current_url, quote=True)}" target="_self">Open current research</a></p>',
+                            unsafe_allow_html=True)
         with content, st.container(key='company-section-body'):
             st.markdown(f'<div id="company-research-sections" data-company-section="{selected}"></div>',
                         unsafe_allow_html=True)
@@ -139,19 +144,21 @@ def render_saved_company_replay(st, snapshot, *, baseline=None):
                         st.markdown(basis, unsafe_allow_html=True)
                     from src.sap_fx_review_ui import render_sap_fx_review
 
-                    render_sap_fx_review(st, context)
+                    if not retained_only:
+                        render_sap_fx_review(st, context)
                     if context.get('scenario'):
                         with st.expander('Saved Scenario Lab result', expanded=False):
                             _scenario_result(st, context['scenario'])
-                    st.caption('Scenario Lab drafts use the saved annual revenue basis. Edits are separate from the saved result.')
-                    _scenario(st, context, _scenario_key(profile, ticker, cik))
+                    if not retained_only:
+                        st.caption('Scenario Lab drafts use the saved annual revenue basis. Edits are separate from the saved result.')
+                        _scenario(st, context, _scenario_key(profile, ticker, cik))
                 if selected == 'notes':
                     from src.company_research_notes import saved_company_notes_scope
 
                     thesis = (context.get('notes_summary') or {}).get('current_thesis')
                     if thesis:
                         st.text(thesis)
-                    if saved_company_notes_scope(ticker, profile, sec_cik=cik) is not None:
+                    if not retained_only and saved_company_notes_scope(ticker, profile, sec_cik=cik) is not None:
                         notes_url = '?' + urlencode(dict(mode='research', page='company-workbench',
                                                         ticker=ticker, section='notes', notes_cik=cik))
                         st.markdown(f'<p><a href="{escape(notes_url, quote=True)}" target="_self">Open issuer notes</a></p>',
@@ -166,7 +173,8 @@ def render_saved_company_replay(st, snapshot, *, baseline=None):
                             st.markdown(security, unsafe_allow_html=True)
                         from src.sap_fx_review_ui import render_sap_fx_review
 
-                        render_sap_fx_review(st, context)
+                        if not retained_only:
+                            render_sap_fx_review(st, context)
                     st.json(context.get('source_receipts') or [], expanded=False)
                 if selected == 'notes' or baseline is not None:
                     render_saved_online_snapshot(st, snapshot, baseline=baseline)

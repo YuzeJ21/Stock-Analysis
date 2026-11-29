@@ -15,6 +15,7 @@ from src.hosted_access_control import (
     WorkspaceRole, evaluate_workspace_access, WorkspaceAccessRequest,
 )
 from src.workspace_audit import AuditUnavailable, append_workspace_audit
+from src.workspace_evidence_policy import RetainedEvidenceGrant, parse_retained_evidence_policy
 
 CONFIG_ENV = 'STOCK_RESEARCH_WORKSPACE_CONFIG'
 WORKSPACE_ENV = 'STOCK_RESEARCH_WORKSPACE_ID'
@@ -33,6 +34,7 @@ class WorkspaceSession:
     profile_key: str
     storage_root: Path
     principal_id: str
+    retained_evidence: tuple[RetainedEvidenceGrant, ...] | None = None
 
 
 def protected_workspace_mode():
@@ -70,7 +72,7 @@ def _configuration():
                 raise ValueError('Invalid membership file')
             config = json.loads(stream.read(1024 * 1024 + 1), object_pairs_hook=_unique_object)
         if (set(config) != {'schema_version', 'issuer', 'audience', 'storage_root', 'workspaces'}
-                or config['schema_version'] != 'research-workspace-access-v1'
+                or config['schema_version'] not in {'research-workspace-access-v1', 'research-workspace-access-v2'}
                 or not _identifier(config['issuer'], 512) or not config['issuer'].startswith('https://')
                 or not _identifier(config['audience'], 512)):
             raise ValueError('Invalid membership schema')
@@ -81,12 +83,15 @@ def _configuration():
         if not isinstance(workspaces, dict) or not 0 < len(workspaces) <= 100:
             raise ValueError('Invalid workspace registry')
         profiles = set()
+        retained_only = config['schema_version'] == 'research-workspace-access-v2'
         for workspace_id, workspace in workspaces.items():
             if (not _identifier(workspace_id) or not isinstance(workspace, dict)
-                    or set(workspace) != {'profile_key', 'members'}
+                    or set(workspace) != ({'profile_key', 'members', 'evidence_policy'} if retained_only else {'profile_key', 'members'})
                     or not _identifier(workspace['profile_key']) or workspace['profile_key'] in profiles
                     or not isinstance(workspace['members'], list) or len(workspace['members']) > 1000):
                 raise ValueError('Invalid or aliased workspace')
+            if retained_only:
+                parse_retained_evidence_policy(workspace['evidence_policy'])
             profiles.add(workspace['profile_key'])
             subjects = set()
             for member in workspace['members']:
@@ -169,6 +174,11 @@ def _session(profile_key=None, action=WorkspaceAction.READ,
             WorkspaceAccessRequest(request_id, selected, action, resource))
         if not decision.allowed:
             raise WorkspaceAccessDenied(decision.reason_code)
+        if 'evidence_policy' in workspace:
+            if action != WorkspaceAction.READ:
+                raise WorkspaceAccessDenied('evidence_read_only')
+            if resource != WorkspaceResource.SAVED_WORKSPACE_STATE:
+                raise WorkspaceAccessDenied('evidence_scope_unapproved')
     except WorkspaceAccessDenied as denied:
         if audit:
             _record_access(principal_id=principal_id, workspace_id=selected, action=action,
@@ -177,7 +187,8 @@ def _session(profile_key=None, action=WorkspaceAction.READ,
     if audit:
         _record_access(principal_id=principal_id, workspace_id=selected, action=action,
             resource=resource, request_id=request_id)
-    return WorkspaceSession(selected, workspace['profile_key'], root, principal_id)
+    policy = parse_retained_evidence_policy(workspace['evidence_policy']) if 'evidence_policy' in workspace else None
+    return WorkspaceSession(selected, workspace['profile_key'], root, principal_id, policy)
 
 
 def selected_workspace_session():

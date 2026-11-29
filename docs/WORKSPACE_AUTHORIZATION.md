@@ -34,6 +34,46 @@ Profiles must be unique across the workspace registry. The adapter binds private
 
 ## Reads and writes
 
+### Retained evidence trial
+
+For an owner-only trial over approved saved observations, use
+`research-workspace-access-v2` as the registry `schema_version`. Every workspace
+must add `evidence_policy` with `mode` equal to `retained_only` and a `grants`
+list. The same canonical server-owned registry, identity, membership, profile
+and audit checks apply. Version one continues to select the local research
+workflow.
+
+An empty list is valid and opens an empty trial. Each grant has exactly
+`snapshot_id`, `ticker`, `sec_cik`, `review_ref`, `expires_at` and
+`approved_uses`. The uses must contain `retain`, `display` and `replay` once
+each. Supply a real permission review reference and an explicit UTC expiry.
+The snapshot ID binds the complete normalized context, including every retained
+source field, receipt, assumption and note. Approval must cover that whole
+artifact. The policy permits at most 100 unique grants per workspace.
+
+An empty trial uses the following workspace extension.
+
+```json
+{"evidence_policy": {"mode": "retained_only", "grants": []}}
+```
+
+The retained routes offer approved observations and exact Workbench/Monitor
+replay. Current research acquisition, snapshot writes, live notes and SEC review
+records, authoring, exports and new scenario calculations are held in this mode.
+All mutation actions are denied even for an editor or owner. Unknown or
+foreign snapshot IDs are held before research-file reads. Expiry and membership
+are rechecked after a context read, and policy changes clear retained session
+state on the next page run. An unapproved file is excluded from the index.
+
+These grants record an operator decision about exact retained artifacts. Source
+permission evidence and permission scope must be supplied for the actual trial.
+Expiry holds access while files remain subject to the operator's retention and
+deletion procedure. Earlier content already delivered to a browser follows the
+existing session boundary. The trial's complete goal and acceptance criteria
+are in [the retained evidence goal](goals/OWNER_RETAINED_EVIDENCE_GOAL.md).
+
+### Local research workspace
+
 The existing policy governs viewer, editor and owner actions. Viewers can read their workspace research. Editors and owners can append research records and snapshots and update exact-pair review decisions. Notes remain append-only. Protected record paths must match the configured root, selected profile, issuer and ticker. The guards run before filesystem reads, locks and writes, including direct store calls and confirmation of a previously rendered authoring preview.
 
 Membership is read again for every operation. Downgrade or revocation therefore applies to a stale save action and to the next page load. Identity changes clear the app's retained research state. Already delivered content cannot be recalled from a browser. Export through Streamlit's prebuilt download artifacts is held in protected mode pending an authorized delivery endpoint. Source permissions continue to govern data independently of workspace role.

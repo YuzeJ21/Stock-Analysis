@@ -4,6 +4,9 @@ Continue Stock Research Command Center from the consolidated release candidate
 in [PR #129](https://github.com/YuzeJ21/Stock-Analysis/pull/129), targeting `main`.
 Use its current head and completed check results as the release record. It includes
 the previously verified beta, AMD filing access and saved-note recovery changes.
+That release passed 10,832 tests with three skips, dashboard startup and all six
+research-route renders. Integration awaits explicit owner approval. The next
+software slice is [retained evidence trial controls](OWNER_RETAINED_EVIDENCE_GOAL.md).
 Verify an owner-only hosted trial when its environment and source scope are supplied. External
 participant feedback is deferred by the owner as of November 29, 2026. Completion
 requires observed workflow and operating checks in the intended environment.
@@ -41,7 +44,7 @@ measured on the chosen host.
 | Membership | An absolute canonical server-owned registry, with group/other writes prohibited. Bind the selected workspace to one unique profile and the owner's verified subject. Replace registry changes atomically. Use owner-controlled test identities for viewer, foreign-scope and revocation checks. |
 | Private research | A persistent canonical storage root outside the repository, owned by the service account. Keep saved snapshots, notes, SEC receipts and decisions under that root. Precreate private ancestors and validate save/reopen across process restart. |
 | Audit | A separate canonical SQLite path outside Git and the research root. Its immediate directory must be service-owned `0700` and files `0600`. Retain the database and any sidecars together using a consistent backup procedure. Verify unavailable audit storage denies access and restoration preserves earlier events. |
-| Sources | An explicit list of sources and fields with approved acquisition, display, retention and replay uses. Choose approved retained evidence or approved live paths. The current personal acquisition path and commercial-mode hold do not implement a configurable hosted source allowlist. Inspect the actual path and implement a bounded enforcement change if the approved scope requires it. Keep exports held pending an authorized delivery endpoint. |
+| Sources | For the first trial, use the version-two retained-only workspace registry. Supply exact approved snapshot IDs, ticker/CIK scope, permission review references, UTC expiry and explicit retention/display/replay uses. Approval covers every field of the complete retained context. Live acquisition and field-level redaction require separate approved scope and implementation. |
 | Operations | A named owner, retention/deletion dates, private backup destination, restore procedure, health/error alerts, access shutdown and rollback command. Test recovery against a copied store and record actual duration and outcome. |
 
 The identity setup follows Streamlit's OIDC configuration. Its identity cookie
@@ -60,6 +63,9 @@ STOCK_RESEARCH_WORKSPACE_AUDIT_DB=/absolute/private/audit/access.sqlite3
 ```
 
 The registry supplies `storage_root`, issuer, audience, profile and membership.
+Use `research-workspace-access-v2` with an explicit `evidence_policy` in every
+workspace. An empty grant list holds all research. Configure grants only from
+actual permission review. [Registry fields and trial behavior](../WORKSPACE_AUTHORIZATION.md#retained-evidence-trial)
 Start the pinned release with the existing `make dashboard` entry point behind
 the approved ingress. Configure its bind address and port for that host. Keep
 source permissions and the allowlist decision explicit before starting research.
@@ -69,10 +75,10 @@ source permissions and the allowlist decision explicit before starting research.
 > Configure the integrated Stock Analysis release on the approved single-instance
 > host for one owner-only protected workspace. Use the supplied HTTPS URL, OIDC
 > client, canonical persistent research and audit paths, verified owner subject,
-> operating owner and source/field permissions. Verify an enforceable source path
-> for the approved acquisition, display, retention and replay scope. Reuse existing
+> operating owner and permission-reviewed retained artifacts. Configure the
+> version-two registry with exact context grants and expiry. Reuse existing
 > authorization, notes, snapshots and audit controls. Run sign-in/expiry,
-> viewer/foreign-scope/revocation, note save/reopen after restart, exact Monitor
+> viewer/foreign-scope/revocation, approved replay after restart, exact Monitor
 > replay without refetch, audit-outage, backup/restore and application-rollback
 > checks on the actual host. Record revision, private observations, failures and
 > recovery results. Fix confirmed defects within this scope. Keep external
@@ -85,6 +91,7 @@ accounts in that exact environment:
 
 - Sign-in, expiry, membership revocation and denial of foreign-workspace access.
 - Permission-bound read/write/export behavior; unsupported source lanes held.
+- Approved-context expiry and revocation, including a still-open browser session.
 - Saved Workbench evidence, unchanged replay and Monitor return without refetch.
 - Audit continuity and denial during audit outage; backup and observed recovery.
 - Retention/deletion execution, privacy-safe monitoring and an incident owner.

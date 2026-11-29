@@ -26,6 +26,8 @@ _REASONS = frozenset({
     'membership_inactive', 'workspace_mismatch', 'append_only_mutation_denied',
     'role_action_denied', 'workspace_configuration_unavailable',
     'workspace_route_unavailable', 'record_destination_mismatch',
+    'evidence_scope_unapproved', 'evidence_retention_expired', 'evidence_acquisition_held',
+    'evidence_read_only',
 })
 _FIELDS = ('sequence', 'schema_version', 'event_type', 'request_id', 'principal_id',
            'workspace_id', 'resource', 'action', 'outcome', 'reason_code', 'occurred_at')

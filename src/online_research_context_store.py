@@ -24,6 +24,7 @@ from src.sec_native_quarter_comparisons import reviewed_filing_revenue_definitio
 from src.sec_reported_numeric import SCHEMA as ARCHIVE_NUMBER_SCHEMA, valid_reported_numeric
 from src.hosted_access_control import WorkspaceAction, WorkspaceResource
 from src.workspace_authorization import require_workspace_access, workspace_storage_root
+from src.workspace_evidence_policy import approved_snapshot_ids, require_new_evidence_allowed, require_snapshot_grant
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -509,19 +510,28 @@ def _limit(value, maximum):
 
 def load_research_context(snapshot_id, *, profile_key, ticker, sec_cik, project_root=None):
     """Read one exact selected-profile/company snapshot; never fetch or mark live."""
-    require_workspace_access(profile_key, WorkspaceAction.READ, WorkspaceResource.SAVED_WORKSPACE_STATE)
+    session = require_workspace_access(profile_key, WorkspaceAction.READ, WorkspaceResource.SAVED_WORKSPACE_STATE)
+    grant_scope = dict(snapshot_id=snapshot_id, ticker=ticker, sec_cik=sec_cik)
+    require_snapshot_grant(session, **grant_scope)
     scope = _scope(profile_key, ticker, sec_cik)
     if not _hex(snapshot_id):
         raise ValueError('Invalid research snapshot identifier')
     directory, root = _directory(scope, project_root)
-    return _validate_snapshot(_read(directory / (snapshot_id + '.json'), root), scope=scope, snapshot_id=snapshot_id)
+    snapshot = _validate_snapshot(_read(directory / (snapshot_id + '.json'), root), scope=scope, snapshot_id=snapshot_id)
+    if session is not None and session.retained_evidence is not None:
+        require_snapshot_grant(require_workspace_access(profile_key), **grant_scope)
+    return snapshot
 
 
 def list_research_contexts(*, profile_key, ticker, sec_cik, project_root=None, limit=20):
     """Return newest first; invalid matching saved content fails this exact scope."""
-    require_workspace_access(profile_key, WorkspaceAction.READ, WorkspaceResource.SAVED_WORKSPACE_STATE)
+    session = require_workspace_access(profile_key, WorkspaceAction.READ, WorkspaceResource.SAVED_WORKSPACE_STATE)
     scope = _scope(profile_key, ticker, sec_cik)
     _limit(limit, MAX_SNAPSHOTS_PER_SCOPE)
+    if session is not None and session.retained_evidence is not None:
+        rows = [load_research_context(snapshot_id, **scope, project_root=project_root)
+            for snapshot_id in approved_snapshot_ids(session, ticker=ticker, sec_cik=sec_cik)]
+        return sorted(rows, key=lambda row: (_timestamp(row['saved_at']), row['snapshot_id']), reverse=True)[:limit]
     directory, root = _directory(scope, project_root)
     result = []
     for path in _entries(directory, root, MAX_SNAPSHOTS_PER_SCOPE):
@@ -550,7 +560,8 @@ def _publish_snapshot(raw, pending, target, directory_fd):
 
 def save_research_context(context, *, profile_key, ticker, sec_cik, project_root=None):
     """Save an immutable normalized copy; exact repeated inputs are idempotent."""
-    require_workspace_access(profile_key, WorkspaceAction.APPEND, WorkspaceResource.SAVED_WORKSPACE_STATE)
+    session = require_workspace_access(profile_key, WorkspaceAction.APPEND, WorkspaceResource.SAVED_WORKSPACE_STATE)
+    require_new_evidence_allowed(session)
     try:
         import fcntl
     except ImportError as exc:
@@ -837,8 +848,25 @@ def compare_research_contexts(before, after):
 
 def list_research_context_scopes(profile_key, *, project_root=None, limit=MAX_RESEARCH_SCOPES):
     """Bounded Monitor index; a damaged company does not hide verified scopes."""
-    require_workspace_access(profile_key, WorkspaceAction.READ, WorkspaceResource.SAVED_WORKSPACE_STATE)
+    session = require_workspace_access(profile_key, WorkspaceAction.READ, WorkspaceResource.SAVED_WORKSPACE_STATE)
     _limit(limit, MAX_RESEARCH_SCOPES)
+    if session is not None and session.retained_evidence is not None:
+        result = dict(scopes=[], errors=[])
+        now = datetime.now(timezone.utc).timestamp()
+        scopes = sorted({(grant.ticker, grant.sec_cik) for grant in session.retained_evidence
+            if grant.expires_at > now})
+        if len(scopes) > limit:
+            result['errors'].append('Additional approved research scopes exceed this bounded Monitor list.')
+        for ticker, sec_cik in scopes[:limit]:
+            try:
+                rows = list_research_contexts(profile_key=profile_key, ticker=ticker, sec_cik=sec_cik,
+                    project_root=project_root, limit=MAX_SNAPSHOTS_PER_SCOPE)
+                if rows:
+                    result['scopes'].append(dict(profile_key=profile_key, ticker=ticker, sec_cik=sec_cik,
+                        snapshot_count=len(rows), latest_snapshot_id=rows[0]['snapshot_id'], saved_at=rows[0]['saved_at']))
+            except (ValueError, OSError):
+                result['errors'].append('Approved saved research could not be verified.')
+        return result
     profile, root = _profile_path(profile_key, project_root)
     result = dict(scopes=[], errors=[])
     try:
