@@ -389,6 +389,14 @@ Priority 7 — Accessibility evidence beyond screenshots
 - Exit only when automated and manual task evidence covers the complete workflow and all material defects are fixed or explicitly bounded.
 
 Priority 8 — Independent workflow validation
+Owner update, November 29, 2026. External participant feedback is deferred. Use
+internal implementation and workflow review to continue engineering. The active
+work is saved-note recovery, release review and preparation for an owner-only
+hosted trial when its real environment and source scope are supplied. Preserve
+the participant protocol below for a future owner decision. Record external
+usage evidence as unmeasured and avoid recruiting or requesting participants
+during this internal program.
+
 - The local protocol is ready: the invitation, feedback template, anonymous CSV schema, runbook, and closeout checklist use `Research Desk -> Discover -> Company Workbench -> Monitor`, prevent coaching, exclude owner/Codex/subagent/fixture/screenshot evidence, capture the complete scorecard, and require voluntary minimal-data capture with withdrawal and deletion handling. This is protocol evidence only; zero independent sessions are on record.
 - Run 10-20 independent workflow sessions with the target researcher persona under a non-coaching protocol.
 - Measure task completion, time to first useful answer, readiness comprehension, evidence tracing, authoring friction, trust, misuse risk, perceived performance, repeat-use intent, and the most important missing workflow without collecting investment recommendations or unnecessary personal data.

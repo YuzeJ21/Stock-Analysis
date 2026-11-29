@@ -42,6 +42,7 @@ _CASE_STYLE = """
 .case-cash-result > div { min-width: 8rem; }
 .case-cash-result strong { font-size: 1.35rem; }
 .case-quarter-table :is(th,td) { padding-inline: .35rem; }
+.case-filing { display: grid; gap: .55rem; scroll-margin-top: 1rem; }
 #filing-source, .case-quarter-table { overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .case-nav-extra { display: none; }
@@ -190,7 +191,8 @@ def build_amd_demo_html():
           <a href="./#notes">Try adding a follow-up in the guided demo</a>
           <a href="./#monitor">Try the fictional evidence review</a></div>
       </section>
-      <details id="filing-source"><summary>Filing &amp; calculations</summary>
+      <section id="filing-source" class="surface case-filing" aria-labelledby="filing-title" tabindex="-1">
+        <h3 id="filing-title">Filing &amp; calculations</h3>
         <p><a href="{_FILING}">Read AMD’s Form 10-Q on SEC EDGAR</a> · Accession {_ACCESSION}</p>
         <ul>
           <li>The consolidated statements and Note 4 compare the three months ended Sep 26, 2026
@@ -203,7 +205,7 @@ def build_amd_demo_html():
             then multiplies by 100. The Q4 figures come from the earnings release AMD furnished as Exhibit 99.1
             to Form 8-K. The quarterly table links to each source.</li>
         </ul>
-      </details>
+      </section>
       <details id="annual-eps-evidence"><summary>FY2025 diluted EPS and amendment</summary>
         <p>The local Workbench verified FY2025 diluted EPS against the original 10-K and SEC Companyfacts for the fiscal year
           ended Dec 27, 2025. The amendment corrected Client segment percentages and states that the other disclosures remained unchanged.</p>

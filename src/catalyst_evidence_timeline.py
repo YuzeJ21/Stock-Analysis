@@ -16,6 +16,7 @@ from src.commercial_source_rights import (
 )
 from src.earnings_nowcast_contract import parse_utc_timestamp
 from src.research_ledger_lock import ledger_write_lock
+from src.research_ledger_publication import publish_ledger_append
 from src.hosted_access_control import WorkspaceAction
 from src.workspace_authorization import require_record_destination, require_record_read_path
 
@@ -137,13 +138,7 @@ def append_reviewed_event(path: Path | str, row: CatalystEvent, *, confirm_revie
         if reason:
             raise ValueError(reason)
         require_record_destination(destination, row.profile_key, row.ticker, WorkspaceAction.APPEND)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        exists = destination.exists() and destination.stat().st_size > 0
-        with destination.open("a", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=FIELDS)
-            if not exists:
-                writer.writeheader()
-            writer.writerow(asdict(row))
+        publish_ledger_append(destination, fieldnames=FIELDS, row=asdict(row))
     return destination
 
 

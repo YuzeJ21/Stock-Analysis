@@ -157,6 +157,11 @@ def _check_write_limit(
     if any(len(str(value)) > csv.field_size_limit() for value in values.values()):
         raise ValueError("Saved note field size limit exceeded")
     output = StringIO(newline="")
+    if existing_size:
+        with destination.open("rb") as source:
+            source.seek(existing_size - 1)
+            if source.read(1) not in (b"\r", b"\n"):
+                output.write("\r\n")
     writer = csv.DictWriter(output, fieldnames=tuple(values))
     if not existing_size:
         writer.writeheader()

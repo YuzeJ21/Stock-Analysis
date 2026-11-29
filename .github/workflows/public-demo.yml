@@ -1,0 +1,110 @@
+name: Internal Research Workflow Verification
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/public-demo.yml
+      - pyproject.toml
+      - README.md
+      - ROADMAP.md
+      - docs/goals/PUBLIC_RESEARCH_EVALUATION_GOAL.md
+      - docs/goals/OPERATED_RESEARCH_PILOT_GOAL.md
+      - docs/internal/COMMERCIAL_RESEARCH_BETA_CONTINUATION_GOAL_PROMPT.md
+      - scripts/build_amd_demo.py
+      - scripts/build_company_demo.py
+      - scripts/company_demo_interactions.js
+      - src/no_write_artifact_guard.py
+      - src/public_performance_gate.py
+      - src/research_ledger_publication.py
+      - src/research_ledger_lock.py
+      - src/research_thesis_journal.py
+      - src/catalyst_evidence_timeline.py
+      - src/research_outcome_review.py
+      - src/research_record_authoring.py
+      - src/research_record_authoring_ui.py
+      - src/company_research_notes.py
+      - src/company_research_notes_ui.py
+      - src/workspace_authorization.py
+      - src/workspace_audit.py
+      - tests/test_research_ledger_publication.py
+      - tests/test_research_ledger_lock.py
+      - tests/test_research_thesis_journal.py
+      - tests/test_catalyst_evidence_timeline.py
+      - tests/test_research_outcome_review.py
+      - tests/test_research_record_authoring.py
+      - tests/test_online_note_write_limits.py
+      - tests/test_company_research_notes.py
+      - tests/test_company_research_notes_ui.py
+      - tests/test_research_record_authoring_ui.py
+      - tests/test_workspace_audit_browser.py
+      - tests/test_online_company_workflow_browser.py
+      - tests/test_workspace_authorization_browser.py
+      - tests/test_company_public_demo.py
+      - tests/test_github_actions_workflow.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-demo-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  offline-demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Check out pull request revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install declared development dependencies
+        run: python3 -m pip install -e '.[dev,workspace]'
+      - name: Install Playwright Chromium
+        run: python3 -m playwright install --with-deps chromium
+      - name: Select installed Playwright Chromium
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as runtime:
+              browser = Path(runtime.chromium.executable_path).resolve()
+          if not browser.is_file() or not os.access(browser, os.X_OK):
+              raise RuntimeError('Installed Playwright Chromium is unavailable')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as handle:
+              handle.write(f'STOCK_RESEARCH_BROWSER_EXECUTABLE={browser}\n')
+          PY
+      - name: Verify internal research, note recovery and workspace access
+        run: >-
+          python3 -B -m src.no_write_artifact_guard --project-root . --
+          python3 -m pytest -q -p no:cacheprovider --tb=short
+          tests/test_company_public_demo.py
+          tests/test_github_actions_workflow.py
+          tests/test_public_v1_release_docs.py
+          tests/test_research_ledger_publication.py
+          tests/test_research_ledger_lock.py
+          tests/test_research_thesis_journal.py
+          tests/test_catalyst_evidence_timeline.py
+          tests/test_research_outcome_review.py
+          tests/test_research_record_authoring.py
+          tests/test_online_note_write_limits.py
+          tests/test_research_record_authoring_ui.py
+          tests/test_company_research_notes.py
+          tests/test_company_research_notes_ui.py
+          tests/test_hosted_access_control.py
+          tests/test_workspace_authorization.py
+          tests/test_workspace_audit.py
+          tests/test_online_company_workflow_browser.py
+          tests/test_workspace_authorization_browser.py
+          tests/test_workspace_audit_browser.py
+      - name: Check public wording
+        run: make public-wording-check

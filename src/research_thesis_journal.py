@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterable
 
 from src.research_ledger_lock import ledger_write_lock
+from src.research_ledger_publication import publish_ledger_append
 from src.hosted_access_control import WorkspaceAction
 from src.workspace_authorization import require_record_destination, require_record_read_path
 
@@ -230,13 +231,7 @@ def append_journal_entry(path: Path | str, entry: JournalEntry) -> Path:
         existing = load_journal_entries(destination)
         validate_journal_entry(entry, existing_entries=existing)
         require_record_destination(destination, entry.profile_key, entry.ticker, WorkspaceAction.APPEND)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        exists = destination.exists() and destination.stat().st_size > 0
-        with destination.open("a", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=JOURNAL_COLUMNS)
-            if not exists:
-                writer.writeheader()
-            writer.writerow(asdict(entry))
+        publish_ledger_append(destination, fieldnames=JOURNAL_COLUMNS, row=asdict(entry))
     return destination
 
 
