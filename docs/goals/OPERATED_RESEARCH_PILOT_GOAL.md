@@ -1,29 +1,82 @@
 # Goal prompt for internal review and an owner-only hosted trial
 
-Continue Stock Research Command Center from the engineering-verified PR #127
-revision `81b150b42cb4d424810d3e6f9f874532c9a5a5c8`. Continue internal workflow
-and recovery review, then verify an owner-only
-hosted trial when its environment and source scope are supplied. External
+Continue Stock Research Command Center from the consolidated release candidate
+in [PR #129](https://github.com/YuzeJ21/Stock-Analysis/pull/129), targeting `main`.
+Use its current head and completed check results as the release record. It includes
+the previously verified beta, AMD filing access and saved-note recovery changes.
+Verify an owner-only hosted trial when its environment and source scope are supplied. External
 participant feedback is deferred by the owner as of November 29, 2026. Completion
 requires observed workflow and operating checks in the intended environment.
 
-## Stage 1: close the release handoff
+## Stage 1 — close the release handoff
 
 Confirm the exact PR head, base, completed CI jobs and unresolved review threads.
-Reconcile the roadmap against [the completed release evidence](../MONITOR_RELEASE_RELIABILITY.md#verified-release-revision).
-Review the consolidated PR internally using source and recorded verification.
-Integrate that candidate once when owner-authorized. Preserve protected inputs
-and keep documentation-only follow-up separate from the verified product head.
-Recheck only gates invalidated by changed bytes; do not attribute the old full
-suite to a newer revision. Merge and deployment are separate decisions.
+Review the combined source and tests internally. Require the full engineering suite,
+mandatory desktop/phone journeys, focused recovery and release regressions,
+dashboard startup, six research-route renders, wording, committed-range hygiene
+and whitespace on the exact candidate. Record totals, skip reasons, warnings and
+any confirmed regression in the PR. Historical component checks retain their
+original revisions. Integrate once when owner-authorized and preserve protected
+inputs. Retain the prior release and storage backup for rollback. Merge and
+deployment are separate decisions.
 
-## Stage 2: demonstrate the guarded workflow on the approved host
+## Stage 2 hosted workflow
 
 First obtain the exact intended hosting environment, identity-provider setup,
 private persistence and audit destinations, a named operating owner and the
 approved source/field scope for display, retention and outputs. Do not create
 accounts, choose providers, use credentials or deploy until explicitly approved.
 The public static Pages site does not run the guarded private Streamlit app.
+
+### Concrete setup
+
+Use this bounded starting topology for the first trial. Capacity remains to be
+measured on the chosen host.
+
+| Setup | Required value or behavior |
+| --- | --- |
+| Release | The integrated candidate's exact commit and a retained prior verified build. Install the declared Python runtime and `pip install -e '.[workspace]'`. |
+| Host | One Linux instance, one app process and one configured owner workspace. Provide an HTTPS URL, WebSocket-capable ingress, private secret injection and persistent local POSIX storage. Verify `flock`, same-volume hard links, atomic replacement and file/directory sync on that actual volume. Keep the existing temporary lock namespace shared by cooperating writers. |
+| Identity | One approved OIDC client with the exact HTTPS `/oauth2callback` URL. Inject `[auth]` values for `redirect_uri`, `cookie_secret`, `client_id`, `client_secret` and `server_metadata_url` outside Git. Verify the real `st.user` supplies the registry-matching `iss`, `aud`, stable `sub` and numeric future `exp`. Exercise expiry and already-open sessions directly. |
+| Membership | An absolute canonical server-owned registry, with group/other writes prohibited. Bind the selected workspace to one unique profile and the owner's verified subject. Replace registry changes atomically. Use owner-controlled test identities for viewer, foreign-scope and revocation checks. |
+| Private research | A persistent canonical storage root outside the repository, owned by the service account. Keep saved snapshots, notes, SEC receipts and decisions under that root. Precreate private ancestors and validate save/reopen across process restart. |
+| Audit | A separate canonical SQLite path outside Git and the research root. Its immediate directory must be service-owned `0700` and files `0600`. Retain the database and any sidecars together using a consistent backup procedure. Verify unavailable audit storage denies access and restoration preserves earlier events. |
+| Sources | An explicit list of sources and fields with approved acquisition, display, retention and replay uses. Choose approved retained evidence or approved live paths. The current personal acquisition path and commercial-mode hold do not implement a configurable hosted source allowlist. Inspect the actual path and implement a bounded enforcement change if the approved scope requires it. Keep exports held pending an authorized delivery endpoint. |
+| Operations | A named owner, retention/deletion dates, private backup destination, restore procedure, health/error alerts, access shutdown and rollback command. Test recovery against a copied store and record actual duration and outcome. |
+
+The identity setup follows Streamlit's OIDC configuration. Its identity cookie
+can outlive an ID token, and logout in one session leaves other existing
+sessions active. The application's claim and membership checks therefore need
+direct expiry and revocation verification in the intended host. [Streamlit authentication](https://docs.streamlit.io/develop/concepts/connections/authentication)
+
+Inject the following non-secret environment settings with the host's service
+configuration after supplying the real canonical paths and workspace ID.
+
+```bash
+STOCK_RESEARCH_ACCESS_MODE=workspace
+STOCK_RESEARCH_WORKSPACE_CONFIG=/absolute/private/workspace-access.json
+STOCK_RESEARCH_WORKSPACE_ID=owner-trial
+STOCK_RESEARCH_WORKSPACE_AUDIT_DB=/absolute/private/audit/access.sqlite3
+```
+
+The registry supplies `storage_root`, issuer, audience, profile and membership.
+Start the pinned release with the existing `make dashboard` entry point behind
+the approved ingress. Configure its bind address and port for that host. Keep
+source permissions and the allowlist decision explicit before starting research.
+
+### Goal prompt to execute Stage 2
+
+> Configure the integrated Stock Analysis release on the approved single-instance
+> host for one owner-only protected workspace. Use the supplied HTTPS URL, OIDC
+> client, canonical persistent research and audit paths, verified owner subject,
+> operating owner and source/field permissions. Verify an enforceable source path
+> for the approved acquisition, display, retention and replay scope. Reuse existing
+> authorization, notes, snapshots and audit controls. Run sign-in/expiry,
+> viewer/foreign-scope/revocation, note save/reopen after restart, exact Monitor
+> replay without refetch, audit-outage, backup/restore and application-rollback
+> checks on the actual host. Record revision, private observations, failures and
+> recovery results. Fix confirmed defects within this scope. Keep external
+> participant feedback deferred.
 
 Reuse [the private-beta architecture](../PRIVATE_BETA_ARCHITECTURE.md),
 [runtime authorization](../WORKSPACE_AUTHORIZATION.md) and
@@ -43,7 +96,7 @@ prerequisite checks, not proof that the host or any of these controls is live.
 Do not use the personal Yahoo/peer paths for an operated pilot without the
 applicable permissions. Keep unavailable lanes disabled.
 
-## Stage 3: external workflow evaluation deferred by owner
+## Stage 3 — external workflow evaluation deferred by owner
 
 Reuse the [current company task](../PILOT_REVIEW_FEEDBACK_TEMPLATE.md#current-company-research-task),
 [runbook](../PILOT_RUNBOOK.md) and [feedback summary](../PILOT_FEEDBACK_SUMMARY.md).
@@ -86,7 +139,7 @@ Point-in-time data, reviewed peers/consensus and calibration retain their own ga
 
 ## Completion and stop rule
 
-Stage 1 preparation can proceed now. Integration follows internal review and the
+Stage 1 uses the consolidated candidate and its current checks. Integration follows internal review and the
 owner decision. Stage 2 requires the actual environment, source permissions and
 operating owner to be supplied and verified. Stage 3 remains deferred by the owner.
 Record any missing dependency once and continue with the next internal task.
