@@ -1,61 +1,67 @@
-# Goal: prove the evidence review workflow before expanding the pilot
+# Internal workflow review and saved-note recovery
 
-## Product evaluation · November 29, 2026
+Reviewed November 29, 2026. The owner has deferred external user feedback and
+asked for internal review followed by continued development. Internal workflow
+and recovery checks govern the next engineering stages. Participant task times,
+completion rates and adoption evidence remain unmeasured.
 
-**Portfolio demo: usable today. Local workbench: engineering-verified beta
-candidate. Hosted research product: unproven.** The strongest workflow is
-tracing a dated company fact, understanding why an analysis is withheld, and
-returning to a saved evidence change. Coverage, licensing and live operation
-are uneven; more financial methods or another passing suite cannot establish
-whether someone other than the owner finds that workflow useful.
+## Internal exercise result
 
-The [AMD filing case](https://yuzej21.github.io/Stock-Analysis/amd.html) and
-the [fictional evidence review](https://yuzej21.github.io/Stock-Analysis/#monitor)
-already make a no-install formative exercise possible. This is a smaller
-commitment than private hosting and can run in parallel with human review of
-[the verified release candidate](https://github.com/YuzeJ21/Stock-Analysis/pull/127).
-It tests evidence comprehension; it cannot establish persistent research use.
+The AMD filing action exposes the Q3 FY2026 Form 10-Q and accession
+`0000002488-26-000191`. Its public annual diluted P/E hold requires approved
+same-day closes for AMD and at least three eligible peers. The fictional
+Monitor compares two observations of the same FY2025 filing. Revenue is
+USD 120M in both, while the later observation adds USD 17M operating income.
+The review disposition requires a reason and resets on reload.
 
-## Goal prompt
+Internal source review found the exercise clear. The filing panel correction
+and all seven existing browser cases passed with the declared Chromium runtime.
+The combined run passed 111 checks with zero skips in 12.28 seconds at revision
+`a2c99e02d26e6672fa560f01b0d39d015e086f88`.
+[Browser verification](https://github.com/YuzeJ21/Stock-Analysis/actions/runs/46275097767)
 
-> Start with the dated public AMD filing case. Find the filing behind the
-> quarterly driver and explain why a public peer comparison is withheld.
-> Follow the separate fictional case into Monitor, compare the saved pair,
-> and record a reasoned disposition. Reproduce and fix the biggest evidence
-> tracing blocker. Preserve the historical figures, filing references,
-> analysis holds, synthetic separation and no-install behavior. Verify the
-> fix locally before separately approved publication. Then run the same task
-> with five independent readers and use their observed results to decide
-> whether a restricted private pilot is worth operating.
+The previous agent walkthrough also reached the fictional comparison, recorded
+a reasoned Reviewed disposition and confirmed that reload restored Pending
+review. The source of truth for active priorities is [ROADMAP.md](../../ROADMAP.md).
 
-## Executed first pass
+## Executed recovery goal
 
-1. Opened the deployed AMD case, read the quarter driver and expanded the peer
-   hold; the case requires approved same-day closes and at least three peers.
-2. Followed **Filing & calculations**. The page arrived at the collapsed
-   disclosure, and the actual EDGAR link required a second action. The source
-   now renders a visible, labelled section with a focusable anchor. The annual
-   EPS amendment remains a separate disclosure. Figures and links are unchanged.
-3. Followed the separate fictional Monitor link. The saved pair kept USD 120M
-   revenue and added a USD 17M operating-income observation. Returned to Monitor,
-   saved a fictional Reviewed reason, and confirmed reload restored Pending review.
+> Improve saved research-note recovery. Reproduce an interrupted append through
+> the existing company-note preview and confirmation workflow. Make thesis,
+> catalyst and outcome appends publish a complete CSV record and durable prior
+> history. Verify disk/write failures, first publication, abrupt process exit,
+> retry, duplicate rejection and concurrent saves. Reopen the resulting company
+> notes through the existing loader. Preserve scope, authorization and source
+> checks. Continue with internal review and recorded test results.
 
-This was one agent walkthrough of the deployed baseline. It is not a human
-session or an accessibility audit. The local markup regression failed on the
-old source and passed on the fix. The browser suite could not launch locally;
-desktop and phone browser verification of the fix remains open. Nothing was
-published and no financial data or rights were changed.
+## Reproduced defect
 
-## Next stages and decisions
+The active company-note workflow uses three shared CSV append engines. A
+filesystem size limit imposed during a valid thesis revision caused a partial
+append. The UI returned its reload state, but the company-note loader could no
+longer validate the history. The saved prefix existed alongside a truncated new
+record. This is an actionable reliability defect in the normal research path.
 
-| Stage | What moves it forward | Exit evidence |
+The recovery change belongs to the three append engines and a shared publication
+helper. It stages the complete prior bytes and new record in the destination
+directory, synchronizes the file, publishes it by atomic replacement and
+synchronizes the directory. Existing cooperative locks continue to serialize
+writers within their supported filesystem environment. Hosted replicas and
+filesystem guarantees require verification in their actual topology.
+
+Local integration passed 507 checks with one existing dateutil warning. The new
+publication regressions cover real file-size limits, encoding and write errors,
+file and directory synchronization, forced process termination and concurrent
+writers. Legacy CSVs missing a final record separator also retain the exact
+note-size budget. Internal code review found no remaining material issue.
+Current-revision browser verification is recorded with the review branch.
+
+## Following stages
+
+| Priority | Outcome | Acceptance |
 | --- | --- | --- |
-| 1. Verify and share the fixed demo | Run the offline desktop and phone browser cases. Obtain explicit Pages publication approval before updating the live file. | Filing control focuses visible evidence in one action. Deployed link works; real and fictional cases stay distinct. |
-| 2. Formative workflow review | Use the public exercise with five independent readers. Record first attempt, time, help, and errors anonymously with consent; no outreach is part of this goal. | At least four of five can locate filing evidence, explain the peer hold and identify what changed in the fictional pair without help. Fix and retest any material misunderstanding before widening scope. This cohort is formative only. |
-| Parallel: integrate the beta | Keep the exact verified release separate. Complete genuine human engineering review and obtain owner approval before merging. | One reviewed, integrated revision; no duplicate integration of stacked drafts. |
-| 3. Owner-only hosted trial | Advance if formative results justify it and a concrete host, owner and allowed sources are supplied. Verify sign-in, isolation, permitted operations, audited replay and recovery with test accounts. | Direct evidence on that host; read-only or withheld lanes remain held if their permissions are absent. |
-| 4. Independent private pilot | Reuse the [operated pilot goal](https://github.com/YuzeJ21/Stock-Analysis/blob/8842b485eea8dde431e80b6649469b8c7f31a9cb/docs/goals/OPERATED_RESEARCH_PILOT_GOAL.md) for 10–20 target users. | Observe real task completion and subsequent completed visits. Keep the no-install exercise out of this cohort. |
-
-Keep SAP valuation, broad peer coverage, forecasts and expanded data sources on
-hold until source evidence or actual repeated use warrants the work. Do not
-infer commercial readiness from test counts or demo completion.
+| P0 implemented | Saved-note recovery | Prior history loads after an interrupted append. Successful saves reopen exactly, retries and duplicates remain controlled, and concurrent writers preserve both records. |
+| P1 | Internal release review | Assess the final changed files and their verification, then integrate the reviewed candidate when authorized. |
+| P1 | Owner-only hosted trial | Once an exact host, operator and allowed source scope are supplied, verify identity, isolation, audited replay, retention and recovery there. |
+| P2 | Source-method expansion | Revisit one supported method when its missing source evidence becomes available. |
+| Deferred | External participant evaluation | Resume at the owner's request. Existing protocols remain available. |

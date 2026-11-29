@@ -19,6 +19,11 @@ def test_public_demo_has_a_focused_read_only_pull_request_gate():
         "scripts/build_company_demo.py",
         "scripts/company_demo_interactions.js",
         "tests/test_company_public_demo.py",
+        "src/research_ledger_publication.py",
+        "src/research_thesis_journal.py",
+        "src/catalyst_evidence_timeline.py",
+        "src/research_outcome_review.py",
+        "tests/test_research_ledger_publication.py",
     }
     assert workflow["permissions"] == {"contents": "read"}
     job, = workflow["jobs"].values()
@@ -29,6 +34,13 @@ def test_public_demo_has_a_focused_read_only_pull_request_gate():
     commands = [step["run"] for step in job["steps"] if "run" in step]
     assert any("STOCK_RESEARCH_BROWSER_EXECUTABLE" in command for command in commands)
     assert any("tests/test_company_public_demo.py" in command for command in commands)
+    for target in (
+        "tests/test_research_ledger_publication.py",
+        "tests/test_research_record_authoring.py",
+        "tests/test_online_company_workflow_browser.py",
+        "tests/test_workspace_authorization_browser.py",
+    ):
+        assert any(target in command for command in commands)
     assert not any("make test" in command for command in commands)
 
 

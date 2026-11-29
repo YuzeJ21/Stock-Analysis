@@ -91,6 +91,33 @@ def test_bounded_revision_counts_existing_bytes_without_adding_another_header(tm
     assert len(load_journal_entries(bounded.journal))==2
 
 
+@pytest.mark.parametrize('header_only', [False, True])
+def test_legacy_note_limit_counts_the_missing_record_separator(tmp_path, header_only):
+    paths = paths_at(tmp_path)
+    append_journal_entry(paths.journal, existing_entry())
+    original = paths.journal.read_bytes()
+    if header_only:
+        original = original.split(b'\r\n', 1)[0]
+    else:
+        original = original.rstrip(b'\r\n')
+    paths.journal.write_bytes(original)
+    draft = thesis('A bounded legacy note.', supersedes='' if header_only else 'entry-one')
+    value = preview(draft, paths)
+    assert value.state == 'reviewable'
+    reference = tmp_path / 'reference.csv'
+    reference.write_bytes(original)
+    append_journal_entry(reference, value.record)
+    expected = reference.read_bytes()
+    rejected = preview(draft, replace(paths, max_bytes=len(expected)-1))
+    assert rejected.state == 'rejected' and 'byte limit' in rejected.reason
+    assert paths.journal.read_bytes() == original
+    bounded = replace(paths, max_bytes=len(expected))
+    result = confirm(preview(draft, bounded), draft, bounded)
+    assert result.state == 'saved' and result.write_performed
+    assert paths.journal.read_bytes() == expected
+    assert len(load_journal_entries(paths.journal)) == (1 if header_only else 2)
+
+
 def test_bounded_preview_rejects_existing_oversize_before_parsing_it(tmp_path):
     paths=paths_at(tmp_path,max_bytes=10)
     paths.journal.write_bytes(b'not valid CSV'*10)

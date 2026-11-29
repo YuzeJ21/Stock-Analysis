@@ -1,18 +1,18 @@
-# Goal prompt: an operated research pilot with independent workflow evidence
+# Goal prompt for internal review and an owner-only hosted trial
 
 Continue Stock Research Command Center from the engineering-verified PR #127
-revision `81b150b42cb4d424810d3e6f9f874532c9a5a5c8`. Turn the controlled local
-research beta into a directly verified private pilot, then measure independent
-researcher completion and later return visits. The exit is operating and user
-evidence, not another feature count or constructed rehearsal.
+revision `81b150b42cb4d424810d3e6f9f874532c9a5a5c8`. Continue internal workflow
+and recovery review, then verify an owner-only
+hosted trial when its environment and source scope are supplied. External
+participant feedback is deferred by the owner as of November 29, 2026. Completion
+requires observed workflow and operating checks in the intended environment.
 
 ## Stage 1: close the release handoff
 
 Confirm the exact PR head, base, completed CI jobs and unresolved review threads.
 Reconcile the roadmap against [the completed release evidence](../MONITOR_RELEASE_RELIABILITY.md#verified-release-revision).
-Make the consolidated PR ready for genuine independent human engineering review.
-After that review and explicit owner approval, integrate that candidate once;
-do not merge each older stacked draft independently. Preserve protected inputs
+Review the consolidated PR internally using source and recorded verification.
+Integrate that candidate once when owner-authorized. Preserve protected inputs
 and keep documentation-only follow-up separate from the verified product head.
 Recheck only gates invalidated by changed bytes; do not attribute the old full
 suite to a newer revision. Merge and deployment are separate decisions.
@@ -43,11 +43,14 @@ prerequisite checks, not proof that the host or any of these controls is live.
 Do not use the personal Yahoo/peer paths for an operated pilot without the
 applicable permissions. Keep unavailable lanes disabled.
 
-## Stage 3: complete independent workflow sessions and later visits
+## Stage 3: external workflow evaluation deferred by owner
 
 Reuse the [current company task](../PILOT_REVIEW_FEEDBACK_TEMPLATE.md#current-company-research-task),
 [runbook](../PILOT_RUNBOOK.md) and [feedback summary](../PILOT_FEEDBACK_SUMMARY.md).
-Once delivery and source scope are permitted, begin with three to five formative
+This stage is retained for a future owner decision. Internal development and an
+owner-only hosted trial proceed from their own workflow, recovery and source
+checks. If the owner resumes external evaluation after delivery and source
+scope are permitted, begin with three to five formative
 sessions, fix observed material defects and retest them. Then complete the
 existing target of 10–20 independent target-persona researchers. The formative
 round does not itself meet that target; include a session only if its provenance,
@@ -83,12 +86,10 @@ Point-in-time data, reviewed peers/consensus and calibration retain their own ga
 
 ## Completion and stop rule
 
-Stage 1 preparation can proceed now. Integration requires the independent review
-and owner decision. Stage 2 remains blocked until the actual environment, source
-permissions and operating owner are supplied and verified. Stage 3 requires real
-permitted delivery and independent participants. When an input is absent, record
-the exact missing input once and stop that dependent stage; do not build another
-mock tool, repeat unchanged gates or mark external outcomes complete.
+Stage 1 preparation can proceed now. Integration follows internal review and the
+owner decision. Stage 2 requires the actual environment, source permissions and
+operating owner to be supplied and verified. Stage 3 remains deferred by the owner.
+Record any missing dependency once and continue with the next internal task.
 
 The product stays research-only. Preserve canonical data, source receipts,
 financial holds and original timestamps. No trading, recommendations, fabricated
