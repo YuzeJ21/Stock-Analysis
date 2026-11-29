@@ -143,6 +143,11 @@ def test_amd_case_uses_dated_filing_metrics_and_withholds_market_data():
     ids = {attrs["id"] for _, attrs in document.elements if "id" in attrs}
     assert all(attrs["href"][1:] in ids for tag, attrs in document.elements
                if tag == "a" and attrs["href"].startswith("#"))
+    source_tag, source_attrs = next((tag, attrs) for tag, attrs in document.elements
+                                    if attrs.get("id") == "filing-source")
+    assert source_tag == "section", "Filing links must reveal evidence without opening a disclosure"
+    assert "hidden" not in source_attrs
+    assert source_attrs["aria-labelledby"] in ids
     assert any(tag == "a" and attrs["href"] == "./#notes" for tag, attrs in document.elements)
     assert [text for href, text in document.links if href == "./#valuation"] == [
         "Explore advanced research tools",
@@ -198,6 +203,11 @@ def test_shared_demo_style_preserves_dated_amd_case_layout_and_source_holds(tmp_
 
     with _browser(tmp_path, viewport, javascript=False, html=build_amd_demo_html()) as (page, expect):
         expect(page.get_by_role("heading", name="Advanced Micro Devices", exact=True)).to_be_visible()
+        page.get_by_role("link", name="Filing & calculations", exact=True).press("Enter")
+        source = page.get_by_role("region", name="Filing & calculations", exact=True)
+        expect(source).to_be_focused()
+        expect(source.get_by_role("link", name="Read AMD’s Form 10-Q on SEC EDGAR")).to_be_in_viewport()
+        expect(source).to_contain_text("0000002488-26-000191")
         valuation = page.locator("#peer-valuation")
         expect(valuation).to_contain_text("Peer comparison withheld")
         _open_native_detail(valuation, "View why", expect)
