@@ -119,7 +119,11 @@ def test_expired_scopes_do_not_consume_the_monitor_limit(retained_store):
 
 
 @pytest.mark.parametrize('action', [WorkspaceAction.APPEND, WorkspaceAction.UPDATE, WorkspaceAction.EXPORT])
-def test_retained_trial_holds_mutations_for_editors(retained_store, action):
+@pytest.mark.parametrize('role', ['editor', 'owner'])
+def test_retained_trial_holds_mutations_for_editors_and_owners(retained_store, action, role):
+    _, config, _, publish, _, _, _ = retained_store
+    config['workspaces']['alpha']['members'][0]['role'] = role
+    publish()
     with pytest.raises(access.WorkspaceAccessDenied) as caught:
         access.require_workspace_access(SCOPE['profile_key'], action)
     assert caught.value.reason in {'evidence_read_only', 'role_action_denied'}

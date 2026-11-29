@@ -24,6 +24,7 @@ def test_retained_owner_trial_replays_returns_and_enforces_revocation(
     unapproved_context['notes_summary']['current_thesis'] = 'Unapproved retained research marker.'
     unapproved = save_research_context(unapproved_context, **_scope(store, 'workspace-alpha'))
     config['schema_version'] = 'research-workspace-access-v2'
+    config['workspaces']['alpha']['members'][0]['role'] = 'owner'
     for key, workspace in config['workspaces'].items():
         workspace['evidence_policy'] = dict(mode='retained_only', grants=[grant_for(cases[key][0])])
     policy = config['workspaces']['alpha']['evidence_policy']
