@@ -1,12 +1,16 @@
 # Goal prompt for internal review and an owner-only hosted trial
 
-Continue Stock Research Command Center from the consolidated release candidate
-in [PR #129](https://github.com/YuzeJ21/Stock-Analysis/pull/129), targeting `main`.
-Use its current head and completed check results as the release record. It includes
+Continue Stock Research Command Center from the consolidated release merged
+through [PR #129](https://github.com/YuzeJ21/Stock-Analysis/pull/129) at
+`5a729ee90db1f93082194a6d5cbd4d852a87fea0`. It includes
 the previously verified beta, AMD filing access and saved-note recovery changes.
 That release passed 10,832 tests with three skips, dashboard startup and all six
-research-route renders. Integration awaits explicit owner approval. The next
-software slice is [retained evidence trial controls](OWNER_RETAINED_EVIDENCE_GOAL.md).
+research-route renders at `42cbae27`; the merge preserves its exact tree.
+[Retained evidence trial controls](OWNER_RETAINED_EVIDENCE_GOAL.md) are implemented
+in [draft PR #130](https://github.com/YuzeJ21/Stock-Analysis/pull/130), targeting
+`main`. Its `f9e18b06` head passed 672 focused checks with zero skips. Complete
+main-target verification and owner-authorized integration remain separate gates.
+Follow the [current release and hosted-stage goals](RELEASE_AND_HOSTED_STAGES_GOAL.md).
 Verify an owner-only hosted trial when its environment and source scope are supplied. External
 participant feedback is deferred by the owner as of November 29, 2026. Completion
 requires observed workflow and operating checks in the intended environment.

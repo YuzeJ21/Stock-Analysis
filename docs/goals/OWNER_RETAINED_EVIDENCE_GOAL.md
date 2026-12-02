@@ -48,7 +48,10 @@ and permission scope.
 
 ## Next stage
 
-Integrate the verified release and this follow-up when owner-authorized. Supply
+The earlier release is merged at `5a729ee9`. This follow-up is implemented in
+[draft PR #130](https://github.com/YuzeJ21/Stock-Analysis/pull/130), now targeting
+`main`; `f9e18b06` passed 672 focused checks with zero skips. Complete its full
+main-target release gates and integrate when owner-authorized. Supply
 the actual HTTPS host, OIDC client, verified owner subject, canonical persistent
 research/audit paths, approved retained artifacts and permission review
 references. Configure the version-two registry, then execute the operating
