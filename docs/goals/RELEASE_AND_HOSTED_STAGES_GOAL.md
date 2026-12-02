@@ -39,6 +39,13 @@ Acceptance: every required job completes successfully on the candidate. Record
 the resulting CI evidence in the PR and roadmap without attributing older
 results to new code. Merge readiness and actual hosted operation are separate.
 
+First complete attempt at `51615062`: 10,869 passed, one failed phone audit-browser
+case, three skips and four warnings in 3,213 seconds. The preview rejected an
+empty Reviewer after the helper filled multiple rerendering widgets without
+settling each one. The helper now blurs, settles and checks every field, then
+rechecks the complete draft before preview. It retains all authorization, audit,
+save and isolation assertions. The corrected candidate requires fresh verification.
+
 ## Stage 2 — owner-only hosted trial
 
 > Configure the verified integrated release for one owner-only retained-evidence
