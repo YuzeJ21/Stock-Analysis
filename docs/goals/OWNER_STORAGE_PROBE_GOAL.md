@@ -51,6 +51,8 @@ capacity. This supports one host; it does not qualify a distributed store.
 
 - Both real filesystem primitives and audit cross-process reopen pass on
   disposable local fixtures; original research and audit bytes are preserved.
+- The research volume must support cross-process directory locks and links
+  relative to an open destination directory, as used for snapshot publication.
 - Missing/unsafe paths, overlap, repository destinations, absent lock exclusion,
   unavailable sync/publication/replacement and child timeouts return a hold.
 - Read-only inspection performs no probe writes and cannot return a passed
@@ -62,8 +64,15 @@ Local affected verification passed 146 cases, including storage failure paths,
 existing audit behavior, documentation and workflow contracts. A regression test
 first showed that optimized Python could skip an assertion-based child check;
 the child now rejects a different audit record using an explicit exit condition.
-The test passes with optimization enabled. These are fixture results, not an
-observation of a real hosted volume or identity provider.
+The test passes with optimization enabled. [Focused CI on the original probe
+revision](https://github.com/YuzeJ21/Stock-Analysis/actions/runs/47005100702)
+passed 702 tests and the public wording check. Follow-up tests reproduced two
+false passes when storage supported regular-file locks and path-based links but
+rejected the directory operations used for snapshot publication. The probe now
+checks those operations directly. The follow-up passed 148 local tests, and the
+Make target passed 12 checks with preserved fixtures and no disposable files left.
+Inspection also passed with paths containing spaces, quotes and dollar signs.
+These results cover fixture volumes.
 
 Local fixture results establish local capability only. The actual host/HTTPS
 URL, OIDC client and verified subject, approved artifact permissions, private

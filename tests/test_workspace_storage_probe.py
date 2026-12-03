@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -43,7 +44,8 @@ def test_actual_volume_primitives_and_audit_restart_preserve_existing_stores(vol
     assert report['status'] == 'passed'
     assert [row['name'] for row in report['checks']] == [
         'private_separate_directories',
-        'research_cross_process_lock', 'research_immutable_publication',
+        'research_cross_process_lock', 'research_cross_process_directory_lock',
+        'research_immutable_publication',
         'research_synced_replacement', 'research_directory_sync',
         'audit_cross_process_lock', 'audit_immutable_publication',
         'audit_synced_replacement', 'audit_directory_sync',
@@ -164,6 +166,50 @@ def test_lock_probe_detects_filesystem_that_does_not_exclude_other_processes(vol
     report = probe.check_workspace_storage(research, audit, run_probe=True)
     assert report['status'] == 'held'
     assert report['checks'][-1]['name'] == 'research_cross_process_lock'
+
+
+def test_research_volume_holds_if_directory_locks_are_unsupported(volumes, monkeypatch):
+    import fcntl
+
+    research, audit = volumes
+    before = files(research.parent)
+    flock = fcntl.flock
+
+    def regular_file_locks_only(descriptor, operation):
+        fd = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError('Directory locks are unsupported')
+        return flock(descriptor, operation)
+
+    monkeypatch.setattr(fcntl, 'flock', regular_file_locks_only)
+    report = probe.check_workspace_storage(research, audit, run_probe=True)
+
+    assert report['status'] == 'held'
+    assert report['checks'][-2:] == [
+        dict(name='research_cross_process_lock', status='passed'),
+        dict(name='research_cross_process_directory_lock', status='failed'),
+    ]
+    assert files(research.parent) == before
+    assert not list(research.parent.rglob('.workspace-storage-probe-*'))
+
+
+def test_research_volume_holds_if_descriptor_relative_links_are_unsupported(volumes, monkeypatch):
+    research, audit = volumes
+    before = files(research.parent)
+    link = os.link
+
+    def path_links_only(*args, dst_dir_fd=None, **kwargs):
+        if dst_dir_fd is not None:
+            raise OSError('Descriptor-relative links are unsupported')
+        return link(*args, **kwargs)
+
+    monkeypatch.setattr(os, 'link', path_links_only)
+    report = probe.check_workspace_storage(research, audit, run_probe=True)
+
+    assert report['status'] == 'held'
+    assert report['checks'][-1] == dict(name='research_immutable_publication', status='failed')
+    assert files(research.parent) == before
+    assert not list(research.parent.rglob('.workspace-storage-probe-*'))
 
 
 def test_optimized_child_still_rejects_a_different_audit_record(volumes, monkeypatch):

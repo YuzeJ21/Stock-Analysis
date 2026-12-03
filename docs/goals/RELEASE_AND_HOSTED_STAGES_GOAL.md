@@ -33,8 +33,8 @@ approval review rejected removing draft status without specific approval for
 the resulting review-notification change. External feedback remains deferred.
 
 The complete 1,237-file candidate was restored from existing Git objects and
-hash-verified retained files. Its tree is
-`4ad5edf001a199c24b0b8a959061ca9600bfa8f7`. The original local checkout and its
+hash-verified retained files. The corrected candidate tree is
+`13b6b94d1784938f762eab7321a7f99b10119142`. The original local checkout and its
 private outputs were preserved. Local network and loopback restrictions prevent
 dashboard startup/browser verification here; the existing GitHub runners execute
 those checks against the synchronized candidate.

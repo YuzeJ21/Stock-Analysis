@@ -16,12 +16,14 @@ BOUNDARY = (
     'retention, backup/restore and application rollback require separate verification.'
 )
 _LOCK_CHILD = """
-import fcntl, sys
-with open(sys.argv[1], 'rb') as handle:
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(23)
+import fcntl, os, sys
+descriptor = os.open(sys.argv[1], int(sys.argv[2]))
+try:
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(23)
+finally:
+    os.close(descriptor)
 """
 _AUDIT_WRITE_CHILD = """
 from src.workspace_audit import append_workspace_audit
@@ -64,15 +66,32 @@ def _child(source, *arguments, environment=None, expected=0):
         raise RuntimeError('Storage child check failed')
 
 
-def _lock_probe(directory):
+def _check_lock(descriptor, path, flags):
     import fcntl
 
-    descriptor = os.open(directory / 'lock', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, 'wb') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _child(_LOCK_CHILD, directory / 'lock', expected=23)
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        _child(_LOCK_CHILD, directory / 'lock')
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _child(_LOCK_CHILD, path, flags, expected=23)
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+    _child(_LOCK_CHILD, path, flags)
+
+
+def _lock_probe(directory):
+    path = directory / 'lock'
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        _check_lock(descriptor, path, flags)
+    finally:
+        os.close(descriptor)
+
+
+def _directory_lock_probe(directory):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(directory, flags)
+    try:
+        _check_lock(descriptor, directory, flags)
+    finally:
+        os.close(descriptor)
 
 
 def _write_synced(path, contents):
@@ -87,15 +106,19 @@ def _write_synced(path, contents):
 def _publication_probe(directory):
     pending, published = directory / 'pending', directory / 'published'
     _write_synced(pending, b'original-storage-probe')
-    os.link(pending, published, follow_symlinks=False)
-    left, right = pending.stat(), published.stat()
-    if ((left.st_dev, left.st_ino) != (right.st_dev, right.st_ino)
-            or left.st_nlink != 2 or published.read_bytes() != b'original-storage-probe'):
-        raise OSError('Hard-link publication unavailable')
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.link(pending, published, follow_symlinks=False)
-    except FileExistsError:
-        return
+        os.link(pending, published.name, dst_dir_fd=descriptor, follow_symlinks=False)
+        left, right = pending.stat(), published.stat()
+        if ((left.st_dev, left.st_ino) != (right.st_dev, right.st_ino)
+                or left.st_nlink != 2 or published.read_bytes() != b'original-storage-probe'):
+            raise OSError('Hard-link publication unavailable')
+        try:
+            os.link(pending, published.name, dst_dir_fd=descriptor, follow_symlinks=False)
+        except FileExistsError:
+            return
+    finally:
+        os.close(descriptor)
     raise OSError('Existing publication was not held')
 
 
@@ -143,7 +166,10 @@ def check_workspace_storage(research_root=None, audit_directory=None, *, run_pro
                 prefix='.workspace-storage-probe-', dir=root))))
                 for label, root in (('research', research), ('audit', audit))]
             for label, directory in volumes:
-                for name, operation in (('cross_process_lock', _lock_probe),
+                lock_checks = [('cross_process_lock', _lock_probe)]
+                if label == 'research':
+                    lock_checks.append(('cross_process_directory_lock', _directory_lock_probe))
+                for name, operation in (*lock_checks,
                         ('immutable_publication', _publication_probe),
                         ('synced_replacement', _replacement_probe), ('directory_sync', _directory_sync)):
                     current = label + '_' + name

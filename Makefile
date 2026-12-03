@@ -1387,8 +1387,16 @@ private-beta-readiness:
 	@python3 -m src.private_beta_readiness
 
 .PHONY: workspace-storage-check
+ifneq ($(filter workspace-storage-check,$(MAKECMDGOALS)),)
+unexport RESEARCH_ROOT AUDIT_DIRECTORY RUN_PROBE
+endif
+workspace-storage-check: export STOCK_RESEARCH_PROBE_RESEARCH_ROOT := $(value RESEARCH_ROOT)
+workspace-storage-check: export STOCK_RESEARCH_PROBE_AUDIT_DIRECTORY := $(value AUDIT_DIRECTORY)
+workspace-storage-check: export STOCK_RESEARCH_PROBE_RUN := $(value RUN_PROBE)
 workspace-storage-check:
-	@python3 -B -m src.workspace_storage_probe --research-root "$(RESEARCH_ROOT)" --audit-directory "$(AUDIT_DIRECTORY)" $(if $(filter 1,$(RUN_PROBE)),--run-probe,)
+	@set -- --research-root "$$STOCK_RESEARCH_PROBE_RESEARCH_ROOT" --audit-directory "$$STOCK_RESEARCH_PROBE_AUDIT_DIRECTORY"; \
+	if [ "$$STOCK_RESEARCH_PROBE_RUN" = 1 ]; then set -- "$$@" --run-probe; fi; \
+	exec python3 -B -m src.workspace_storage_probe "$$@"
 
 .PHONY: research-journey-check
 research-journey-check:
