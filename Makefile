@@ -1386,6 +1386,10 @@ hosted-demo-readiness:
 private-beta-readiness:
 	@python3 -m src.private_beta_readiness
 
+.PHONY: workspace-storage-check
+workspace-storage-check:
+	@python3 -B -m src.workspace_storage_probe --research-root "$(RESEARCH_ROOT)" --audit-directory "$(AUDIT_DIRECTORY)" $(if $(filter 1,$(RUN_PROBE)),--run-probe,)
+
 .PHONY: research-journey-check
 research-journey-check:
 	$(NO_WRITE_GUARD) python3 -B -m src.research_journey_gate

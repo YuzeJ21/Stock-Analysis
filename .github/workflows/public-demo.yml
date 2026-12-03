@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/public-demo.yml
       - pyproject.toml
+      - Makefile
       - README.md
       - ROADMAP.md
       - docs/goals/PUBLIC_RESEARCH_EVALUATION_GOAL.md
@@ -33,6 +34,7 @@ on:
       - src/company_workbench_ui.py
       - src/online_research_tools_ui.py
       - src/workspace_audit.py
+      - src/workspace_storage_probe.py
       - tests/test_research_ledger_publication.py
       - tests/test_research_ledger_lock.py
       - tests/test_research_thesis_journal.py
@@ -44,6 +46,7 @@ on:
       - tests/test_company_research_notes_ui.py
       - tests/test_research_record_authoring_ui.py
       - tests/test_workspace_audit_browser.py
+      - tests/test_workspace_storage_probe.py
       - tests/test_workspace_evidence_policy.py
       - tests/test_workspace_evidence_policy_browser.py
       - tests/test_workspace_authorized_storage.py
@@ -121,6 +124,7 @@ jobs:
           tests/test_self_service_workbench_ui.py
           tests/test_company_workbench_sections.py
           tests/test_workspace_audit.py
+          tests/test_workspace_storage_probe.py
           tests/test_online_company_workflow_browser.py
           tests/test_workspace_authorization_browser.py
           tests/test_workspace_audit_browser.py
