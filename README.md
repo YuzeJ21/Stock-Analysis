@@ -144,7 +144,7 @@ The supported workflow is research-only. Investment advice, broker account actio
 | --- | --- |
 | **Available today** | A local research beta with online filing checks, financial trends, peer valuation, scenarios, notes, and saved evidence replay. Discover includes five dated venue reviews and a separate twelve-company capability study. |
 | **Verified examples** | GitHub Pages serves the static public demo and the dated AMD filing case. The local Workbench and Monitor support saved SEC evidence reviews for NEM, AMD, and DUK. |
-| **Next** | Continue internal workflow review and protect saved research notes from interrupted writes. External feedback is deferred by the owner. [Evaluation goal](docs/goals/PUBLIC_RESEARCH_EVALUATION_GOAL.md) |
+| **Next** | Verify the retained-evidence release against the full engineering and dashboard gates, then configure an owner-only hosted trial. Saved-note recovery and retained-only workspace controls are implemented. External feedback remains deferred. [Execution goals](docs/goals/RELEASE_AND_HOSTED_STAGES_GOAL.md) |
 | **Later gates** | Hosted full-workspace operation, verification of authentication and private workspaces in the intended host, operated data rights, hosted audit continuity and retention, provider reliability, independent user evidence, and commercial validation. The operated pilot remains on hold. [Private pilot audit](docs/PILOT_READINESS_AUDIT.md#workbench-and-monitor-private-pilot) |
 
 The [read-only feedback summary](docs/PILOT_FEEDBACK_SUMMARY.md) separates tested revisions and delivery modes, retains failed initial attempts, and distinguishes stated intent from completed return visits. It summarizes operator-declared sessions; it does not verify participants or approve a pilot.

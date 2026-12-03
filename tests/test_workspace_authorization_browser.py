@@ -144,13 +144,19 @@ def _ready_note(page, expect, width, active_entry_id, note):
     expect(thesis_id).to_have_value("thesis-one")
     expect(page.get_by_role("combobox", name="Supersedes Entry Id", exact=True)).to_have_value(active_entry_id)
     now = datetime.now(timezone.utc)
-    values = {"Summary": note, "Reviewer": "Synthetic workspace reviewer",
-              "Effective At": (now - timedelta(hours=1)).isoformat(), "Confidence": "0.50",
+    values = {"Summary": note, "Effective At": (now - timedelta(hours=1)).isoformat(),
+              "Reviewer": "Synthetic workspace reviewer", "Confidence": "0.50",
               "Review Due Date": (now + timedelta(days=7)).date().isoformat()}
     for label, value in values.items():
-        page.get_by_role("textbox", name=label, exact=True).fill(value)
-    page.get_by_role("textbox", name="Review Due Date", exact=True).press("Tab")
-    _settle(page, width)
+        field = page.get_by_role("textbox", name=label, exact=True)
+        field.fill(value)
+        # Each blur commits a Streamlit widget and can replace later inputs.
+        # Finish that rerun before interacting with the next draft field.
+        field.press("Tab")
+        _settle(page, width)
+        expect(field).to_have_value(value)
+    for label, value in values.items():
+        expect(page.get_by_role("textbox", name=label, exact=True)).to_have_value(value)
     validate = page.get_by_role("button", name="Validate and preview", exact=True)
     expect(validate).to_be_enabled()
     validate.press("Enter")

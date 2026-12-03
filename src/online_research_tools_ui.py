@@ -441,7 +441,7 @@ def render_online_tools(st, section, bundle):
             st.json({key: context.get(key) for key in ('filing_inventory', 'filing_coverage', 'source_receipts', 'gaps')}, expanded=False)
 
 
-def render_online_research_monitor(st, *, profile_key, monitor_origin=None):
+def render_online_research_monitor(st, *, profile_key, monitor_origin=None, retained_only=False):
     if _mode_reason('research'):
         st.info('Personal online research snapshots are unavailable in this workspace.')
         return
@@ -450,7 +450,8 @@ def render_online_research_monitor(st, *, profile_key, monitor_origin=None):
         list_research_context_scopes, list_research_contexts, load_research_context,
     )
     st.markdown('### Saved online research updates')
-    st.caption('Private company-context snapshots, separate from the saved SEC evidence review counts. Monitor checks saved observations; use Research company for new online filings.')
+    st.caption('Monitor checks approved saved observations.' if retained_only else
+        'Private company-context snapshots, separate from the saved SEC evidence review counts. Monitor checks saved observations; use Research company for new online filings.')
     try:
         index = list_research_context_scopes(profile_key, project_root=PROJECT_ROOT)
         if index.get('errors'):

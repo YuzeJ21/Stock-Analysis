@@ -9,6 +9,8 @@ on:
       - ROADMAP.md
       - docs/goals/PUBLIC_RESEARCH_EVALUATION_GOAL.md
       - docs/goals/OPERATED_RESEARCH_PILOT_GOAL.md
+      - docs/goals/OWNER_RETAINED_EVIDENCE_GOAL.md
+      - docs/WORKSPACE_AUTHORIZATION.md
       - docs/internal/COMMERCIAL_RESEARCH_BETA_CONTINUATION_GOAL_PROMPT.md
       - scripts/build_amd_demo.py
       - scripts/build_company_demo.py
@@ -25,6 +27,11 @@ on:
       - src/company_research_notes.py
       - src/company_research_notes_ui.py
       - src/workspace_authorization.py
+      - src/workspace_authorization_ui.py
+      - src/workspace_evidence_policy.py
+      - src/online_research_context_store.py
+      - src/company_workbench_ui.py
+      - src/online_research_tools_ui.py
       - src/workspace_audit.py
       - tests/test_research_ledger_publication.py
       - tests/test_research_ledger_lock.py
@@ -37,6 +44,9 @@ on:
       - tests/test_company_research_notes_ui.py
       - tests/test_research_record_authoring_ui.py
       - tests/test_workspace_audit_browser.py
+      - tests/test_workspace_evidence_policy.py
+      - tests/test_workspace_evidence_policy_browser.py
+      - tests/test_workspace_authorized_storage.py
       - tests/test_online_company_workflow_browser.py
       - tests/test_workspace_authorization_browser.py
       - tests/test_company_public_demo.py
@@ -102,6 +112,14 @@ jobs:
           tests/test_company_research_notes_ui.py
           tests/test_hosted_access_control.py
           tests/test_workspace_authorization.py
+          tests/test_workspace_authorized_storage.py
+          tests/test_sec_workspace_authorized_storage.py
+          tests/test_workspace_record_ledger_guards.py
+          tests/test_workspace_evidence_policy.py
+          tests/test_workspace_evidence_policy_browser.py
+          tests/test_online_research_context_store.py
+          tests/test_self_service_workbench_ui.py
+          tests/test_company_workbench_sections.py
           tests/test_workspace_audit.py
           tests/test_online_company_workflow_browser.py
           tests/test_workspace_authorization_browser.py
