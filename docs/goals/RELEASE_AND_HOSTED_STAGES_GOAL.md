@@ -1,6 +1,6 @@
 # Execution goals: release and hosted stages
 
-Updated December 2, 2026. External participant feedback remains deferred.
+Updated December 3, 2026. External participant feedback remains deferred.
 The public static demo is available; the protected hosted workspace has no
 verified deployment. These stages retain that distinction.
 
@@ -24,13 +24,17 @@ The prior release merged through [PR #129](https://github.com/YuzeJ21/Stock-Anal
 at `5a729ee90db1f93082194a6d5cbd4d852a87fea0`; its tree matches the fully
 verified `42cbae2745d58993f743258d6e2a33925ce8ca77` release. The retained-evidence
 follow-up is [draft PR #130](https://github.com/YuzeJ21/Stock-Analysis/pull/130),
-targeting `main`. At `f9e18b06433e739196409341e7352791cc0fc27a`, its focused
-workflow passed 672 checks with zero skips. These results do not establish
-complete release verification for a later candidate.
+targeting `main`. Corrected head `c7b685c427dafa842db1e24ea507f90fe3afc152`
+passed 10,870 full-suite tests, three optional skips, four warnings, startup,
+all six route renders, 109 journeys (6/6 mandatory), 396 release regressions,
+672 focused checks with zero skips, wording and hygiene. [Complete release record](https://github.com/YuzeJ21/Stock-Analysis/pull/130).
+These results belong to that revision. Integration is still pending: automatic
+approval review rejected removing draft status without specific approval for
+the resulting review-notification change. External feedback remains deferred.
 
 The complete 1,237-file candidate was restored from existing Git objects and
-hash-verified retained files. Its tree is
-`4ad5edf001a199c24b0b8a959061ca9600bfa8f7`. The original local checkout and its
+hash-verified retained files. The corrected candidate tree is
+`13b6b94d1784938f762eab7321a7f99b10119142`. The original local checkout and its
 private outputs were preserved. Local network and loopback restrictions prevent
 dashboard startup/browser verification here; the existing GitHub runners execute
 those checks against the synchronized candidate.
@@ -44,7 +48,7 @@ case, three skips and four warnings in 3,213 seconds. The preview rejected an
 empty Reviewer after the helper filled multiple rerendering widgets without
 settling each one. The helper now blurs, settles and checks every field, then
 rechecks the complete draft before preview. It retains all authorization, audit,
-save and isolation assertions. The corrected candidate requires fresh verification.
+save and isolation assertions. The corrected candidate passed all release gates above.
 
 ## Stage 2 — owner-only hosted trial
 
@@ -59,6 +63,8 @@ save and isolation assertions. The corrected candidate requires fresh verificati
 
 The [hosted trial setup](OPERATED_RESEARCH_PILOT_GOAL.md#concrete-setup) supplies
 the existing topology, environment settings and operating acceptance criteria.
+The [storage probe](OWNER_STORAGE_PROBE_GOAL.md) executes the storage-capability
+part independently using disposable files on explicitly supplied private volumes.
 No hosting service/URL, OIDC client/subject, actual private storage destinations,
 artifact permission evidence or named operating owner has been supplied. These
 are required deployment inputs. Empty version-two grants keep all research held.
