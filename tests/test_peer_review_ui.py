@@ -87,3 +87,77 @@ def test_saved_peer_preview_rechecks_evidence_without_writing_or_reusing_answers
     assert app.warning and not app.code
     app.selectbox[1].select("CCC").run()
     assert not app.checkbox[0].value and not app.text_area[0].value and not app.code
+
+
+def _add_staged_pairs(root):
+    data = root / "data/local"
+    (data / "reports/ticker_readiness_report.csv").write_text("ticker\nAAA\nBBB\nCCC\nDDD\n")
+    pending = data / "imports/peers.csv"
+    pending.write_text(
+        pending.read_text().replace("example.test/b", "example.test/revised")
+        + "BBB,AAA,cloud,Tech,Services,https://example.test/staged,2026-06-01\n"
+        + "BBB,DDD,cloud,Tech,Services,https://example.test/second,2026-06-01\n"
+    )
+    return pending
+
+
+def test_staged_only_company_gets_its_own_read_only_review(local_review):
+    pending = _add_staged_pairs(local_review)
+    original = {p: p.read_bytes() for p in local_review.rglob("*.csv")}
+    app = _render(local_review, focus="BBB")
+    saved = next(item for item in app.selectbox if item.label == "Company to review")
+    staged = next(item for item in app.selectbox if item.label == "Company with staged changes")
+    assert saved.options == ["AAA"] and saved.value is None
+    assert staged.options == ["AAA", "BBB"] and staged.value == "BBB"
+    table = app.dataframe[0].value
+    assert table["Peer"].tolist() == ["AAA", "DDD"]
+    assert set(table["Change"]) == {"New"}
+    assert set(table["Staged source"]) == {"https://example.test/staged", "https://example.test/second"}
+    assert "peer role" in table["Needs review"].iloc[0] and "comparability" in table["Needs review"].iloc[0]
+    assert "Saved source" not in table
+    assert not app.text_input and not app.code and not app.button
+    staged.select("AAA").run()
+    revised = app.dataframe[0].value
+    assert revised["Saved source"].tolist() == ["https://example.test/b"]
+    assert revised["Staged source"].tolist() == ["https://example.test/revised"]
+    assert revised["Change"].tolist() == ["Changed"]
+    assert "private" not in revised.to_string()
+    assert {p: p.read_bytes() for p in local_review.rglob("*.csv")} == original
+    pending.unlink()
+    app.run()
+    assert not app.dataframe and all(x.label != "Company with staged changes" for x in app.selectbox)
+
+
+def test_staged_review_remains_available_when_there_are_no_held_saved_pairs(local_review):
+    _add_staged_pairs(local_review)
+    report = local_review / "data/local/reports/peer_readiness_report.csv"
+    report.write_text("ticker,mapping_status,peer_valuation_comparison_ready,peer_blocker_type\n"
+                      "BBB,missing_mapping,False,missing_peer_mapping\n")
+    app = _render(local_review, focus="BBB")
+    assert [item.label for item in app.selectbox] == ["Company with staged changes"]
+    assert app.dataframe[0].value["Peer"].tolist() == ["AAA", "DDD"]
+    assert "valuation" in " ".join(item.value for item in app.caption).lower()
+
+
+def test_changed_peer_review_shows_earlier_source_and_changed_valuation_choice(local_review):
+    data = local_review / "data/local"
+    header = ("ticker,peer_ticker,peer_group,source,as_of_date,peer_role,relationship_rationale,"
+              "comparability_basis,valuation_anchor_eligible\n")
+    saved = "AAA,BBB,cloud,annual report,2026-05-01,core_peer,Shared market,Similar margins,yes\n"
+    (data / "peers.csv").write_text(header + saved)
+    (data / "imports/peers.csv").write_text(header + saved.replace("2026-05-01", "2026-01-01").replace(",yes", ",no"))
+    app = _render(local_review, focus="AAA")
+    comparison = next(item.value for item in app.dataframe if "Needs review" in item.value)
+    assert "older source date" in comparison["Needs review"].iloc[0]
+    assert comparison["Staged valuation use"].tolist() == ["no"]
+    assert comparison["Saved valuation use"].tolist() == ["yes"]
+    assert not app.button and not app.text_input
+
+
+@pytest.mark.parametrize("profile,mode", [("demo", "local"), ("local", "workspace"), ("default", "local")])
+def test_staged_changes_never_appear_in_other_workspaces(local_review, monkeypatch, profile, mode):
+    _add_staged_pairs(local_review)
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", profile)
+    monkeypatch.setenv("STOCK_RESEARCH_ACCESS_MODE", mode)
+    app = _render(local_review, focus="BBB")
+    assert not app.selectbox and not app.dataframe and not app.expander

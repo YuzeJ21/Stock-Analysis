@@ -16,12 +16,66 @@ from src.peer_mapping_source_review import (
     build_peer_mapping_source_review_packet,
     build_peer_mapping_writeback_guard,
 )
+from src.staged_peer_review import load_staged_peer_review
 from src.workspace_authorization import protected_workspace_mode
 
 
 def render_saved_peer_reviews(st, root: Path, report: pd.DataFrame | None, *, focus: str, operator: bool) -> None:
     if protected_workspace_mode() or resolve_data_profile(project_root=root).name != "local":
         return
+    _render_saved(st, root, report, focus, operator)
+    _render_staged(st, root, focus, operator)
+
+
+def _render_staged(st, root: Path, focus: str, operator: bool) -> None:
+    review = load_staged_peer_review(root)
+    if review.warning:
+        st.warning(review.warning)
+        return
+    if not review.rows and not review.excluded:
+        return
+
+    tickers = sorted({row.ticker for row in review.rows})
+    additions = sum(row.status == "new" for row in review.rows)
+    with st.expander("Compare staged peer relationships", expanded=focus in tickers):
+        st.caption(
+            f"{additions:,} new · {len(review.rows) - additions:,} changed · {review.unchanged:,} unchanged. "
+            "This preview leaves saved relationships, coverage and valuation eligibility unchanged."
+        )
+        if review.excluded:
+            st.caption(
+                f"Excluded {review.excluded:,} rows. Check for candidates, duplicate pairs or tickers outside the company list."
+            )
+        if not tickers:
+            return
+        ticker = st.selectbox(
+            "Company with staged changes", tickers, index=tickers.index(focus) if focus in tickers else None,
+            key=f"staged-peer-company-{operator}-{focus}",
+        )
+        if ticker not in tickers:
+            return
+        rows = [row for row in review.rows if row.ticker == ticker]
+        show_saved = any(row.status == "changed" for row in rows)
+        comparison = []
+        for row in rows:
+            item = {
+                "Peer": row.peer_ticker, "Change": row.status.title(), "Group": row.peer_group,
+                "Needs review": ", ".join(field.replace("_", " ") for field in row.missing_fields)
+                or "Verify source and comparison",
+                "Staged date": row.as_of_date, "Staged source": row.source,
+            }
+            if show_saved:
+                item.update({"Saved date": row.saved_as_of_date, "Saved source": row.saved_source})
+            for label, staged, saved in row.review_fields:
+                item[f"Staged {label}"] = staged
+                if show_saved:
+                    item[f"Saved {label}"] = saved
+            comparison.append(item)
+        st.dataframe(pd.DataFrame(comparison), hide_index=True, width="stretch")
+        st.caption("Check each source, the business model and material differences before using a peer in valuation.")
+
+
+def _render_saved(st, root: Path, report: pd.DataFrame | None, focus: str, operator: bool) -> None:
     tickers = peer_review_tickers(report)
     if not tickers:
         return
