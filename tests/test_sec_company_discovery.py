@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+from http.client import IncompleteRead, LineTooLong
 import json
+from urllib.error import HTTPError
 from datetime import datetime, timezone
 
 import pytest
@@ -148,6 +150,36 @@ def test_fetch_protocol_error_does_not_expose_exception_text() -> None:
     assert result["reason"] == "sec_fetch_unavailable"
     assert result["candidates"] == []
     assert "private diagnostic" not in str(result)
+
+
+@pytest.mark.parametrize("error, status", [
+    (IncompleteRead(b"private partial response"), "connection_interrupted"),
+    (LineTooLong("private header"), None),
+])
+def test_search_holds_unreadable_http_responses(error, status):
+    from src.providers.sec_company_discovery import search_sec_company_candidates
+
+    def failed_fetch(url, agent):
+        raise error
+
+    result = search_sec_company_candidates("FICT", user_agent="Tool contact@example.com", fetcher=failed_fetch)
+    assert result["status"] == "unavailable" and result["candidates"] == []
+    assert result.get("transport_status") == status
+    assert "private" not in str(result)
+
+
+def test_rate_limit_is_visible_without_exposing_the_request() -> None:
+    from src.online_company_search import online_company_results_html
+    from src.providers.sec_company_discovery import search_sec_company_candidates
+
+    def limited(url, _agent):
+        raise HTTPError(url, 429, "private diagnostic", None, None)
+
+    result = search_sec_company_candidates("NVDA", user_agent="Research Tool contact@example.com", fetcher=limited)
+    html = online_company_results_html(result, saved_tickers=())
+    assert result["transport_status"] == "rate_limited" and result["candidates"] == []
+    assert "SEC company search is rate limiting requests" in html
+    assert "private diagnostic" not in html
 
 
 def test_redirected_response_is_not_accepted_as_official_sec_source(monkeypatch: pytest.MonkeyPatch) -> None:

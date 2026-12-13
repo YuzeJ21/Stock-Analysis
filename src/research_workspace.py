@@ -1711,6 +1711,7 @@ def return_to_research_workbench(st, origin: MonitorOrigin) -> None:
 # deep links for modified clicks or when the Streamlit control is unavailable.
 RESEARCH_MONITOR_NAVIGATION_BRIDGE = """<style>
 .st-key-research-nav-monitor {display:none!important}
+[class*="st-key-open-sec-match-"] {display:none!important}
 </style>
 <script>
 (() => {
@@ -1718,10 +1719,12 @@ RESEARCH_MONITOR_NAVIGATION_BRIDGE = """<style>
   window.__stockResearchMonitorNavigation = true;
   document.addEventListener('click', (event) => {
     if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const link = event.target?.closest?.('nav.research-workflow-navigation a[data-research-session-route], a.sec-review-link[data-research-session-route]');
+    const link = event.target?.closest?.('nav.research-workflow-navigation a[data-research-session-route], a.sec-review-link[data-research-session-route], a[data-research-company-result]');
     const route = link?.dataset.researchSessionRoute;
+    const company = link?.dataset.researchCompanyResult;
     const selector = route === 'monitor' ? '.st-key-research-nav-monitor button'
-      : route === 'workbench' ? '.st-key-monitor-return-to-workbench button' : null;
+      : route === 'workbench' ? '.st-key-monitor-return-to-workbench button'
+      : /^open-sec-match-[0-9]{10}-[a-f0-9]+$/.test(company || '') ? '.st-key-' + company + ' button' : null;
     const button = selector && document.querySelector(selector);
     if (!button || button.disabled) return;
     event.preventDefault();
@@ -1775,10 +1778,20 @@ def research_monitor_handoff_href(ticker: str, *, online: bool = False, sec_pair
     return "?" + urlencode(query)
 
 
+def research_workspace_masthead_html() -> str:
+    """Present the project identity above the local research workflow."""
+    return (
+        "<header class='personal-research-masthead'>"
+        "<a class='research-workspace-brand' href='?mode=research&amp;page=research-desk' target='_self' "
+        "aria-label='Stock Research Command Center home'><strong>Stock Research Command Center</strong></a>"
+        "<span class='personal-research-scope'>Personal research</span></header>"
+    )
+
+
 def research_workflow_navigation_html(
     *, active_page: str, ticker: str = "", monitor_handoff: bool = False, online_workbench: bool = False,
     monitor_origin: MonitorOrigin | None = None,
-    notes_cik: str | None = None, replay_query=None,
+    notes_cik: str | None = None, replay_query=None, sidebar_layout: bool = False,
 ) -> str:
     """Render the deterministic Personal Research route sequence."""
 
@@ -1831,11 +1844,18 @@ def research_workflow_navigation_html(
         if evidence_label
         else ""
     )
+    lead = (
+        "<p class='personal-workflow-title'>Research workflow</p>"
+        if sidebar_layout
+        else
+        "<a class='research-workspace-brand' href='?mode=research&amp;page=research-desk' target='_self' "
+        "aria-label='Stock Research Command Center home'><strong>Stock Research Command Center</strong></a>"
+    )
+    layout = " data-workspace-layout='rail'" if sidebar_layout else ""
     return (
-        "<nav class='research-workflow-navigation' data-sr-region='workflow-nav' aria-label='Personal research workflow'>"
-        "<a class='research-workspace-brand' href='?mode=research&amp;page=research-desk' target='_self'>"
-        "<span>Readiness-first</span><strong>Stock Research Command Center</strong></a>"
-        f"<div class='research-workflow-routes'>{''.join(links)}{evidence_current}</div>"
+        f"<nav class='research-workflow-navigation' data-sr-region='workflow-nav' "
+        f"aria-label='Personal research workflow'{layout}>"
+        f"{lead}<div class='research-workflow-routes'>{''.join(links)}{evidence_current}</div>"
         "<details class='research-workspace-mode' aria-label='Workspace mode'>"
         "<summary>Other workspaces</summary><div class='research-workspace-mode-links'>"
         "<a href='?mode=public' target='_self'>Public</a>"

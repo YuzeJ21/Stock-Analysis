@@ -37,6 +37,7 @@ from src.providers.local_importer import apply_import_merge, preview_import_merg
 from src.providers.local_templates import write_import_staging_files, write_local_data_templates
 from src.providers.mock_market_data import MockMarketDataProvider
 from src.providers.sec_companyfacts import build_sec_fundamentals_rows, write_sec_fundamentals_import
+from src.saved_peer_readiness import guard_saved_peer_rows, peer_valuation_held
 from src.sec_filing_share_stage import stage_sec_filing_share_count_rows
 from src.providers.yfinance_provider import build_yfinance_fundamentals_rows
 from src.paths import format_path_context, resolve_data_dir, resolve_outputs_dir, resolve_project_root
@@ -2880,7 +2881,7 @@ def _stock_report_unlock_command_lines(
     return lines
 
 
-def _load_local_context(ticker: str, output_dir: Path, data_dir: Path) -> dict[str, Any]:
+def _load_local_context(ticker: str, output_dir: Path, data_dir: Path, *, root: Path | None = None) -> dict[str, Any]:
     symbol = ticker.upper().strip()
 
     def row_from(path: Path) -> dict[str, Any]:
@@ -2894,25 +2895,47 @@ def _load_local_context(ticker: str, output_dir: Path, data_dir: Path) -> dict[s
             return {}
         return matches.iloc[-1].to_dict()
 
+    peer = row_from(data_dir / "reports" / "peer_readiness_report.csv")
     return {
         "readiness": row_from(data_dir / "reports" / "ticker_readiness_report.csv"),
         "decision": row_from(output_dir / "research_decisions.csv"),
         "price_coverage": row_from(data_dir / "price_coverage_report.csv"),
         "dcf": row_from(data_dir / "dcf_readiness.csv"),
-        "peer": row_from(data_dir / "reports" / "peer_readiness_report.csv"),
+        "peer": guard_saved_peer_rows([peer], root=resolve_project_root(root))[0] if peer else {},
         "earnings": row_from(data_dir / "earnings_readiness.csv"),
         "analyst_estimates": row_from(data_dir / "analyst_estimates_readiness.csv"),
     }
 
 
-def build_stock_report_markdown(report: StockReport, local_context: dict[str, Any] | None = None) -> str:
-    payload = report.to_dict()
-    local_context = local_context or {}
+def _report_peer_inputs(local_context: dict[str, Any], payload: dict[str, Any]) -> tuple[dict, dict, dict]:
+    """Keep the valuation summary and detailed peer evidence consistent in both reports."""
     readiness = dict(local_context.get("readiness", {}))
+    peer = local_context.get("peer", {})
+    valuation_readiness = payload.get("valuation_readiness") or {}
+    if not peer_valuation_held(
+        readiness, peer, payload, payload.get("readiness"), valuation_readiness,
+        payload.get("peer_context"), payload.get("peer_analysis"), valuation_readiness.get("peer_summary"),
+    ):
+        return readiness, peer, payload
+
+    # Report summaries use peer_ready for valuation. Preserve the separate trend flag.
+    readiness["peer_ready"] = False
+    peer = {**peer, "peer_ready": False, "peer_valuation_ready": False,
+            "peer_valuation_comparison_ready": False, "peer_dcf_comparison_ready": False}
+    valuation = payload.get("valuation_snapshot") or {}
+    relative = valuation.get("relative_valuation") or {}
+    if relative.get("status") in {"calculated", "partial"}:
+        held = dict(status="insufficient_data", peer_count=peer.get("peer_count"), missing_fields=["trusted_peer_inputs"])
+        payload = {**payload, "valuation_snapshot": {**valuation, "relative_valuation": held}}
+    return readiness, peer, payload
+
+
+def build_stock_report_markdown(report: StockReport, local_context: dict[str, Any] | None = None) -> str:
+    local_context = local_context or {}
+    readiness, peer, payload = _report_peer_inputs(local_context, report.to_dict())
     decision = local_context.get("decision", {})
     coverage = local_context.get("price_coverage", {})
     dcf = local_context.get("dcf", {})
-    peer = local_context.get("peer", {})
     earnings = local_context.get("earnings", {})
     estimates = local_context.get("analyst_estimates", {})
     valuation_readiness = payload.get("valuation_readiness", {})
@@ -3451,15 +3474,14 @@ def build_stock_report_markdown(report: StockReport, local_context: dict[str, An
 
 def build_readiness_only_markdown(ticker: str, local_context: dict[str, Any], failure_reason: str = "") -> str:
     symbol = ticker.upper().strip()
-    readiness = local_context.get("readiness", {})
+    if not local_context.get("readiness"):
+        raise LookupError(f"No readiness row was found for {symbol}.")
+    readiness, peer, _ = _report_peer_inputs(local_context, {})
     decision = local_context.get("decision", {})
     coverage = local_context.get("price_coverage", {})
     dcf = local_context.get("dcf", {})
-    peer = local_context.get("peer", {})
     earnings = local_context.get("earnings", {})
     estimates = local_context.get("analyst_estimates", {})
-    if not readiness:
-        raise LookupError(f"No readiness row was found for {symbol}.")
     asset_type = _display_value(readiness.get("asset_type"))
     dcf_status_text = "excluded" if "dcf" in str(readiness.get("excluded_features", "")).lower() or asset_type.lower() in {"etf", "index_proxy", "fund"} else "ready" if readiness.get("dcf_ready") else "blocked"
     earnings_ready = readiness.get("earnings_ready")
@@ -4293,6 +4315,8 @@ def main() -> None:
             print(f"{result['status']}: {result['warnings'][0]}")
         else:
             print_paths()
+            for warning in result["warnings"]:
+                print(warning)
             for item in result["files"]:
                 validation = item["validation"]
                 print(
@@ -4301,6 +4325,8 @@ def main() -> None:
                     f"required_missing={','.join(validation['missing_required_columns']) or '-'} "
                     f"warnings={'; '.join(validation['warnings']) or '-'}"
                 )
+        if result["status"] == "invalid":
+            raise SystemExit(1)
         return
 
     if args.preview_import_merge:
@@ -4312,6 +4338,8 @@ def main() -> None:
             print(f"{result['status']}: {result['warnings'][0]}")
         else:
             print_paths()
+            for warning in result["warnings"]:
+                print(warning)
             for item in result["preview"]:
                 print(
                     f"{item['file_name']}: status={item['status']} "
@@ -4319,6 +4347,8 @@ def main() -> None:
                     f"skipped={item['skipped_rows']} "
                     f"warnings={'; '.join(item['warnings']) or '-'}"
                 )
+        if result["status"] == "invalid":
+            raise SystemExit(1)
         return
 
     if args.apply_import_merge:
@@ -4330,12 +4360,15 @@ def main() -> None:
             print(f"{result['status']}: {result['warnings'][0]}")
         elif result["status"] == "refused_invalid_imports":
             print_paths()
-            print("refused_invalid_imports: staged files contain invalid required columns.")
+            print("refused_invalid_imports: no files changed. Review the selection and validation results.")
+            for warning in result["warnings"]:
+                print(warning)
             for item in result["preview"]:
                 if item["status"] == "invalid":
                     print(
                         f"{item['file_name']}: invalid required_missing="
-                        f"{','.join(item.get('missing_required_columns', [])) or '-'}"
+                        f"{','.join(item.get('missing_required_columns', [])) or '-'} "
+                        f"warnings={'; '.join(item['warnings']) or '-'}"
                     )
         else:
             print_paths()
@@ -4345,6 +4378,8 @@ def main() -> None:
                     f"new={item['new_rows']} updated={item['updated_rows']} unchanged={item['unchanged_rows']} "
                     f"skipped={item['skipped_rows']} backup={item['backup_path'] or '-'}"
                 )
+        if result["status"] == "refused_invalid_imports":
+            raise SystemExit(1)
         return
 
     if args.sec_stage_fundamentals:
@@ -4797,10 +4832,10 @@ def main() -> None:
             export_stock_report_markdown(
                 report,
                 markdown_path,
-                local_context=_load_local_context(report.ticker, cli_output_dir, cli_data_dir),
+                local_context=_load_local_context(report.ticker, cli_output_dir, cli_data_dir, root=cli_base_dir),
             )
     except (FileNotFoundError, LookupError, RuntimeError, ValueError) as exc:
-        local_context = _load_local_context(args.ticker, cli_output_dir, cli_data_dir)
+        local_context = _load_local_context(args.ticker, cli_output_dir, cli_data_dir, root=cli_base_dir)
         if (
             args.provider == "local"
             and isinstance(exc, LookupError)

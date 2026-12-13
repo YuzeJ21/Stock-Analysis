@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import shutil
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from src.providers.local_schemas import LOCAL_DATASET_SCHEMAS, normalize_columns, validate_local_dataframe, validate_local_dataset
+from src.csv_publication import atomic_write_frame, backup_csv
+from src.paths import resolve_data_dir, resolve_data_profile
+from src.providers.local_schemas import LOCAL_DATASET_SCHEMAS, normalize_columns, validate_local_dataframe
 
 
 IMPORT_FILE_SPECS: dict[str, dict[str, Any]] = {
@@ -21,12 +22,13 @@ IMPORT_FILE_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
-def _resolve_import_dir(base_dir: Path, import_dir: Path | None = None) -> Path:
-    return import_dir or (base_dir / "data" / "imports")
-
-
-def _resolve_data_dir(base_dir: Path, data_dir: Path | None = None) -> Path:
-    return data_dir or (base_dir / "data")
+def _resolve_import_paths(
+    base_dir: Path | None, data_dir: Path | str | None, import_dir: Path | str | None
+) -> tuple[Path, Path]:
+    """Keep staged files with their canonical data unless a staging directory is explicit."""
+    data_path = resolve_data_dir(data_dir, project_root=base_dir)
+    import_path = data_path / "imports" if import_dir is None else resolve_data_dir(import_dir, project_root=base_dir)
+    return data_path, import_path
 
 
 def _dataset_allowed_columns(dataset_name: str) -> list[str]:
@@ -46,7 +48,7 @@ def _normalize_ticker_filter(tickers: list[str] | tuple[str, ...] | set[str] | s
     else:
         values = list(tickers)
     normalized = {str(value).strip().upper() for value in values if str(value).strip()}
-    return normalized or None
+    return normalized
 
 
 def _normalize_file_filter(files: list[str] | tuple[str, ...] | set[str] | str | None) -> set[str] | None:
@@ -57,19 +59,24 @@ def _normalize_file_filter(files: list[str] | tuple[str, ...] | set[str] | str |
     else:
         values = list(files)
     normalized = {str(value).strip() for value in values if str(value).strip()}
-    return normalized or None
+    return normalized
 
 
-def _validate_staged_dataset(
-    dataset_name: str,
-    staged_path: Path,
-    tickers: set[str] | None,
-):
-    if not tickers:
-        return validate_local_dataset(dataset_name, staged_path)
-    raw_frame = pd.read_csv(staged_path)
+def _read_import_csv(path: Path) -> pd.DataFrame:
+    # Preserve literal identifiers, unknown local fields and tickers such as NA.
+    return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+
+
+def _validate_staged_dataset(dataset_name: str, staged_path: Path, tickers: set[str] | None):
+    raw_frame = _read_import_csv(staged_path)
     raw_frame.columns = normalize_columns(list(raw_frame.columns))
-    if "ticker" in raw_frame.columns:
+    # Null markers in source fields must never replace real evidence. Keep
+    # ticker symbols (including NA) and unrelated saved text literal.
+    for column in ("source", "sec_cik", "sec_accession", "sec_form", "period", "currency"):
+        if column in raw_frame:
+            markers = raw_frame[column].str.strip().str.casefold().isin({"n/a", "null", "nan", "na", "<na>", "none"})
+            raw_frame.loc[markers, column] = None
+    if tickers is not None and "ticker" in raw_frame.columns:
         ticker_series = raw_frame["ticker"].astype("string").str.upper().str.strip()
         raw_frame = raw_frame.loc[ticker_series.isin(tickers)].copy()
     return validate_local_dataframe(dataset_name, staged_path, raw_frame)
@@ -178,46 +185,97 @@ def _key_series(frame: pd.DataFrame, merge_keys: list[str]) -> pd.Series:
     return frame[merge_keys].astype(str).agg("||".join, axis=1)
 
 
-def validate_imports(
+def _fundamentals_hold(staged: pd.Series, saved: pd.Series | None, today: date) -> dict[str, Any] | None:
+    """A saved row has one source and filing identity for all its numeric values."""
+    reasons = []
+    previous = {} if saved is None else saved
+    fields = LOCAL_DATASET_SCHEMAS["fundamentals"].numeric_columns
+    retained = [
+        field for field in fields
+        if _has_import_value(previous.get(field)) and not _has_import_value(staged.get(field))
+    ]
+    identity = ("source", "as_of_date", "period", "currency", "sec_cik", "sec_accession", "sec_form", "sec_filed_date")
+    changed_source = False
+    for key in identity:
+        old, new = previous.get(key), staged.get(key)
+        if not _has_import_value(new):
+            if key in ("source", "as_of_date") or _has_import_value(old):
+                reasons.append(f"missing_{key}")
+            continue
+        if key in ("as_of_date", "sec_filed_date"):
+            day = pd.Timestamp(new).date()
+            if day > today:
+                reasons.append(f"future_{key}")
+            if _has_import_value(old) and day < pd.Timestamp(old).date():
+                reasons.append(f"older_{key}")
+        if not _values_match(old, new):
+            changed_source = True
+    if changed_source and retained:
+        reasons.append("mixed_evidence")
+    if not reasons:
+        return None
+    return {
+        "ticker": str(staged["ticker"]),
+        "reasons": reasons,
+        "retained_fields": retained,
+        "saved_as_of": previous.get("as_of_date") if _has_import_value(previous.get("as_of_date")) else None,
+        "staged_as_of": staged.get("as_of_date") if _has_import_value(staged.get("as_of_date")) else None,
+    }
+
+
+def _hold_summary(holds: list[dict[str, Any]]) -> str:
+    examples = []
+    for hold in holds[:3]:
+        reason = ", ".join(r.replace("_", " ") for r in hold["reasons"])
+        if "mixed_evidence" in hold["reasons"]:
+            reason += " for " + ", ".join(hold["retained_fields"])
+        examples.append(f"{hold['ticker']} ({reason})")
+    return (
+        f"{len(holds)} held. Check the reporting dates and source for " + ", ".join(examples)
+        + ". Preview a narrower selection or correct the staged evidence before applying."
+    )
+
+
+def _validated_staging(
     import_dir: Path | str | None = None,
     data_dir: Path | str | None = None,
     base_dir: Path | None = None,
     tickers: list[str] | tuple[str, ...] | set[str] | str | None = None,
     files: list[str] | tuple[str, ...] | set[str] | str | None = None,
-) -> dict[str, Any]:
-    base_dir = base_dir or Path(__file__).resolve().parent.parent.parent
-    data_path = _resolve_data_dir(base_dir, Path(data_dir) if isinstance(data_dir, str) else data_dir)
-    import_path = _resolve_import_dir(base_dir, Path(import_dir) if isinstance(import_dir, str) else import_dir)
+) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
+    data_path, import_path = _resolve_import_paths(base_dir, data_dir, import_dir)
     entries = _staged_entries(import_path, data_path)
     ticker_filter = _normalize_ticker_filter(tickers)
     file_filter = _normalize_file_filter(files)
-    if file_filter:
+    if file_filter is not None:
         entries = [entry for entry in entries if entry["file_name"] in file_filter]
 
-    if not import_path.exists():
+    warnings = []
+    if ticker_filter == set() or file_filter == set():
+        warnings.append("An explicit import selection cannot be empty.")
+    if file_filter:
+        missing = file_filter - {item["file_name"] for item in entries}
+        if missing:
+            warnings.append(f"Missing staged files: {', '.join(sorted(missing))}.")
+    if not entries or warnings:
+        fallback = "No staged files found in the import directory." if import_path.exists() else "Import directory does not exist."
         return {
-            "status": "no_staged_files",
+            "status": "invalid" if warnings else "no_staged_files",
             "import_dir": str(import_path),
             "files": [],
-            "warnings": ["Import directory does not exist."],
-        }
-    if not entries:
-        return {
-            "status": "no_staged_files",
-            "import_dir": str(import_path),
-            "files": [],
-            "warnings": ["No staged files found in the import directory."],
-        }
+            "warnings": warnings or [fallback],
+        }, {}
 
     file_results: list[dict[str, Any]] = []
+    frames: dict[str, pd.DataFrame] = {}
+    seen: set[str] = set()
     overall_status = "valid"
     for entry in entries:
         validation, frame = _validate_staged_dataset(entry["dataset_name"], entry["staged_path"], ticker_filter)
-        ticker_count = 0
-        if frame is not None:
-            ticker_column = "ticker" if "ticker" in frame.columns else None
-            if ticker_column is not None:
-                ticker_count = int(frame[ticker_column].dropna().nunique())
+        frames[entry["file_name"]] = frame
+        symbols = set(frame["ticker"].dropna()) if "ticker" in frame else set()
+        seen.update(symbols)
+        ticker_count = len(symbols)
         if validation.status == "invalid":
             overall_status = "invalid"
         elif validation.status == "valid_with_warnings" and overall_status != "invalid":
@@ -233,14 +291,27 @@ def validate_imports(
                 "validation": validation.to_dict(),
             }
         )
+    if ticker_filter and (missing := ticker_filter - seen):
+        warnings.append(f"No staged rows for: {', '.join(sorted(missing))}.")
+        overall_status = "invalid"
     return {
         "status": overall_status,
         "import_dir": str(import_path),
-        "import_tickers": sorted(ticker_filter) if ticker_filter else [],
-        "import_files": sorted(file_filter) if file_filter else [],
+        "import_tickers": sorted(ticker_filter or ()),
+        "import_files": sorted(file_filter or ()),
         "files": file_results,
-        "warnings": [],
-    }
+        "warnings": warnings,
+    }, frames
+
+
+def validate_imports(
+    import_dir: Path | str | None = None,
+    data_dir: Path | str | None = None,
+    base_dir: Path | None = None,
+    tickers: list[str] | tuple[str, ...] | set[str] | str | None = None,
+    files: list[str] | tuple[str, ...] | set[str] | str | None = None,
+) -> dict[str, Any]:
+    return _validated_staging(import_dir, data_dir, base_dir, tickers, files)[0]
 
 
 def preview_import_merge(
@@ -250,32 +321,39 @@ def preview_import_merge(
     tickers: list[str] | tuple[str, ...] | set[str] | str | None = None,
     files: list[str] | tuple[str, ...] | set[str] | str | None = None,
 ) -> dict[str, Any]:
-    base_dir = base_dir or Path(__file__).resolve().parent.parent.parent
-    data_path = _resolve_data_dir(base_dir, Path(data_dir) if isinstance(data_dir, str) else data_dir)
-    import_path = _resolve_import_dir(base_dir, Path(import_dir) if isinstance(import_dir, str) else import_dir)
-    ticker_filter = _normalize_ticker_filter(tickers)
-    file_filter = _normalize_file_filter(files)
-    validation_summary = validate_imports(import_path, data_path, base_dir=base_dir, tickers=ticker_filter, files=file_filter)
-    if validation_summary["status"] == "no_staged_files":
-        return {
-            **validation_summary,
-            "preview": [],
-        }
+    return _prepare_merge(import_dir, data_dir, base_dir, tickers, files)[0]
+
+
+def _prepare_merge(
+    import_dir: Path | str | None = None,
+    data_dir: Path | str | None = None,
+    base_dir: Path | None = None,
+    tickers: list[str] | tuple[str, ...] | set[str] | str | None = None,
+    files: list[str] | tuple[str, ...] | set[str] | str | None = None,
+) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
+    validation_summary, frames = _validated_staging(import_dir, data_dir, base_dir, tickers, files)
+    prepared: dict[str, pd.DataFrame] = {}
+    if not validation_summary["files"]:
+        return {**validation_summary, "preview": []}, prepared
 
     preview_rows: list[dict[str, Any]] = []
     overall_status = validation_summary["status"]
+    today = datetime.now(timezone.utc).date()
+    private_data = resolve_data_profile("local", project_root=base_dir).data_dir
     for item in validation_summary["files"]:
         dataset_name = item["dataset_name"]
         merge_keys = item["merge_keys"]
-        staged_path = Path(item["staged_path"])
         canonical_path = Path(item["canonical_path"])
+        check_evidence = dataset_name == "fundamentals" and (
+            canonical_path.parent == private_data or canonical_path.parent.parts[-2:] == ("data", "local")
+        )
         staged_validation = item["validation"]
 
         preview = {
             "file_name": item["file_name"],
             "dataset_name": dataset_name,
             "merge_keys": merge_keys,
-            "staged_path": str(staged_path),
+            "staged_path": item["staged_path"],
             "canonical_path": str(canonical_path),
             "status": staged_validation["status"],
             "missing_required_columns": list(staged_validation["missing_required_columns"]),
@@ -283,6 +361,8 @@ def preview_import_merge(
             "updated_rows": 0,
             "unchanged_rows": 0,
             "skipped_rows": 0,
+            "held_rows": 0,
+            "holds": [],
             "overwrite_keys": [],
             "new_keys": [],
             "warnings": list(staged_validation["warnings"]),
@@ -292,24 +372,43 @@ def preview_import_merge(
             preview_rows.append(preview)
             continue
 
-        staged_result, staged_frame = _validate_staged_dataset(dataset_name, staged_path, ticker_filter)
-        canonical_result, canonical_frame = validate_local_dataset(dataset_name, canonical_path)
-        staged_frame = staged_frame if staged_frame is not None else pd.DataFrame()
-        canonical_frame = canonical_frame if canonical_frame is not None else pd.DataFrame()
-
+        staged_frame = frames[item["file_name"]]
         staged_normalized, dropped_columns, skipped_rows = _normalize_merge_frame(dataset_name, staged_frame)
         preview["dropped_unknown_columns"] = sorted(set(preview["dropped_unknown_columns"] + dropped_columns))
         preview["skipped_rows"] = skipped_rows
+        if check_evidence and skipped_rows:
+            overall_status = preview["status"] = "invalid"
+            preview["warnings"].append("Fix missing or duplicate staged ticker keys before merging fundamentals.")
+            preview_rows.append(preview)
+            continue
 
         if staged_normalized.empty:
             preview_rows.append(preview)
             continue
 
-        canonical_normalized, _canonical_dropped, _canonical_skipped = _normalize_merge_frame(
-            dataset_name,
-            canonical_frame,
-            preserve_unknown_columns=True,
-        )
+        # Compare typed values, but write against the original text so a narrow
+        # update never reformats unrelated values or discards extra columns.
+        canonical_raw = pd.DataFrame()
+        canonical_normalized = pd.DataFrame()
+        if canonical_path.exists():
+            canonical_raw = _read_import_csv(canonical_path)
+            canonical_result, canonical_frame = validate_local_dataframe(dataset_name, canonical_path, canonical_raw.copy())
+            canonical_normalized, _, skipped = _normalize_merge_frame(dataset_name, canonical_frame)
+            if canonical_result.status == "invalid" or skipped:
+                overall_status = preview["status"] = "invalid"
+                preview["warnings"].append("Repair missing or duplicate keys in the saved file before merging.")
+                preview_rows.append(preview)
+                continue
+            allowed = set(_dataset_allowed_columns(dataset_name))
+            canonical_raw.columns = [
+                normalized if normalized in allowed else original
+                for original, normalized in zip(canonical_raw.columns, canonical_frame.columns, strict=True)
+            ]
+            for key in merge_keys:
+                canonical_raw[key] = canonical_frame[key]
+            preview["canonical_status"] = canonical_result.status
+        else:
+            preview["canonical_status"] = "missing"
         staged_keys = _key_series(staged_normalized, merge_keys)
         canonical_keys = _key_series(canonical_normalized, merge_keys) if not canonical_normalized.empty else pd.Series(dtype="object")
 
@@ -321,53 +420,45 @@ def preview_import_merge(
             if column not in {*merge_keys, "updated_at"} and column in staged_normalized.columns
         ]
 
+        changed_indices = []
         for idx, staged_row in staged_normalized.assign(_merge_key=staged_keys).iterrows():
             merge_key = staged_row["_merge_key"]
             key_text = ", ".join(f"{key}={staged_row[key]}" for key in merge_keys)
-            if canonical_lookup.empty or merge_key not in canonical_lookup.index:
+            saved = canonical_lookup.loc[merge_key] if merge_key in canonical_lookup.index else None
+            if saved is not None and not any(
+                _has_import_value(staged_row.get(column)) and not _values_match(staged_row.get(column), saved.get(column))
+                for column in compare_columns
+            ):
+                preview["unchanged_rows"] += 1
+                continue
+            if check_evidence:
+                hold = _fundamentals_hold(staged_row, saved, today)
+                if hold is not None:
+                    preview["holds"].append(hold)
+                    continue
+            changed_indices.append(idx)
+            if saved is None:
                 preview["new_rows"] += 1
                 preview["new_keys"].append(key_text)
-                continue
-            canonical_row = canonical_lookup.loc[merge_key]
-            if isinstance(canonical_row, pd.DataFrame):
-                canonical_row = canonical_row.iloc[-1]
-            changed = False
-            for column in compare_columns:
-                left = staged_row.get(column)
-                right = canonical_row.get(column)
-                if not _has_import_value(left):
-                    continue
-                if not _values_match(left, right):
-                    changed = True
-                    break
-            if changed:
+            else:
                 preview["updated_rows"] += 1
                 preview["overwrite_keys"].append(key_text)
-            else:
-                preview["unchanged_rows"] += 1
 
-        preview["canonical_status"] = canonical_result.status
+        if preview["holds"]:
+            overall_status = preview["status"] = "invalid"
+            preview["held_rows"] = len(preview["holds"])
+            preview["warnings"].append(_hold_summary(preview["holds"]))
+        elif changed_indices:
+            prepared[item["file_name"]] = _merge_frames(
+                dataset_name, canonical_raw, staged_normalized.loc[changed_indices], merge_keys
+            )
         preview_rows.append(preview)
 
     return {
+        **{key: value for key, value in validation_summary.items() if key != "files"},
         "status": overall_status,
-        "import_dir": str(import_path),
-        "import_tickers": sorted(ticker_filter) if ticker_filter else [],
-        "import_files": sorted(file_filter) if file_filter else [],
         "preview": preview_rows,
-        "warnings": validation_summary["warnings"],
-    }
-
-
-def _backup_file(path: Path, backups_dir: Path) -> str | None:
-    if not path.exists():
-        return None
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    destination = backups_dir / timestamp
-    destination.mkdir(parents=True, exist_ok=True)
-    backup_path = destination / path.name
-    shutil.copy2(path, backup_path)
-    return str(backup_path)
+    }, prepared
 
 
 def _merge_frames(dataset_name: str, canonical_frame: pd.DataFrame, staged_frame: pd.DataFrame, merge_keys: list[str]) -> pd.DataFrame:
@@ -418,12 +509,7 @@ def apply_import_merge(
     tickers: list[str] | tuple[str, ...] | set[str] | str | None = None,
     files: list[str] | tuple[str, ...] | set[str] | str | None = None,
 ) -> dict[str, Any]:
-    base_dir = base_dir or Path(__file__).resolve().parent.parent.parent
-    data_path = _resolve_data_dir(base_dir, Path(data_dir) if isinstance(data_dir, str) else data_dir)
-    import_path = _resolve_import_dir(base_dir, Path(import_dir) if isinstance(import_dir, str) else import_dir)
-    ticker_filter = _normalize_ticker_filter(tickers)
-    file_filter = _normalize_file_filter(files)
-    preview = preview_import_merge(import_path, data_path, base_dir=base_dir, tickers=ticker_filter, files=file_filter)
+    preview, prepared = _prepare_merge(import_dir, data_dir, base_dir, tickers, files)
     if preview["status"] == "no_staged_files":
         return {
             **preview,
@@ -437,55 +523,21 @@ def apply_import_merge(
         }
 
     applied_rows: list[dict[str, Any]] = []
-    backups_dir = data_path / "backups"
     for item in preview["preview"]:
-        if item["status"] == "invalid":
-            continue
-        staged_path = Path(item["staged_path"])
         canonical_path = Path(item["canonical_path"])
-        dataset_name = item["dataset_name"]
-        merge_keys = item["merge_keys"]
-        _staged_validation, staged_frame = _validate_staged_dataset(dataset_name, staged_path, ticker_filter)
-        _canonical_validation, canonical_frame = validate_local_dataset(dataset_name, canonical_path)
-        staged_frame = staged_frame if staged_frame is not None else pd.DataFrame()
-        canonical_frame = canonical_frame if canonical_frame is not None else pd.DataFrame()
-        staged_normalized, dropped_columns, skipped_rows = _normalize_merge_frame(dataset_name, staged_frame)
-        if staged_normalized.empty:
-            applied_rows.append(
-                {
-                    **item,
-                    "applied": False,
-                    "backup_path": None,
-                    "dropped_unknown_columns": sorted(set(item["dropped_unknown_columns"] + dropped_columns)),
-                    "skipped_rows": skipped_rows,
-                }
-            )
-            continue
-
-        canonical_normalized, _canonical_dropped, _canonical_skipped = _normalize_merge_frame(
-            dataset_name,
-            canonical_frame,
-            preserve_unknown_columns=True,
-        )
-        backup_path = _backup_file(canonical_path, backups_dir) if backup and (item["new_rows"] or item["updated_rows"]) else None
-        merged = _merge_frames(dataset_name, canonical_normalized, staged_normalized, merge_keys)
-        canonical_path.parent.mkdir(parents=True, exist_ok=True)
-        merged.to_csv(canonical_path, index=False)
-        applied_rows.append(
-            {
-                **item,
-                "applied": True,
-                "backup_path": backup_path,
-                "dropped_unknown_columns": sorted(set(item["dropped_unknown_columns"] + dropped_columns)),
-                "skipped_rows": skipped_rows,
-            }
-        )
+        merged = prepared.get(item["file_name"])
+        backup_path = None
+        if merged is not None:
+            if backup:
+                backup_path = backup_csv(canonical_path, canonical_path.parent)
+            atomic_write_frame(merged, canonical_path)
+        applied_rows.append({**item, "applied": merged is not None, "backup_path": backup_path})
 
     return {
         "status": "applied",
-        "import_dir": str(import_path),
-        "import_tickers": sorted(ticker_filter) if ticker_filter else [],
-        "import_files": sorted(file_filter) if file_filter else [],
+        "import_dir": preview["import_dir"],
+        "import_tickers": preview["import_tickers"],
+        "import_files": preview["import_files"],
         "applied": applied_rows,
         "warnings": preview["warnings"],
     }

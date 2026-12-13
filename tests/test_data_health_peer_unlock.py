@@ -123,3 +123,46 @@ def test_peer_unlock_operator_cards_empty_state_uses_readiness_proof_copy():
     assert "refresh the peer unlock queue" not in rendered
     assert "outputs/peer_unlock_worklist.csv" not in rendered
     assert cards[0]["command"] == "make readiness-preview TOP_N=20"
+
+
+def test_peer_unlock_rebuilds_stale_mapping_commands_in_the_selected_profile(monkeypatch):
+    frame = pd.DataFrame([
+        dict(ticker="INVALID;NAME", priority=1, workflow_group="dcf_ready_peer_mapping"),
+        dict(ticker="FICT-B", priority=2, workflow_group="dcf_ready_peer_mapping"),
+    ]).assign(
+        next_input_file="data/imports/peers.csv",
+        next_action_summary="Add OTHER to data/imports/peers.csv",
+        focus_command="make imports-apply IMPORT_TICKERS=OTHER",
+        validation_sequence="make imports-apply IMPORT_TICKERS=OTHER",
+    )
+    for profile in ("local", "demo"):
+        monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", profile)
+        cards = {c["kicker"]: c for c in peer_unlock.peer_unlock_operator_cards(frame)}
+        row = cards["NEXT PEER ROW"]
+        make = f"STOCK_RESEARCH_DATA_PROFILE={profile} make"
+        assert row["title"] == "FICT-B"
+        assert row["command"] == f"{make} focus-peers TICKER=FICT-B"
+        assert f"data/{profile}/imports/peers.csv" in row["body"]
+        for step in ("validate", "preview"):
+            assert f"{make} imports-{step} IMPORT_TICKERS=FICT-B IMPORT_FILES=peers.csv" in row["body"]
+        assert "OTHER" not in str(cards) and "data/imports" not in str(cards)
+        assert "imports-apply" not in str(cards)
+        assert all(c["command"].startswith(make) for c in cards.values())
+        assert "INVALID;NAME" not in str(peer_unlock.peer_unlock_operator_cards(frame.head(1)))
+
+
+def test_peer_unlock_preserves_price_follow_through_and_excludes_monitor_proxies(monkeypatch):
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "local")
+    frame = pd.DataFrame([
+        dict(ticker="ETF", priority=1, workflow_group="dcf_ready_peer_mapping",
+             candidate_context_state="excluded", focus_command="make imports-apply IMPORT_TICKERS=ETF"),
+        dict(ticker="MAPPED", priority=2, workflow_group="peer_metric_follow_through",
+             peer_blocker_type="peer_price_missing", next_input_file="data/local/imports/prices.csv",
+             focus_command="make focus-price TICKER=PEER", validation_sequence="Review missing prices"),
+    ])
+    cards = {c["kicker"]: c for c in peer_unlock.peer_unlock_operator_cards(frame)}
+    assert cards["NEXT PEER ROW"]["command"].endswith("make focus-price TICKER=PEER")
+    assert "data/local/imports/prices.csv" in cards["NEXT PEER ROW"]["body"]
+    assert "peers.csv" not in str(cards) and "peer_ticker" not in str(cards)
+    assert cards["MONITOR PROXIES"]["command"] == "STOCK_RESEARCH_DATA_PROFILE=local make stock-report-md TICKER=ETF"
+    assert "imports-apply" not in str(cards)

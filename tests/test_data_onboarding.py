@@ -1926,3 +1926,37 @@ def test_command_bundle_runbook_routes_mapped_peer_input_blockers_to_focus_comma
 
 def test_build_data_coverage_wizard_accepts_empty_coverage():
     assert build_data_coverage_wizard([]) == []
+
+
+def test_peer_mapping_queue_pins_local_review_to_its_peer_file(tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+
+    _write_fixture(tmp_path)
+    root = tmp_path / "project"
+    (root / "data").mkdir(parents=True)
+    (tmp_path / "data").rename(root / "data/local")
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "local")
+    rows = build_ticker_coverage(root)
+    missing = next(row for row in rows if row.ticker == "AMD")
+    rows.extend([replace(missing, ticker="FICT.A"), replace(missing, ticker="BAD;VALUE")])
+    queue = {row.ticker: row for row in build_peer_mapping_queue(rows, root)}
+    prefix = "STOCK_RESEARCH_DATA_PROFILE=local make"
+    for ticker in ("AMD", "FICT.A"):
+        row = queue[ticker]
+        assert row.next_input_file == row.target_file == "data/local/imports/peers.csv"
+        assert row.focus_command == f"{prefix} focus-peers TICKER={ticker}"
+        assert row.example_command == f"{prefix} templates"
+        assert "data/imports" not in row.recommended_action
+        for guidance in (row.safe_next_step, row.validation_sequence):
+            for step in ("validate", "preview"):
+                assert f"{prefix} imports-{step} IMPORT_TICKERS={ticker} IMPORT_FILES=peers.csv" in guidance
+            assert "imports-apply" not in guidance
+    assert queue["NVDA"].focus_command.endswith("make focus-fundamentals TICKER=AMD")
+    assert "IMPORT_FILES=peers.csv" not in queue["NVDA"].validation_sequence
+    invalid = queue["BAD;VALUE"]
+    assert not invalid.focus_command and not invalid.example_command and not invalid.validation_sequence
+
+    monkeypatch.delenv("STOCK_RESEARCH_DATA_PROFILE")
+    other, = build_peer_mapping_queue([missing], root, data_dir=root / "data/local")
+    assert not other.focus_command and not other.example_command and not other.validation_sequence
+    assert "profile" in other.safe_next_step

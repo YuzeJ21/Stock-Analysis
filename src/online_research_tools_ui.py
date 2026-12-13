@@ -4,7 +4,7 @@ from html import escape
 import os
 from pathlib import Path
 
-from src.company_research_notes import CompanyNotesScope, load_company_notes
+from src.company_research_notes import CompanyNotesScope, load_company_notes, valid_notes_cik
 from src.online_peer_sources import SESSION_KEY as PEER_SESSION_KEY
 from src.online_research_tools import build_online_research_context, run_online_scenario
 from src.online_company_identity import _mode_reason
@@ -69,7 +69,7 @@ def prepare_online_tools(ticker, bundle, state, *, profile_key, expected_cik=Non
     return context
 
 
-def filing_status_html(context):
+def filing_status_html(context, *, include_empty=True):
     coverage = context.get('filing_coverage', {})
     current = coverage.get('current', {})
     inventory = context.get('filing_inventory') or {}
@@ -83,6 +83,8 @@ def filing_status_html(context):
             label = ('Year to date' if kind == 'interim' else 'Direct quarter') if exact_table else kind.title()
             rows.append(f"{label} {anchor.get('period_end') or 'period unverified'}: {_label(state.get('status'))}")
     if not rows:
+        if not include_empty:
+            return ''
         return '<p class="company-scope-note">Latest filing status has not been verified. Use Research company to check SEC reports and structured facts.</p>'
     return '<p class="company-scope-note" data-online-filing-status="1">' + escape(' · '.join(rows)) + '</p>'
 
@@ -352,32 +354,52 @@ def render_saved_online_snapshot(st, historical, *, baseline=None):
     _evidence(st, historical['context'])
 
 
+def render_research_snapshot_save(st, context, bundle, *, key='online-research-save'):
+    """Save the qualified current context only on an explicit button action."""
+    from src.hosted_access_control import WorkspaceAction
+    from src.online_research_context_store import save_research_context
+    from src.workspace_authorization import can_workspace_access
+
+    scope = _scope(context)
+    identity = bundle['financial'].get('companyfacts_identity') or {}
+    matched = isinstance(identity, Mapping) and identity.get('status') == 'source_matched'
+    matched = matched or bool(context.get('business_trend', {}).get('bank_annual'))
+    if not valid_notes_cik(scope['sec_cik']) or bundle.get('projection', {}).get('identity_conflict'):
+        reason = 'A matched issuer identity is required to save research.'
+    elif not can_workspace_access(scope['profile_key'], WorkspaceAction.APPEND):
+        reason = 'Read-only workspace. An editor membership is required to save research snapshots.'
+    elif not matched:
+        reason = 'Check the SEC financials to verify this company before saving.'
+    else:
+        reason = None
+    pressed = st.button('Save research snapshot', key=key, disabled=reason is not None)
+    if reason:
+        st.caption(reason)
+        return
+    if pressed:
+        try:
+            saved = save_research_context(context, **scope, project_root=PROJECT_ROOT)
+        except (OSError, ValueError, TypeError, UnicodeError):
+            st.warning('Research snapshot could not be saved in this issuer and profile scope.')
+        else:
+            st.success('Research snapshot saved: ' + saved['snapshot_id'][:12])
+
+
 def _snapshots(st, context, bundle):
     if _mode_reason('research'):
         st.info('Personal online research replay is unavailable in this workspace.')
         return
     from src.online_research_context_store import (
-        compare_research_contexts, find_saved_filing_pair, list_research_contexts, save_research_context,
+        compare_research_contexts, find_saved_filing_pair, list_research_contexts,
     )
     with st.expander('Saved online research · replay and compare', expanded=False):
         st.caption('Private normalized observations, assumptions and notes. Replay is dated history; refresh explicitly for current online research. Source permissions remain unchanged.')
+        render_research_snapshot_save(st, context, bundle)
         cik = context.get('sec_cik')
         if not cik:
-            st.caption('A matched issuer identity is required to save and replay research.')
-            st.button('Save research snapshot', key='online-research-save', disabled=True)
             return
         scope = _scope(context)
-        from src.hosted_access_control import WorkspaceAction
-        from src.workspace_authorization import can_workspace_access
-        can_save = can_workspace_access(scope['profile_key'], WorkspaceAction.APPEND)
-        if not can_save:
-            st.caption('Read-only workspace. An editor membership is required to save research snapshots.')
-        matched = bundle['financial'].get('companyfacts_identity', {}).get('status') == 'source_matched'
-        matched = matched or bool(context.get('business_trend', {}).get('bank_annual'))
         try:
-            if st.button('Save research snapshot', key='online-research-save', disabled=not matched or not can_save):
-                saved = save_research_context(context, **scope, project_root=PROJECT_ROOT)
-                st.success('Research snapshot saved: ' + saved['snapshot_id'][:12])
             snapshots = list_research_contexts(**scope, project_root=PROJECT_ROOT)
             live_match = find_saved_filing_pair(snapshots, context)
             if live_match:
@@ -437,6 +459,9 @@ def render_online_tools(st, section, bundle):
         _forward_decision(st, context)
         _snapshots(st, context, bundle)
     elif section == 'sources':
+        from src.verified_workbench_evidence import render_current_workbench_evidence_export
+
+        render_current_workbench_evidence_export(st, context)
         with st.expander('Latest SEC filings and structured-data coverage', expanded=True):
             st.json({key: context.get(key) for key in ('filing_inventory', 'filing_coverage', 'source_receipts', 'gaps')}, expanded=False)
 
@@ -523,5 +548,10 @@ def render_online_research_monitor(st, *, profile_key, monitor_origin=None, reta
                 query['research_baseline'] = filing_match[0]['snapshot_id']
             callback, args = st.query_params.from_dict, (query,)
         st.button(label, key='online-research-monitor-open:' + profile_key, on_click=callback, args=args)
+        if not retained_only:
+            from src.personal_research_list_ui import render_track_company
+
+            render_track_company(st, profile_key, scope['ticker'], scope['sec_cik'], project_root=PROJECT_ROOT,
+                                 saved_snapshot=latest, in_monitor=True)
     except (OSError, ValueError, TypeError, UnicodeError, IndexError):
         st.warning('Online research snapshots could not be verified. Existing SEC review and company notes remain separate.')

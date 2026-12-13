@@ -24,7 +24,7 @@ def section_key(value):
 
 def workbench_projection(ticker, financial_view, prices, expected_cik=None, *, as_of=None):
     view=financial_view if isinstance(financial_view,Mapping) else {}
-    result=dict(ticker=ticker, annual_count=0, quarter_count=0, price_count=0,
+    result=dict(ticker=ticker, annual_count=0, quarter_count=0, price_count=0, price_date=None,
                 facts={}, period_end=None, period_start=None, period_kind=None,
                 unit=None, identity_conflict=False, model_eligibility='independent',
                 readiness_promoted=False, withheld_periods=[], annual_archive=None, native_quarter_archive=None,
@@ -45,7 +45,8 @@ def workbench_projection(ticker, financial_view, prices, expected_cik=None, *, a
         result['identity_conflict']=True
         return result
     price=validated_online_price_history(prices,ticker=ticker)
-    result['price_count']=len(price['bars']) if price else 0
+    if price:
+        result.update(price_count=len(price['bars']), price_date=price['bars'][-1]['date'])
     if view.get('ticker')!=ticker:
         return result
     from src.sec_online_ibn_evidence import validated_ibn_archive_annual
@@ -140,15 +141,24 @@ def workbench_projection(ticker, financial_view, prices, expected_cik=None, *, a
 
 STYLE='''<style>
 .company-integrated{min-width:0}.company-integrated-header{padding:16px 0 12px!important;border:0!important;background:transparent!important;box-shadow:none!important;border-radius:0!important;margin:0!important}
-.company-integrated-header .company-coverage-details{margin:5px 0;color:#52615c;font-size:.8rem}.company-coverage-details summary{cursor:pointer}.company-coverage-details summary:focus-visible{outline:3px solid #245842;outline-offset:2px}
-.company-integrated-header h1{font-size:2rem!important;line-height:1.2!important;margin:0 0 8px!important;padding:0!important}.company-integrated-header p{margin:5px 0;font-size:.9rem}.company-integrated-header .public-primary-action{display:inline-flex;align-items:center;min-height:44px;padding:0 12px;border:1px solid #b8c9be;border-radius:7px;color:#173e30!important;background:#f1f6f3;text-decoration:none}
-.company-fact-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:10px;margin:12px 0}.company-fact-grid div{background:#fff;border:1px solid #dce3de;padding:14px;border-radius:8px;min-width:0;overflow-wrap:anywhere}.company-fact-grid dt{font-size:.85rem;color:#52615c}.company-fact-grid dd{font-weight:700;margin:6px 0 0;font-size:1.15rem}.company-fact-grid small{display:block;color:#52615c;font-size:.78rem;margin-top:6px}.company-scope-note{font-size:.86rem;color:#52615c;overflow-wrap:anywhere}
-.st-key-company-section-navigation [role="radiogroup"]{display:flex;flex-wrap:wrap;gap:6px}.st-key-company-section-navigation label{min-height:44px;padding:8px 12px!important;border:1px solid #dce3de;border-radius:7px;background:#fff;box-sizing:border-box}.st-key-company-section-navigation label:has(input:checked){background:#e6f0e9;border-color:#426a55}.st-key-company-section-navigation label p{color:#173e30!important;margin:0!important}.st-key-company-section-navigation input{accent-color:#155e4b}
+.company-integrated-header .company-coverage-details{margin:5px 0;color:var(--wb-muted,#52615c);font-size:.8rem}.company-coverage-details summary{cursor:pointer}.company-coverage-details summary:focus-visible{outline:3px solid var(--wb-accent,#245842);outline-offset:2px}
+.company-integrated-header h1{font-size:2rem!important;line-height:1.2!important;margin:0 0 8px!important;padding:0!important}.company-integrated-header p{margin:5px 0;font-size:.9rem}.company-integrated-header .public-primary-action{display:inline-flex;align-items:center;min-height:44px;padding:0 12px;border:1px solid var(--wb-border,#b8c9be);border-radius:7px;color:var(--wb-accent,#173e30)!important;background:var(--wb-raised,#f1f6f3);text-decoration:none}
+.company-fact-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:10px;margin:12px 0}.company-fact-grid div{background:var(--wb-panel,#fff);border:1px solid var(--wb-border,#dce3de);padding:14px;border-radius:8px;min-width:0;overflow-wrap:anywhere}.company-fact-grid dt{font-size:.85rem;color:var(--wb-muted,#52615c)}.company-fact-grid dd{font-weight:700;margin:6px 0 0;font-size:1.15rem;color:var(--wb-ink,inherit)}.company-fact-grid small{display:block;color:var(--wb-muted,#52615c);font-size:.78rem;margin-top:6px}.company-scope-note{font-size:.86rem;color:var(--wb-muted,#52615c);overflow-wrap:anywhere}
+.st-key-company-section-navigation [role="radiogroup"]{display:flex;flex-wrap:wrap;gap:6px}.st-key-company-section-navigation label{min-height:44px;padding:8px 12px!important;border:1px solid var(--wb-border,#dce3de);border-radius:7px;background:var(--wb-panel,#fff);box-sizing:border-box}.st-key-company-section-navigation label:has(input:checked){background:var(--wb-raised,#e6f0e9);border-color:var(--wb-border,#426a55)}.st-key-company-section-navigation label p{color:var(--wb-ink,#173e30)!important;margin:0!important}.st-key-company-section-navigation input{accent-color:var(--wb-accent,#155e4b)}
 .st-key-company-update-actions{margin-bottom:8px}.st-key-company-update-actions button{min-height:44px}.st-key-company-section-navigation label{min-width:0}.st-key-company-section-navigation label p{white-space:normal;line-height:1.3!important}
-.st-key-company-update-actions [data-testid="stPopoverButton"]{min-width:8.75rem;background:#f1f6f3!important;color:#173e30!important;border-color:#b8c9be!important}
-.st-key-company-update-actions [data-testid="stPopoverButton"] p,.st-key-company-update-actions [data-testid="stPopoverButton"] span{color:#173e30!important}
-.st-key-company-update-actions [data-testid="stPopoverButton"]:hover{background:#e6f0e9!important}
+.st-key-company-update-actions [data-testid="stPopoverButton"]{min-width:8.75rem;background:var(--wb-panel,#f1f6f3)!important;color:var(--wb-ink,#173e30)!important;border-color:var(--wb-border,#b8c9be)!important}
+.st-key-company-update-actions [data-testid="stPopoverButton"] p,.st-key-company-update-actions [data-testid="stPopoverButton"] span{color:var(--wb-ink,#173e30)!important}
+.st-key-company-update-actions [data-testid="stPopoverButton"]:hover{background:var(--wb-raised,#e6f0e9)!important}
 .company-load-prompt{margin:8px 0!important;font-size:.95rem!important}
+.st-key-company-workbench-layout:has(.company-load-prompt-online) .st-key-company-refresh-all button{
+  background:var(--wb-accent,#155e4b)!important;border-color:var(--wb-accent,#155e4b)!important;color:var(--wb-action-ink,#fff)!important
+}
+.st-key-company-workbench-layout:has(.company-load-prompt-online) .st-key-company-refresh-all button p{
+  color:var(--wb-action-ink,#fff)!important;font-weight:650!important
+}
+.st-key-company-workbench-layout:has(.company-load-prompt-online) .st-key-company-refresh-all button:hover{
+  background:var(--wb-accent-hover,#114c3b)!important;border-color:var(--wb-accent-hover,#114c3b)!important
+}
 @media(max-width:640px){.company-integrated-header h1{font-size:1.55rem!important}.st-key-company-section-navigation label{flex:1 1 40%;justify-content:center;padding:8px 6px!important}.company-fact-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:260px){.company-fact-grid{grid-template-columns:1fr}.st-key-company-section-navigation label{flex-basis:100%}}
 </style>'''
 
@@ -163,9 +173,15 @@ def workbench_header_html(ticker, projection, saved_scope, title=None,saved_rece
         from src.company_answer_summary import COMPANY_ANSWERS_STYLE
         # Streamlit's Markdown renderer needs one uninterrupted style block before the header.
         stylesheet=STYLE.removesuffix('</style>')+COMPANY_ANSWERS_STYLE+'</style>'
+    dates = []
+    if p.get('period_end'):
+        dates.append('Reported period ended ' + p['period_end'])
+    if p.get('price_date'):
+        dates.append('Daily close ' + p['price_date'])
     heading=(stylesheet+'<section class="company-workbench-primary-brief company-integrated-header" aria-label="Company Brief">'
             '<h1>'+escape(ticker)+' Company Brief</h1>'
-            +('<p>'+escape(str(title)[:140])+'</p>' if title else '')
+            +('<p class="company-display-name">'+escape(str(title)[:140])+'</p>' if title else '')
+            +('<p class="company-brief-dates">'+escape(' · '.join(dates))+'</p>' if dates else '')
             +answers_html)
     status=(f"Available observations: {p['annual_count']} annual / {p['quarter_count']} quarterly periods · {p['price_count']} daily prices"
             if any(p[k] for k in ('annual_count','quarter_count','price_count')) else 'Financials and prices have not been requested')

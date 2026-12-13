@@ -57,6 +57,13 @@ def test_dashboard_resolves_raw_route_before_loading_workspace_state():
     ("query", "registered", "expected_return_ticker", "expected_query", "expected_registered_calls"),
     (
         (
+            {"mode": "research", "page": "monitor"},
+            ("NVDA",),
+            "",
+            {"mode": "research", "page": "monitor"},
+            0,
+        ),
+        (
             {"mode": "research", "page": "monitor", "return_ticker": "nvda"},
             ("NVDA",),
             "NVDA",
@@ -97,6 +104,25 @@ def test_main_resolves_monitor_return_context_only_after_provider_availability(
     """Catches pre-route selected-page access and return validation outside the resolved Monitor route."""
 
     dispatched: list[dict[str, object]] = []
+    coverage_calls: list[object] = []
+    price_calls: list[tuple[Path, date]] = []
+    profile_calls: list[dict[str, object]] = []
+    monitor_actions: list[object] = []
+    monitor_reviews: list[object] = []
+    header_updates: list[str] = []
+    profile_data = Path("/selected-profile/data")
+    market_recency = object()
+
+    def load_monitor_prices(path, *, as_of, saved_universe):
+        assert saved_universe is True
+        assert monitor_actions
+        assert "Checking saved readiness" in header_updates[-1]
+        price_calls.append((path, as_of))
+        return "2026-07-27", market_recency
+
+    def build_profile(**kwargs):
+        profile_calls.append(kwargs)
+        return SimpleNamespace(profile_label="Local Research", freshness_state="current")
 
     class Provider:
         def __init__(self):
@@ -110,16 +136,20 @@ def test_main_resolves_monitor_return_context_only_after_provider_availability(
     fake_streamlit = SimpleNamespace(
         query_params=dict(query),
         set_page_config=lambda **kwargs: None,
+        empty=lambda: SimpleNamespace(markdown=lambda value, **kwargs: header_updates.append(value)),
     )
     monkeypatch.setattr(dashboard, "st", fake_streamlit)
     monkeypatch.setattr(dashboard, "apply_dashboard_theme", lambda: None)
     monkeypatch.setattr(dashboard, "render_semantic_main_bridge", lambda: None)
     monkeypatch.setattr(dashboard, "render_public_workflow_skip_link", lambda *args, **kwargs: None)
-    monkeypatch.setattr(dashboard, "resolve_data_profile", lambda **kwargs: SimpleNamespace(name="Local"))
-    monkeypatch.setattr(dashboard, "build_profile_context", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(dashboard, "resolve_data_profile", lambda **kwargs: SimpleNamespace(name="local", data_dir=profile_data))
+    monkeypatch.setattr(dashboard, "build_profile_context", build_profile)
+    monkeypatch.setattr(dashboard, "load_monitor_price_evidence", load_monitor_prices)
+    monkeypatch.setattr(dashboard, "_render_monitor_filing_actions", lambda *args: monitor_actions.append(args))
+    monkeypatch.setattr(dashboard, "_render_monitor_review", lambda *args: monitor_reviews.append(args))
     monkeypatch.setattr(dashboard, "load_dashboard_research_change_state", lambda *args: {"queue": ()})
     monkeypatch.setattr(dashboard, "load_dashboard_focused_cohort", lambda *args: SimpleNamespace())
-    monkeypatch.setattr(dashboard, "load_dashboard_focused_cohort_coverage", lambda *args: SimpleNamespace())
+    monkeypatch.setattr(dashboard, "load_dashboard_focused_cohort_coverage", coverage_calls.append)
     monkeypatch.setattr(dashboard, "load_dashboard_weekly_summary", lambda *args: SimpleNamespace())
     monkeypatch.setattr(dashboard, "LocalDataCatalog", lambda *args, **kwargs: SimpleNamespace())
     monkeypatch.setattr(dashboard, "get_local_provider", lambda: provider)
@@ -139,8 +169,18 @@ def test_main_resolves_monitor_return_context_only_after_provider_availability(
     assert provider.registered_calls == expected_registered_calls
     assert fake_streamlit.query_params == expected_query
     expected_page = "Monitor" if expected_query["page"] == "monitor" else "Research Desk"
-    assert dispatched[0]["selected_page"] == expected_page
-    assert dispatched[0]["return_ticker"] == expected_return_ticker
+    assert len(coverage_calls) == (0 if expected_page == "Monitor" else 1)
+    if expected_page == "Monitor":
+        assert not dispatched
+        assert monitor_actions[0][1] == expected_return_ticker
+        assert profile_calls[0]["profile"] == "local"
+        assert price_calls == [(profile_data / "prices.csv", profile_calls[0]["now"].date())]
+        assert profile_calls[0]["price_source_date"] == "2026-07-27"
+        assert monitor_reviews[0][-2] is market_recency
+        assert "Checking saved readiness" not in header_updates[-1]
+    else:
+        assert not price_calls
+        assert dispatched[0]["selected_page"] == expected_page
 
 
 @pytest.mark.parametrize("selected_page", ("Data Health", "Proof History"))
@@ -414,14 +454,74 @@ def test_research_main_shell_keeps_one_workflow_nav_without_operator_readiness_c
     research_shell = shell[research_branch:operator_else]
     operator_shell = shell[operator_else:]
 
-    assert "navigation_ticker = monitor_return_ticker if selected_page == \"Monitor\" else ticker" in research_shell
-    assert "render_research_workflow_navigation(selected_page, ticker=navigation_ticker, **navigation_context)" in research_shell
-    assert "render_public_workflow_skip_target()" in research_shell
-    assert "render_research_workspace_styles()" in research_shell
-    assert "render_app_header(" not in research_shell
-    assert "render_profile_trust_strip(" not in research_shell
+    assert "_render_personal_research_shell(" in research_shell
+    assert '_render_personal_research_shell("Monitor", return_ticker, data_profile.name, monitor_origin)' in source
+    personal_shell = source[source.index("def _render_personal_research_shell("):main_start]
+    assert "render_research_workflow_navigation(selected_page, ticker=ticker, **navigation_context)" in personal_shell
+    assert "render_public_workflow_skip_target()" in personal_shell
+    assert "render_research_workspace_styles()" in personal_shell
+    assert "render_app_header(" not in personal_shell
+    assert "render_profile_trust_strip(" not in personal_shell
     assert "render_app_header(" in operator_shell
     assert "render_profile_trust_strip(" in operator_shell
+
+
+@pytest.mark.parametrize("request_kind", ("exact", "baseline_only", "bad_baseline", "wrong_issuer", "damaged"))
+def test_historical_workbench_uses_only_the_requested_saved_pair(tmp_path, monkeypatch, request_kind):
+    from streamlit.testing.v1 import AppTest
+
+    from src import online_research_context_store as store
+    from test_archive_filing_pair import CIK, _context
+
+    def app_entry():
+        from src.dashboard import main
+
+        main()
+
+    def unexpected_current_data(*args, **kwargs):
+        pytest.fail("historical replay inspected current model data or providers")
+
+    monkeypatch.setattr(store, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "local")
+    scope = dict(profile_key="local", ticker="FICT", sec_cik=CIK, project_root=tmp_path)
+    prior = store.save_research_context({**_context(), "profile_key": "local"}, **scope)
+    current = store.save_research_context({**_context(later=True), "profile_key": "local"}, **scope)
+    for name in ("build_profile_context", "load_dashboard_focused_cohort",
+                 "load_observation_recency", "get_local_provider", "search_sec_company_candidates"):
+        monkeypatch.setattr(dashboard, name, unexpected_current_data)
+
+    query = dict(
+        mode="research", page="company-workbench", ticker="FICT", section="notes", research_cik=CIK,
+        research_snapshot=current["snapshot_id"], research_baseline=prior["snapshot_id"],
+    )
+    if request_kind == "baseline_only":
+        query.pop("research_snapshot")
+    elif request_kind == "bad_baseline":
+        query["research_baseline"] = "malformed"
+    elif request_kind == "wrong_issuer":
+        query["research_cik"] = "0000009999"
+    elif request_kind == "damaged":
+        path = next(tmp_path.rglob(prior["snapshot_id"] + ".json"))
+        path.write_text("{}")
+    if request_kind != "exact":
+        query["online"] = "1"
+
+    app = AppTest.from_function(app_entry)
+    app.query_params.update(query)
+    app.run()
+
+    assert not app.exception
+    if request_kind != "exact":
+        assert any("Saved online research is unavailable for FICT" in item.value for item in app.markdown)
+        assert not any(item.value.startswith("Historical replay") for item in app.info)
+        return
+    assert "Historical replay · " + current["observed_at"] in {item.value for item in app.info}
+    assert "Quarter-over-quarter SEC filing comparison" in {item.value.lstrip("# ") for item in app.markdown}
+    assert any("Baseline SEC filing ·" in item.value for item in app.markdown)
+    assert any("Later SEC filing ·" in item.value for item in app.markdown)
+    assert app.button(key="online-research-replay-monitor").label == "Return to this filing pair in Monitor"
+    assert app.query_params["research_snapshot"] == [current["snapshot_id"]]
+    assert app.query_params["research_baseline"] == [prior["snapshot_id"]]
 
 
 def test_public_shell_has_one_workflow_nav_and_url_only_workspace_mode_disclosure():
@@ -434,10 +534,12 @@ def test_public_shell_has_one_workflow_nav_and_url_only_workspace_mode_disclosur
     assert "dashboard-workspace-mode" not in rendered
 
 
-def test_personal_research_route_loads_once_from_selected_profile_and_passes_one_result(
-    monkeypatch,
+@pytest.mark.parametrize("discover_diagnostics_open", [False, True])
+def test_personal_research_route_loads_recency_only_when_needed(
+    monkeypatch, discover_diagnostics_open,
 ):
-    context = SimpleNamespace(data_dir=Path("/selected-profile/data"))
+    context = SimpleNamespace(data_dir=Path("/selected-profile/data"), profile_label="Local", profile_key="local",
+                              freshness_state="stale")
     recency = object()
     review_date = date(2026, 7, 27)
     load_calls: list[tuple[Path, str, date]] = []
@@ -445,7 +547,8 @@ def test_personal_research_route_loads_once_from_selected_profile_and_passes_one
     daily_queue_calls: list[object] = []
     queue_status = SimpleNamespace(result=SimpleNamespace(eligible=()))
 
-    def load_recency(path, *, selected_ticker, as_of):
+    def load_recency(path, *, selected_ticker, as_of, saved_universe):
+        assert saved_universe is True
         load_calls.append((path, selected_ticker, as_of))
         return recency
 
@@ -468,7 +571,7 @@ def test_personal_research_route_loads_once_from_selected_profile_and_passes_one
     monkeypatch.setattr(
         dashboard,
         "render_research_monitor",
-        lambda *args: rendered.append(("Monitor", args[-1])),
+        lambda *args, **kwargs: rendered.append(("Monitor", kwargs["review_date"])),
     )
     monkeypatch.setattr(dashboard, "dashboard_output_frames_for_page", lambda page: {})
     monkeypatch.setattr(dashboard, "render_stock_selector", lambda *args, **kwargs: None)
@@ -505,14 +608,16 @@ def test_personal_research_route_loads_once_from_selected_profile_and_passes_one
     monkeypatch.setattr(dashboard.st, "caption", lambda *args, **kwargs: None)
 
     class Expander:
+        def __init__(self, label):
+            self.open = label == "Advanced: cohort readiness context" and discover_diagnostics_open
+
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
             return False
 
-    monkeypatch.setattr(dashboard.st, "expander", lambda *args, **kwargs: Expander())
-    monkeypatch.setattr(dashboard.st, "tabs", lambda labels: tuple(Expander() for _ in labels))
+    monkeypatch.setattr(dashboard.st, "expander", lambda label, **kwargs: Expander(label))
 
     for selected_page in ("Research Desk", "Discover", "Company Workbench", "Monitor"):
         assert dashboard.render_personal_research_route(
@@ -526,8 +631,15 @@ def test_personal_research_route_loads_once_from_selected_profile_and_passes_one
             ticker="AVGO",
             review_date=review_date,
         )
-        assert load_calls == [(context.data_dir / "prices.csv", "AVGO", review_date)]
-        assert rendered == [(selected_page, recency)]
+        if selected_page == "Monitor":
+            assert load_calls == []
+            assert rendered == [("Monitor", review_date)]
+        elif selected_page == "Discover" and not discover_diagnostics_open:
+            assert load_calls == []
+            assert rendered == []
+        else:
+            assert load_calls == [(context.data_dir / "prices.csv", "AVGO", review_date)]
+            assert rendered == [(selected_page, recency)]
         assert daily_queue_calls == []
         load_calls.clear()
         rendered.clear()
@@ -754,11 +866,17 @@ def test_research_discover_separates_strict_eligibility_from_saved_company_brows
     native_form_data = dashboard.st._main._form_data
     calls: list[str] = []
     headings: list[str] = []
-    context = SimpleNamespace(data_dir=Path("/selected-profile/data"))
+    context = SimpleNamespace(data_dir=Path("/selected-profile/data"), profile_label="Local", freshness_state="stale")
 
     class Expander:
+        open = True
+
+        def __init__(self, label):
+            self.label = label
+
         def __enter__(self):
-            calls.append("advanced")
+            if self.label == "Advanced: cohort readiness context":
+                calls.append("advanced")
             return self
 
         def __exit__(self, *args):
@@ -809,8 +927,7 @@ def test_research_discover_separates_strict_eligibility_from_saved_company_brows
         lambda value, **kwargs: headings.append(value),
     )
     monkeypatch.setattr(dashboard.st, "caption", lambda *args, **kwargs: None)
-    monkeypatch.setattr(dashboard.st, "expander", lambda *args, **kwargs: Expander())
-    monkeypatch.setattr(dashboard.st, "tabs", lambda labels: tuple(nullcontext() for _ in labels))
+    monkeypatch.setattr(dashboard.st, "expander", lambda label, **kwargs: Expander(label))
 
     dashboard.render_personal_research_route(
         selected_page="Discover",
@@ -833,7 +950,7 @@ def test_research_discover_separates_strict_eligibility_from_saved_company_brows
 def test_discover_search_first_keeps_strict_queue_in_advanced_context(monkeypatch):
     native_form_data = dashboard.st._main._form_data
     events: list[tuple[str, object]] = []
-    context = SimpleNamespace(data_dir=Path("/selected-profile/data"))
+    context = SimpleNamespace(data_dir=Path("/selected-profile/data"), profile_label="Local", freshness_state="stale")
     tickers = ("NVDA", "AMD", "AVGO", "COHR", "TSLA", "XOM", "PLTR", "ZZZ")
     readiness = dashboard.pd.DataFrame(
         {"ticker": tickers, "asset_type": ["company"] * len(tickers)}
@@ -849,6 +966,8 @@ def test_discover_search_first_keeps_strict_queue_in_advanced_context(monkeypatc
     )
 
     class ContextManager:
+        open = True
+
         def __init__(self, label: str):
             self.label = label
 
@@ -859,16 +978,13 @@ def test_discover_search_first_keeps_strict_queue_in_advanced_context(monkeypatc
         def __exit__(self, *args):
             return False
 
-    selector_counts: list[int] = []
-    original_selector = dashboard.render_stock_selector
-
-    def render_selector(*args, **kwargs):
-        selector_counts.append(kwargs["strict_eligible_count"])
-        return original_selector(*args, **kwargs)
+    def load_daily_queue(*args, **kwargs):
+        events.append(("load", "strict screen"))
+        return strict_status
 
     monkeypatch.setattr(dashboard, "load_observation_recency", lambda *args, **kwargs: None)
     monkeypatch.setattr(dashboard, "render_research_workspace_header", lambda *args, **kwargs: None)
-    monkeypatch.setattr(dashboard, "load_dashboard_daily_research_queue", lambda *args, **kwargs: strict_status)
+    monkeypatch.setattr(dashboard, "load_dashboard_daily_research_queue", load_daily_queue)
     monkeypatch.setattr(dashboard, "load_ticker_readiness_report", lambda: (readiness, None))
     monkeypatch.setattr(dashboard, "load_dcf_readiness", lambda: (dashboard.pd.DataFrame(), None))
     monkeypatch.setattr(
@@ -886,8 +1002,8 @@ def test_discover_search_first_keeps_strict_queue_in_advanced_context(monkeypatc
         "stock_selector_saved_filter_presets",
         lambda: ({"label": "All", "state": "All", "readiness": "All", "detail": "All", "theme": "All", "search": ""},),
     )
-    monkeypatch.setattr(dashboard, "render_stock_selector", render_selector)
     monkeypatch.setattr(dashboard, "render_online_coverage_study", lambda: None)
+    monkeypatch.setattr(dashboard, "render_online_company_search", lambda **kwargs: None)
     monkeypatch.setattr(dashboard, "focused_cohort_cards", lambda *args, **kwargs: [])
     monkeypatch.setattr(dashboard, "focused_cohort_coverage_cards", lambda *args, **kwargs: [])
     monkeypatch.setattr(dashboard, "render_signal_cards", lambda *args, **kwargs: None)
@@ -905,8 +1021,8 @@ def test_discover_search_first_keeps_strict_queue_in_advanced_context(monkeypatc
     monkeypatch.setattr(dashboard.st, "expander", lambda label, **kwargs: ContextManager(label))
     monkeypatch.setattr(dashboard.st, "form", lambda label, **kwargs: ContextManager(label))
     monkeypatch.setattr(dashboard.st, "container", lambda **kwargs: nullcontext())
-    monkeypatch.setattr(dashboard.st, "tabs", lambda labels: tuple(nullcontext() for _ in labels))
-    monkeypatch.setattr(dashboard.st, "columns", lambda widths: [dashboard.st] * len(widths))
+    monkeypatch.setattr(dashboard.st, "columns", lambda widths, **kwargs:
+        [nullcontext(), nullcontext()] if len(widths) == 2 else [dashboard.st] * len(widths))
     monkeypatch.setattr(dashboard.st, "selectbox", lambda label, options, **kwargs: options[0])
     monkeypatch.setattr(dashboard.st, "form_submit_button", lambda *args, **kwargs: False)
     monkeypatch.setattr(dashboard.st, "dataframe", lambda *args, **kwargs: None)
@@ -932,17 +1048,13 @@ def test_discover_search_first_keeps_strict_queue_in_advanced_context(monkeypatc
     primary_index = next(
         index
         for index, event in enumerate(events)
-        if event[0] == "markdown" and "8 saved companies" in event[1]
+        if event[0] == "markdown" and "8 companies in research cohort" in event[1]
     )
     search_index = events.index(("text_input", "Search saved companies"))
-    assert "0 strict-screen eligible" in events[primary_index][1]
+    assert "strict-screen eligible" not in events[primary_index][1]
     assert search_index < primary_index
     assert dashboard.QUEUE_BOUNDARY in events[primary_index][1]
-    assert sum(
-        str(value).count("data-sr-region='stop-rule'")
-        for event_type, value in events
-        if event_type == "markdown"
-    ) == 1
+    assert "data-saved-detail-region='stop-rule'" in events[primary_index][1]
     assert not any(
         "discover-quick-company-links" in event[1]
         for event in events
@@ -954,8 +1066,7 @@ def test_discover_search_first_keeps_strict_queue_in_advanced_context(monkeypatc
         for index, event in enumerate(events)
         if event[0] == "notice" and "No company currently has complete evidence" in event[1]
     )
-    assert advanced_index < strict_detail_index
-    assert selector_counts == [0]
+    assert advanced_index < events.index(("load", "strict screen")) < strict_detail_index
     assert dashboard.st._main._form_data is native_form_data
 
 
@@ -978,9 +1089,11 @@ def test_discover_route_owns_one_boundary_and_places_recency_after_saved_browser
     native_form_data = dashboard.st._main._form_data
     calls: list[tuple[str, object]] = []
     recency = object()
-    context = SimpleNamespace(data_dir=Path("/selected-profile/data"))
+    context = SimpleNamespace(data_dir=Path("/selected-profile/data"), profile_label="Local", freshness_state="stale")
 
     class Expander:
+        open = True
+
         def __enter__(self):
             calls.append(("advanced-body", None))
             return self
@@ -1006,7 +1119,7 @@ def test_discover_route_owns_one_boundary_and_places_recency_after_saved_browser
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(dashboard, "render_stock_selector", lambda *args, **kwargs: calls.append(("saved", kwargs)))
-    monkeypatch.setattr(dashboard, "render_online_company_search", lambda **kwargs: None)
+    monkeypatch.setattr(dashboard, "render_online_company_search", lambda **kwargs: calls.append(("search", kwargs)))
     monkeypatch.setattr(dashboard, "render_online_coverage_study", lambda: None)
     monkeypatch.setattr(
         dashboard,
@@ -1020,7 +1133,6 @@ def test_discover_route_owns_one_boundary_and_places_recency_after_saved_browser
     monkeypatch.setattr(dashboard.st, "markdown", lambda *args, **kwargs: None)
     monkeypatch.setattr(dashboard.st, "caption", lambda *args, **kwargs: None)
     monkeypatch.setattr(dashboard.st, "expander", lambda *args, **kwargs: Expander())
-    monkeypatch.setattr(dashboard.st, "tabs", lambda labels: tuple(nullcontext() for _ in labels))
 
     dashboard.render_personal_research_route(
         selected_page="Discover",
@@ -1034,14 +1146,11 @@ def test_discover_route_owns_one_boundary_and_places_recency_after_saved_browser
         review_date=date(2026, 8, 11),
     )
 
-    header_kwargs = next(value for name, value in calls if name == "header")
-    assert header_kwargs["include_boundary"] is False
-    assert header_kwargs["compact"] is True
-    assert header_kwargs.get("observation_recency") is None
-    assert "strict" not in [name for name, _ in calls]
-    assert [name for name, _ in calls].index("saved") < [name for name, _ in calls].index(
-        "recency"
-    )
+    render_order = [name for name, _ in calls]
+    assert "header" not in render_order
+    assert "strict" not in render_order
+    assert render_order.index("search") < render_order.index("saved") < render_order.index("recency")
+    assert next(value for name, value in calls if name == "search")["discover_results"] is not None
     saved_kwargs = next(value for name, value in calls if name == "saved")
     assert saved_kwargs["research_boundary"] == dashboard.QUEUE_BOUNDARY
     assert dashboard.st._main._form_data is native_form_data
@@ -1460,7 +1569,7 @@ def test_research_desk_starts_with_search_and_keeps_the_readiness_brief_in_close
     desk = source[desk_start:desk_end]
 
     search = desk.index("render_online_company_search(")
-    saved = desk.index("saved_research_cards_html(saved_queue)", search)
+    saved = desk.index("render_research_resume(context.profile_key)", search)
     brief = desk.index("brief = build_research_desk_brief(", saved)
     advanced_region = desk.index("research_advanced_detail_marker_html()", brief)
     advanced = desk.index('with st.expander("Workspace data details", expanded=False):', advanced_region)
@@ -1516,9 +1625,10 @@ def test_research_workspace_styles_inject_media_preferences_after_normal_styles(
     finally:
         dashboard.st.markdown = original_markdown
 
-    assert len(rendered) == 2
+    assert len(rendered) == 3
     assert rendered[0][0].startswith("\n        <style>")
-    assert rendered[1] == (
+    assert "--terminal-bg:" in rendered[1][0]
+    assert rendered[2] == (
         visual.render_stylesheet(visual.legacy_research_accessibility_css()),
         {"unsafe_allow_html": True},
     )
@@ -1749,14 +1859,36 @@ def test_monitor_return_context_renders_once_without_changing_monitor_scope(monk
             if value not in return_action and "return destination" not in value] == without_context[0]
 
 
-def test_monitor_freshness_only_attention_is_nonnumeric_and_routes_to_data_health(
-    monkeypatch, tmp_path,
+@pytest.mark.parametrize(("price_state", "through_date", "notice"), [
+    ("stale", "", "Market observation dates need a freshness check."),
+    ("unavailable", "", "No usable saved price date is available."),
+    ("partial", "2026-08-03", "1/2 tracked tickers have a close within 7 days. 1 older · 0 unavailable."),
+    ("stale_review_only", "2026-07-06", "The latest saved price in this profile is from 2026-07-06. Historical use only."),
+])
+def test_monitor_freshness_attention_shows_price_scope_without_counting_a_follow_up(
+    monkeypatch, tmp_path, price_state, through_date, notice,
 ):
     # Exercise the real profile-scoped handoff against isolated empty storage.
-    from src import sec_research_review_ui
+    from src import personal_research_list_ui, sec_research_review_ui
     monkeypatch.setattr(sec_research_review_ui, "PROJECT_ROOT", tmp_path)
     rendered: list[str] = []
     cards: list[object] = []
+    review_date = date(2026, 8, 4)
+
+    def load_observation_after_filing_queue(path, *, selected_ticker, as_of, saved_universe):
+        assert saved_universe is False
+        assert "Filing review queue" in rendered
+        assert (path, selected_ticker, as_of) == (tmp_path / "prices.csv", "", review_date)
+        return SimpleNamespace(
+            profile_price_lane=SimpleNamespace(
+                state=price_state, through_date=through_date,
+                message=notice if price_state == "partial" else "Saved market observation ends before the review date.",
+            ),
+        )
+
+    monkeypatch.setattr(personal_research_list_ui, "render_filing_inbox",
+                        lambda *args, **kwargs: rendered.append("Filing review queue"))
+    monkeypatch.setattr(dashboard, "load_observation_recency", load_observation_after_filing_queue)
 
     class Expander:
         def __init__(self, label: str):
@@ -1792,6 +1924,7 @@ def test_monitor_freshness_only_attention_is_nonnumeric_and_routes_to_data_healt
         {"queue": ()},
         SimpleNamespace(
             profile_key="monitor-test",
+            data_dir=tmp_path,
             freshness_state="current",
             freshness_message="Saved readiness is current for saved sources.",
         ),
@@ -1804,12 +1937,7 @@ def test_monitor_freshness_only_attention_is_nonnumeric_and_routes_to_data_healt
             message="No traceable cohort evidence change requires review this week.",
         ),
         object(),
-        SimpleNamespace(
-            profile_price_lane=SimpleNamespace(
-                state="stale",
-                message="Saved market observation ends before the review date.",
-            )
-        ),
+        review_date=review_date,
     )
 
     copy = " ".join(rendered)
@@ -1834,7 +1962,7 @@ def test_monitor_freshness_only_attention_is_nonnumeric_and_routes_to_data_healt
     assert idle < advanced < explanation
     notes = [value for value in rendered if "research-monitor-freshness" in value]
     assert len(notes) == 1
-    assert "Market observation dates need a freshness check." in notes[0]
+    assert notice in notes[0]
     assert notes[0].count(">Review data dates</a>") == 1
     assert "?mode=research&amp;page=data-health" in notes[0]
     assert "data-sr-region" not in notes[0]

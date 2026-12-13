@@ -122,13 +122,22 @@ class LocalCSVMarketDataProvider(MarketDataProvider):
             prices["close"] = prices["adj_close"]
         if "close" not in prices.columns:
             raise ValueError("Local prices file must include either `close` or `adj_close`.")
-        for optional_column in ("open", "high", "low"):
+        for optional_column in ("open", "high", "low", "volume"):
             if optional_column not in prices.columns:
                 prices[optional_column] = pd.NA
         for column in ("open", "high", "low", "close", "adj_close", "volume"):
             if column in prices.columns:
                 prices[column] = pd.to_numeric(prices[column], errors="coerce")
-        prices = prices.loc[prices["date"].notna()].copy()
+        # Quote date, previous close and source must all follow the same usable rows.
+        close = prices["close"]
+        prices = prices.loc[prices["date"].notna() & close.gt(0) & close.lt(float("inf"))].copy()
+        # A contradictory range does not invalidate an independently usable close.
+        high, low = prices["high"], prices["low"]
+        inconsistent = prices["close"].gt(high) | prices["close"].lt(low)
+        inconsistent |= prices["open"].gt(high) | prices["open"].lt(low)
+        for column in ("open", "high", "low"):
+            inconsistent |= prices[column].le(0) | prices[column].ge(float("inf"))
+        prices.loc[inconsistent, ["open", "high", "low"]] = float("nan")
         if "ticker" in prices.columns:
             prices["ticker"] = prices["ticker"].astype(str).str.upper().str.strip()
         self._prepared_prices = prices

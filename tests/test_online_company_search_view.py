@@ -33,6 +33,7 @@ def test_online_result_links_unambiguous_unsaved_company_without_claiming_readin
 
     assert "Fictional &lt;Research&gt;" in rendered
     assert "page=company-workbench&amp;ticker=FICT&amp;online=1" in rendered
+    assert "data-research-company-result='open-sec-match-0000001234-46494354'" in rendered
     assert "No local ticker row" in rendered
     assert "2026-10-30T14:00:00Z" in rendered
     assert "active listing" in rendered.lower()
@@ -105,6 +106,8 @@ def test_online_search_runs_only_on_explicit_submit_and_survives_zero_saved_rows
     calls: list[tuple[str, str]] = []
     rendered: list[str] = []
     session: dict[str, object] = {}
+    opened = []
+    buttons = []
     submitted = [False, True, False]
     monkeypatch.setattr(
         dashboard,
@@ -119,6 +122,9 @@ def test_online_search_runs_only_on_explicit_submit_and_survives_zero_saved_rows
             ),
             form_submit_button=lambda *_args, **_kwargs: submitted.pop(0),
             markdown=lambda value, **kwargs: rendered.append(str(value)),
+            html=lambda *_args, **_kwargs: None,
+            button=lambda *_args, **kwargs: buttons.append(kwargs),
+            query_params=SimpleNamespace(from_dict=opened.append),
         ),
     )
     monkeypatch.setattr(
@@ -133,6 +139,12 @@ def test_online_search_runs_only_on_explicit_submit_and_survives_zero_saved_rows
     assert calls == [("FICT", identification)]
     assert session[ONLINE_COMPANY_SESSION_KEY]["status"] == "ready"
     assert any("page=company-workbench&amp;ticker=FICT&amp;online=1" in value for value in rendered)
+    action, = buttons
+    assert action['args'] == ('FICT', '0000001234')
+    action['on_click'](*action['args'])
+    assert opened == [dict(mode='research', page='company-workbench', ticker='FICT', online='1')]
+    dashboard._open_online_company_from_search('FICT', '0000005678')
+    assert len(opened) == 1
     dashboard.render_online_company_search(saved_tickers=())
     assert calls == [("FICT", identification)]
 

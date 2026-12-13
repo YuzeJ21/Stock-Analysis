@@ -370,7 +370,7 @@ def test_accessibility_browser_gate_covers_both_viewports_and_all_six_research_r
         (
             "/?mode=research&page=discover",
             "Company name or ticker",
-            "Discover",
+            "Find a company",
             True,
         ),
         (
@@ -432,7 +432,7 @@ def test_task4_discover_evidence_access_requires_search_and_one_actual_saved_res
     )
 
     passing = evaluate_discover_evidence_access(
-        primary_answer="8 saved companies; 0 strict-screen eligible",
+        primary_answer="8 companies in research cohort",
         search_count=1,
         quick_link_count=0,
         first_result=(
@@ -449,9 +449,7 @@ def test_task4_discover_evidence_access_requires_search_and_one_actual_saved_res
     assert "first saved-company result" in str(passing["detail"])
 
     baseline = {
-        "primary_answer": (
-            "8 saved companies; 0 strict-screen eligible"
-        ),
+        "primary_answer": "8 companies in research cohort",
         "search_count": 1,
         "quick_link_count": 0,
         "first_result": (
@@ -476,28 +474,24 @@ def test_task4_discover_evidence_access_requires_search_and_one_actual_saved_res
         result = evaluate_discover_evidence_access(**{**baseline, **changed})
         assert result["passed"] is False
 
-    zero_fixture = evaluate_discover_evidence_access(
-        **{**baseline, "expected_strict_count": 0}
+    expected_fixture = evaluate_discover_evidence_access(
+        **{**baseline, "expected_cohort_count": 8}
     )
-    nonzero_fixture = evaluate_discover_evidence_access(
+    wrong_count_fixture = evaluate_discover_evidence_access(
         **{
             **baseline,
-            "primary_answer": (
-                "8 saved companies; 1 strict-screen eligible"
-            ),
-            "expected_strict_count": 0,
+            "primary_answer": "1 company in research cohort",
+            "expected_cohort_count": 8,
         }
     )
-    assert zero_fixture["passed"] is True
-    assert nonzero_fixture["passed"] is False
+    assert expected_fixture["passed"] is True
+    assert wrong_count_fixture["passed"] is False
 
     comma_formatted_fixture = evaluate_discover_evidence_access(
         **{
             **baseline,
-            "primary_answer": (
-                "1,234 saved companies; 1,000 strict-screen eligible"
-            ),
-            "expected_strict_count": 1000,
+            "primary_answer": "1,234 companies in research cohort",
+            "expected_cohort_count": 1234,
         }
     )
     assert comma_formatted_fixture["passed"] is True

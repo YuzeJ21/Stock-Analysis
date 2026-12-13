@@ -361,7 +361,8 @@ help-full:
 	@echo "  Start with make status, then the printed price check or guided batch"
 	@echo "  make price-normalize INPUT=data/raw/prices/NVDA.csv TICKER=NVDA SOURCE=yahoo_manual"
 	@echo "  make price-normalize INPUT=data/raw/prices/NVDA.csv TICKER=NVDA SOURCE=<source_id> SOURCE_REF=<durable_reference> RETRIEVED_AT=<timezone-aware-timestamp> AS_OF=<review-cutoff>"
-	@echo "  make price-validate AS_OF=<review-cutoff> && make price-preview AS_OF=<same-cutoff> && make price-apply AS_OF=<same-cutoff>"
+	@echo "  make price-validate TICKERS=NVDA AS_OF=<review-cutoff> && make price-preview TICKERS=NVDA AS_OF=<same-cutoff>"
+	@echo "  After reviewing changes, use price-apply with the same TICKERS and AS_OF values."
 	@echo ""
 	@echo "Preview-first fundamentals and universe imports:"
 	@echo "  export SEC_USER_AGENT='Name email@example.com'"
@@ -815,10 +816,10 @@ peer-batch-proof:
 	@python3 -m src.reviewed_batch --root . --profile $(or $(PROFILE),default) --lane peers --top-n $(or $(TOP_N),10) $(if $(TICKERS),--tickers "$(TICKERS)",) --md-output $(or $(MD_OUTPUT),outputs/peer_batch_proof.md) --csv-output $(or $(CSV_OUTPUT),outputs/peer_batch_proof.csv) $(if $(DRY_RUN),--dry-run,)
 
 peer-mapping-source-review:
-	@python3 -m src.peer_mapping_source_review --root . --top-n $(or $(TOP_N),10) $(if $(TICKERS),--tickers "$(TICKERS)",) --md-output $(or $(MD_OUTPUT),outputs/peer_mapping_source_review.md) --csv-output $(or $(CSV_OUTPUT),outputs/peer_mapping_source_review.csv) $(if $(DRY_RUN),--dry-run,)
+	@python3 -m src.peer_mapping_source_review --root . --top-n $(or $(TOP_N),10) $(if $(TICKERS),--tickers "$(TICKERS)",) $(if $(MD_OUTPUT),--md-output "$(MD_OUTPUT)",) $(if $(CSV_OUTPUT),--csv-output "$(CSV_OUTPUT)",) $(if $(DRY_RUN),--dry-run,)
 
 peer-mapping-writeback-guard:
-	@python3 -m src.peer_mapping_source_review --root . --guard-writeback --ticker "$(TICKER)" --peer-ticker "$(PEER_TICKER)" --peer-group "$(PEER_GROUP)" --sector "$(SECTOR)" --industry "$(INDUSTRY)" --peer-role "$(PEER_ROLE)" --source "$(SOURCE)" --as-of-date "$(AS_OF_DATE)" --relationship-rationale "$(RELATIONSHIP_RATIONALE)" --comparability-basis "$(COMPARABILITY_BASIS)" --valuation-anchor-eligible "$(VALUATION_ANCHOR_ELIGIBLE)" --reviewer "$(REVIEWER)" --review-date "$(REVIEW_DATE)" --source-proof-status "$(SOURCE_PROOF_STATUS)" --import-row-ready "$(IMPORT_ROW_READY)"
+	@python3 -m src.peer_mapping_source_review --root . --guard-writeback --ticker "$(TICKER)" --peer-ticker "$(PEER_TICKER)" --peer-group "$(PEER_GROUP)" --sector "$(SECTOR)" --industry "$(INDUSTRY)" --peer-role "$(PEER_ROLE)" --source "$(SOURCE)" --as-of-date "$(AS_OF_DATE)" --relationship-rationale "$(RELATIONSHIP_RATIONALE)" --comparability-basis "$(COMPARABILITY_BASIS)" --valuation-anchor-eligible "$(VALUATION_ANCHOR_ELIGIBLE)" --reviewer "$(REVIEWER)" --review-date "$(REVIEW_DATE)" --source-proof-status "$(SOURCE_PROOF_STATUS)" --import-row-ready "$(IMPORT_ROW_READY)" $(if $(EXISTING_PAIR_SHA256),--existing-pair-sha256 "$(EXISTING_PAIR_SHA256)",)
 
 reviewed-batch-proof:
 	@python3 -m src.reviewed_batch_proof --ledger $(or $(LEDGER),data/reviewed_batch_proofs.csv)
@@ -1252,14 +1253,25 @@ price-history-batch-closeout:
 peer-mapping-queue:
 	python3 -m src.data_onboarding --peer-mapping-queue $(if $(TOP_N),--top-n $(TOP_N),) $(if $(TICKERS),--tickers $(TICKERS),)
 
+# The same ticker selection must reach staging, preview and apply.
+PRICE_SELECTION = $(or $(call import_selection,TICKERS),$(call import_selection,TICKER))
+ifeq ($(filter undefined,$(origin TICKER) $(origin TICKERS)),)
+ifneq ($(strip $(TICKERS)),$(strip $(TICKER)))
+PRICE_SELECTION = $(error TICKER and TICKERS must agree)
+endif
+endif
+PRICE_IMPORT_SCOPE = $(if $(PRICE_SELECTION),--tickers "$(PRICE_SELECTION)")
+
 price-validate:
-	STOCK_RESEARCH_DATA_PROFILE=local python3 -m src.data_update --validate-price-imports $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
+	STOCK_RESEARCH_DATA_PROFILE=local python3 -m src.data_update --validate-price-imports $(PRICE_IMPORT_SCOPE) $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
 
 price-preview:
-	STOCK_RESEARCH_DATA_PROFILE=local python3 -m src.data_update --preview-price-import-merge $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
+	STOCK_RESEARCH_DATA_PROFILE=local python3 -m src.data_update --preview-price-import-merge $(PRICE_IMPORT_SCOPE) $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
 
 price-apply:
-	STOCK_RESEARCH_DATA_PROFILE=local python3 -m src.data_update --apply-price-import-merge $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
+	$(if $(PRICE_SELECTION),,$(error Review a ticker selection using make price-preview TICKERS=... before apply))
+	$(if $(strip $(PREVIEW_SHA256)),,$(error PREVIEW_SHA256 from the matching price-preview is required))
+	STOCK_RESEARCH_DATA_PROFILE=local python3 -m src.data_update --apply-price-import-merge $(PRICE_IMPORT_SCOPE) --expected-preview-sha256 "$(PREVIEW_SHA256)" $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
 
 price-refresh:
 ifdef TICKERS
@@ -1280,11 +1292,7 @@ ifndef AS_OF
 	$(error AS_OF is required when RETRIEVED_AT is supplied)
 endif
 endif
-ifdef TICKER
-	python3 -m src.price_import_normalizer --input $(INPUT) --ticker $(TICKER) --source $(or $(SOURCE),generic_manual) $(if $(SOURCE_REF),--source-ref "$(SOURCE_REF)",) $(if $(RETRIEVED_AT),--retrieved-at "$(RETRIEVED_AT)",) $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
-else
-	python3 -m src.price_import_normalizer --input $(INPUT) --source $(or $(SOURCE),generic_manual) $(if $(SOURCE_REF),--source-ref "$(SOURCE_REF)",) $(if $(RETRIEVED_AT),--retrieved-at "$(RETRIEVED_AT)",) $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
-endif
+	STOCK_RESEARCH_DATA_PROFILE=local python3 -m src.price_import_normalizer --input "$(INPUT)" $(if $(PRICE_SELECTION),--ticker "$(PRICE_SELECTION)",) --source "$(or $(SOURCE),generic_manual)" $(if $(SOURCE_REF),--source-ref "$(SOURCE_REF)",) $(if $(RETRIEVED_AT),--retrieved-at "$(RETRIEVED_AT)",) $(if $(AS_OF),--review-cutoff "$(AS_OF)",)
 
 daily:
 	$(NO_WRITE_GUARD) $(MAKE) pipeline validate-data onboarding status-check TOP_N=$(or $(TOP_N),5)
@@ -1507,28 +1515,45 @@ else
 	python3 -m src.stock_report --sec-stage-fundamentals --from-local-tickers
 endif
 
-sec-validate:
-	python3 -m src.stock_report --validate-imports
+# SEC staging accepts TICKERS. Carry that selection into the import aliases.
+import_selection = $(if $(filter-out undefined,$(origin $(1))),$(or $(strip $($(1))),$(error $(1) cannot be empty when explicitly supplied)))
+SEC_SELECTED_TICKERS = $(or $(call import_selection,IMPORT_TICKERS),$(call import_selection,TICKERS))
+sec-validate: SEC_IMPORT_ACTION = --validate-imports
+sec-preview: SEC_IMPORT_ACTION = --preview-import-merge
+sec-apply: SEC_IMPORT_ACTION = --apply-import-merge
+sec-validate sec-preview sec-apply:
+ifneq ($(origin IMPORT_FILES),undefined)
+ifneq ($(strip $(IMPORT_FILES)),fundamentals.csv)
+	$(error SEC imports only accept IMPORT_FILES=fundamentals.csv)
+endif
+endif
+ifeq ($(filter undefined,$(origin IMPORT_TICKERS) $(origin TICKERS)),)
+ifneq ($(strip $(IMPORT_TICKERS)),$(strip $(TICKERS)))
+	$(error TICKERS and IMPORT_TICKERS must agree for SEC imports)
+endif
+endif
+ifneq ($(ALLOW_BROAD_IMPORT_APPLY),1)
+	$(if $(filter sec-apply,$@),$(if $(SEC_SELECTED_TICKERS),,$(error Specify IMPORT_TICKERS or review all fundamentals and set ALLOW_BROAD_IMPORT_APPLY=1)))
+endif
+	python3 -m src.stock_report $(SEC_IMPORT_ACTION) --import-files "fundamentals.csv" $(if $(SEC_SELECTED_TICKERS),--import-tickers "$(SEC_SELECTED_TICKERS)")
 
-sec-preview:
-	python3 -m src.stock_report --preview-import-merge
-
-sec-apply:
-	python3 -m src.stock_report --apply-import-merge
+# Validation, preview and apply must see the same explicit selection.
+IMPORT_SCOPE = $(if $(call import_selection,IMPORT_TICKERS),--import-tickers "$(strip $(IMPORT_TICKERS))") \
+	$(if $(call import_selection,IMPORT_FILES),--import-files "$(strip $(IMPORT_FILES))")
 
 imports-validate:
-	python3 -m src.stock_report --validate-imports $(if $(IMPORT_TICKERS),--import-tickers "$(IMPORT_TICKERS)",) $(if $(IMPORT_FILES),--import-files "$(IMPORT_FILES)",)
+	python3 -m src.stock_report --validate-imports $(IMPORT_SCOPE)
 
 imports-preview:
-	python3 -m src.stock_report --preview-import-merge $(if $(IMPORT_TICKERS),--import-tickers "$(IMPORT_TICKERS)",) $(if $(IMPORT_FILES),--import-files "$(IMPORT_FILES)",)
+	python3 -m src.stock_report --preview-import-merge $(IMPORT_SCOPE)
 
 imports-apply:
 ifndef IMPORT_TICKERS
-ifndef ALLOW_BROAD_IMPORT_APPLY
+ifneq ($(ALLOW_BROAD_IMPORT_APPLY),1)
 	$(error IMPORT_TICKERS is required for imports-apply; use ALLOW_BROAD_IMPORT_APPLY=1 only after full staged-scope review)
 endif
 endif
-	python3 -m src.stock_report --apply-import-merge $(if $(IMPORT_TICKERS),--import-tickers "$(IMPORT_TICKERS)",) $(if $(IMPORT_FILES),--import-files "$(IMPORT_FILES)",)
+	python3 -m src.stock_report --apply-import-merge $(IMPORT_SCOPE)
 
 dcf-readiness:
 	python3 -m src.dcf_readiness

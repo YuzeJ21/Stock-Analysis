@@ -3,6 +3,7 @@ import pytest
 
 from src.config import AppConfig
 from src.indicators import (
+    average_true_range_pct,
     build_indicator_snapshot,
     compute_return,
     ema,
@@ -108,6 +109,21 @@ def test_compute_return_handles_short_or_invalid_history():
     assert pd.isna(compute_return(short_series, 3))
     assert pd.isna(compute_return(zero_start_series, 2))
     assert pd.isna(compute_return(nan_start_series, 2))
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan"), pd.NA])
+def test_returns_and_atr_withhold_invalid_closes(bad):
+    assert pd.isna(compute_return(pd.Series([10, bad]), 1))
+    assert pd.isna(compute_return(pd.Series([bad, 10]), 1))
+    frame = pd.DataFrame({"close": [10, bad], "high": [11, 12], "low": [9, 10]})
+    assert pd.isna(average_true_range_pct(frame))
+
+
+def test_atr_does_not_substitute_an_older_range_for_an_invalid_day():
+    frame = pd.DataFrame({"close": [10, 11], "high": [11, 10], "low": [9, 9]})
+    assert pd.isna(average_true_range_pct(frame))
+    frame.loc[1, "high"] = 12
+    assert average_true_range_pct(frame) == pytest.approx(2.5 / 11)
 
 
 def test_relative_strength_aligns_by_shared_dates():

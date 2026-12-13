@@ -1014,6 +1014,173 @@ def test_update_local_price_data_skips_fresh_tickers_unless_refresh_requested(tm
     assert source.calls == []
 
 
+@pytest.fixture
+def refresh_prices(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "config.yaml").write_bytes(Path("config.yaml").read_bytes())
+    return tmp_path / "data" / "prices.csv"
+
+
+def _refresh_bar(**overrides):
+    return dict(
+        date="2026-01-03", ticker="AAA", open=10, high=12, low=9, close=11, adj_close=11, volume=100,
+    ) | overrides
+
+
+@pytest.mark.parametrize("bad", [{"high": 1}, {"ticker": "BBB"}, {"date": "2099-01-01"}])
+def test_refresh_ladder_skips_invalid_provider_before_recording_a_choice(tmp_path, refresh_prices, bad):
+    first = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar(**bad)])}, source_id="first")
+    second = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar()])}, source_id="second")
+    ladder = PriceSourceLadder([("first", first), ("second", second)])
+    result = update_local_price_data(tmp_path, source=ladder, tickers=["AAA"], retry_attempts=0)
+    assert first.calls == second.calls == ["AAA"]
+    assert result.tickers_updated == ["AAA"]
+    assert result.status_rows[0]["provider"] == ladder.last_source_id == "second"
+    assert any("first" in warning and "parse" in warning for warning in result.warnings)
+    assert pd.read_csv(refresh_prices)["close"].tolist() == [11]
+
+
+def test_refresh_ladder_never_selects_invalid_data_or_overwrites_saved_prices(tmp_path, refresh_prices):
+    refresh_prices.write_text("date,ticker,close\n2026-01-02,AAA,12\n")
+    original = refresh_prices.read_bytes()
+    first = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar(high=1)])}, source_id="first")
+    second = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar(close=0)])}, source_id="second")
+    ladder = PriceSourceLadder([("first", first), ("second", second)])
+    result = update_local_price_data(tmp_path, source=ladder, tickers=["AAA"], retry_attempts=0, refresh=True)
+    assert first.calls == second.calls == ["AAA"]
+    assert result.status_rows[0]["status"] == "parse_error" and not ladder.last_source_id
+    assert result.status_rows[0]["fallback_used"]
+    assert refresh_prices.read_bytes() == original
+
+
+def test_refresh_ladder_blocks_changed_identity_even_when_provider_returns_nothing(tmp_path, refresh_prices):
+    class RenamedSource(FakePriceSource):
+        def fetch_history(self, ticker):
+            self.source_id = "different"
+            return super().fetch_history(ticker)
+
+    first = RenamedSource({}, source_id="first")
+    second = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar()])}, source_id="second")
+    ladder = PriceSourceLadder([("first", first), ("second", second)])
+    with pytest.raises(RuntimeError, match="commercial_price_source_changed"):
+        update_local_price_data(tmp_path, source=ladder, tickers=["AAA"], commercial_mode=True,
+                                rights_registry={**_commercial_price_registry("first"), **_commercial_price_registry("second")})
+    assert not second.calls and not refresh_prices.exists()
+
+
+def test_refresh_retries_invalid_direct_payload_with_the_same_provider(tmp_path, refresh_prices):
+    class CorrectedSource(FakePriceSource):
+        def fetch_history(self, ticker):
+            if self.calls:
+                self.payloads[ticker] = pd.DataFrame([_refresh_bar()])
+            return super().fetch_history(ticker)
+
+    source = CorrectedSource({"AAA": pd.DataFrame([_refresh_bar(ticker="BBB")])})
+    result = update_local_price_data(tmp_path, source=source, tickers=["AAA"], retry_attempts=1, retry_backoff_seconds=0)
+    assert source.calls == ["AAA", "AAA"]
+    assert result.tickers_updated == ["AAA"] and pd.read_csv(refresh_prices).ticker.tolist() == ["AAA"]
+
+
+@pytest.mark.parametrize("missing_only", [False, True])
+def test_refresh_excludes_future_and_unusable_closes_from_coverage(tmp_path, refresh_prices, missing_only):
+    today = pd.Timestamp.now(tz="UTC").date().isoformat()
+    refresh_prices.write_text(
+        "date,ticker,close,adj_close\n"
+        "2099-01-01,AAA,25,25\n"
+        + "".join(f"{today},{ticker},{price},15\n" for ticker, price in
+                  zip(("BBB", "CCC", "DDD", "EEE", "FFF"), ("", 0, -1, "inf", "NaN"), strict=True)),
+        encoding="utf-8",
+    )
+    original = refresh_prices.read_bytes()
+    source = FakePriceSource({})
+    tickers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
+    result = update_local_price_data(
+        tmp_path, source=source, tickers=tickers, missing_only=missing_only, retry_attempts=0,
+    )
+    assert source.calls == tickers == result.tickers_missing
+    assert not result.tickers_skipped_fresh
+    assert all(not row["fallback_used"] and not row["requested_start"] for row in result.status_rows)
+    assert not any("kept the existing local CSV fallback" in warning for warning in result.warnings)
+    assert refresh_prices.read_bytes() == original
+
+
+def test_refresh_uses_valid_days_for_start_and_count_and_keeps_unrelated_lineage(tmp_path, refresh_prices):
+    refresh_prices.write_text(
+        "date,ticker,close,source,source_ref,retrieved_at,Custom Tag\n"
+        "2026-01-01,AAA,8,manual,00001,2026-01-02T01:00:00Z,NA\n"
+        "2026-01-02,AAA,inf,,,,\n2099-01-01,AAA,15,,,,\n"
+        "2026-01-03,BBB,20,vendor,00042,2026-01-04T01:00:00Z,verified\n",
+        encoding="utf-8",
+    )
+    source = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar()])})
+    result = update_local_price_data(tmp_path, source=source, tickers=["AAA"])
+    assert result.tickers_updated == ["AAA"]
+    assert result.status_rows[0]["requested_start"] == "2026-01-02"
+    assert result.status_rows[0]["rows_merged"] == 2
+    merged = pd.read_csv(refresh_prices, dtype=str, keep_default_na=False)
+    assert list(merged["source_ref"]) == ["00001", "", "", "", "00042"]
+    assert list(merged["Custom Tag"]) == ["NA", "", "", "", "verified"]
+    assert merged.iloc[-1]["source"] == "vendor"
+    assert merged.iloc[-1]["retrieved_at"] == "2026-01-04T01:00:00Z"
+
+
+@pytest.mark.parametrize("bad", [
+    {"ticker": "BBB"}, {"ticker": None}, {"date": "2099-01-01"}, {"date": "invalid"},
+    {"date": "2026-01-02"}, {"close": 0}, {"close": float("inf")}, {"close": None},
+    {"high": 10}, {"low": 0}, {"volume": -1}, {"adj_close": -1},
+])
+def test_refresh_rejects_entire_mixed_invalid_response_before_overwrite(tmp_path, refresh_prices, bad):
+    refresh_prices.write_text("date,ticker,close\n2026-01-02,AAA,12\n", encoding="utf-8")
+    original = refresh_prices.read_bytes()
+    source = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar(date="2026-01-02"), _refresh_bar(**bad)])})
+    result = update_local_price_data(tmp_path, source=source, tickers=["AAA"], refresh=True)
+    assert not result.tickers_updated and result.tickers_missing == ["AAA"]
+    assert result.status_rows[0]["fallback_used"]
+    assert result.status_rows[0]["status"] == "parse_error"
+    assert refresh_prices.read_bytes() == original
+
+
+def test_refresh_atomic_failure_preserves_saved_price_file(tmp_path, refresh_prices, monkeypatch):
+    refresh_prices.write_text("date,ticker,close\n2026-01-02,AAA,12\n", encoding="utf-8")
+    original = refresh_prices.read_bytes()
+    source = FakePriceSource({"AAA": pd.DataFrame([_refresh_bar()])})
+
+    def reject_replace(temporary, target):
+        assert target == refresh_prices
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr("src.csv_publication.os.replace", reject_replace)
+    with pytest.raises(OSError, match="simulated disk failure"):
+        update_local_price_data(tmp_path, source=source, tickers=["AAA"], refresh=True)
+    assert refresh_prices.read_bytes() == original
+    assert list(refresh_prices.parent.iterdir()) == [refresh_prices]
+
+
+def test_refresh_accepts_adjusted_close_history_and_counts_replaced_dates_once(tmp_path, refresh_prices):
+    refresh_prices.write_text("date,ticker,adjusted_close\n2026-01-02,AAA,12\n", encoding="utf-8")
+    source = FakePriceSource({"AAA": pd.DataFrame([
+        {"date": "2026-01-02", "ticker": "aaa", "adjusted_close": 13},
+        {"date": "2026-01-03", "ticker": "aaa", "adjusted_close": 15},
+    ])})
+    result = update_local_price_data(tmp_path, source=source, tickers=["AAA"], refresh=True)
+    assert result.status_rows[0]["rows_merged"] == 2
+    assert result.status_rows[0]["requested_start"] == "2026-01-03"
+    assert list(pd.read_csv(refresh_prices)["close"]) == [13, 15]
+
+
+def test_yahoo_refresh_rejects_mismatched_response_symbol_before_relabelling(tmp_path, refresh_prices):
+    result = {
+        "meta": {"symbol": "BBB"},
+        "timestamp": [1767312000],
+        "indicators": {"quote": [{k: [v] for k, v in _refresh_bar().items() if k not in {"date", "ticker"}}]},
+    }
+    payload = json.dumps({"chart": {"result": [result], "error": None}})
+    source = YahooChartDailyPriceSource(opener=lambda *args, **kwargs: FakeHTTPResponse(payload))
+    update = update_local_price_data(tmp_path, source=source, tickers=["AAA"], retry_attempts=0)
+    assert update.tickers_missing == ["AAA"]
+    assert not refresh_prices.exists()
+
+
 def test_show_price_update_status_missing_file_uses_status_flow_guidance(tmp_path: Path):
     (tmp_path / "data").mkdir()
     (tmp_path / "outputs").mkdir()
@@ -1718,6 +1885,123 @@ def test_price_import_validation_rejects_missing_required_columns(tmp_path: Path
     assert {"open", "high", "low", "volume"}.issubset(set(summary["missing_required_columns"]))
 
 
+def test_price_apply_preserves_literal_references_and_custom_columns(tmp_path):
+    staged = tmp_path / "data/imports/prices.csv"
+    staged.parent.mkdir(parents=True)
+    canonical = tmp_path / "data/prices.csv"
+    header = "date,ticker,open,high,low,close,volume,source_ref"
+    canonical.write_text(header + ",Custom Tag\n2026-01-01,BBB,10,12,9,11,200,00001,NA\n")
+    staged.write_text(header + "\n2026-01-02,AAA,10,12,9,11.0,200,00002\n")
+    assert apply_price_import_merge(tmp_path, tickers=["AAA"])["applied"]
+    prices = pd.read_csv(canonical, dtype=str, keep_default_na=False).set_index("ticker")
+    assert prices.source_ref.to_dict() == {"AAA": "00002", "BBB": "00001"}
+    assert prices.loc["BBB", "Custom Tag"] == "NA"
+    assert preview_price_import_merge(tmp_path)["unchanged_rows"] == 1
+
+
+def test_price_backups_do_not_collide_within_a_second(tmp_path, monkeypatch):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 7, tzinfo=tz)
+
+    monkeypatch.setattr("src.csv_publication.datetime", FixedClock)
+    staged = tmp_path / "data/imports/prices.csv"
+    staged.parent.mkdir(parents=True)
+    canonical = tmp_path / "data/prices.csv"
+    header = "date,ticker,open,high,low,close,volume\n"
+    canonical.write_text(header + "2026-01-01,AAA,10,12,9,11,200\n")
+    snapshots = []
+    for day in ("02", "03"):
+        before = canonical.read_bytes()
+        staged.write_text(header + f"2026-01-{day},AAA,10,12,9,11,200\n")
+        result = apply_price_import_merge(tmp_path)
+        snapshots.append((Path(result["backup_path"]), before))
+    assert snapshots[0][0] != snapshots[1][0]
+    for path, original in snapshots:
+        assert path.read_bytes() == original
+
+
+def test_repeating_a_price_apply_preserves_unrelated_columns_and_skips_writes(tmp_path, monkeypatch):
+    staged = tmp_path / "data/imports/prices.csv"
+    staged.parent.mkdir(parents=True)
+    canonical = tmp_path / "data/prices.csv"
+    columns = "date,ticker,open,high,low,close,adj_close,volume"
+    canonical.write_text(columns + ",local_tag\n2026-01-02,AAA,10,12,9,10,10,200,keep\n")
+    staged.write_text(columns + "\n2026-01-02,AAA,10,12,9,11,11,200\n")
+    assert apply_price_import_merge(tmp_path)["applied"]
+    assert pd.read_csv(canonical).iloc[0]["local_tag"] == "keep"
+    def fail(*args):
+        pytest.fail("No-op apply must not rewrite or back up prices")
+    monkeypatch.setattr(data_update, "atomic_write_price_frame", fail)
+    monkeypatch.setattr(data_update, "_backup_price_file", fail)
+    result = apply_price_import_merge(tmp_path)
+    assert result["unchanged_rows"] == 1 and result["apply_status"] == "unchanged"
+
+
+def test_mixed_price_apply_preserves_source_for_unchanged_observation(tmp_path):
+    staged = tmp_path / "data/imports/prices.csv"
+    staged.parent.mkdir(parents=True)
+    columns = "date,ticker,open,high,low,close,adj_close,volume"
+    first = "2026-01-02,AAA,10,12,9,10,10,200"
+    canonical = tmp_path / "data/prices.csv"
+    canonical.write_text(columns + ",source_ref\n" + first + ",original-reference\n")
+    staged.write_text(columns + "\n" + first + "\n2026-01-03,AAA,10,12,9,11,11,200\n")
+    result = apply_price_import_merge(tmp_path)
+    assert result["unchanged_rows"] == result["new_rows"] == 1
+    prices = pd.read_csv(canonical)
+    assert prices.iloc[0].source_ref == "original-reference"
+    assert pd.isna(prices.iloc[1].source_ref)
+
+
+def test_scoped_price_apply_cannot_overwrite_other_staged_tickers(tmp_path):
+    _write_price_import_fixture(tmp_path)
+    staged = tmp_path / "data/imports/prices.csv"
+    with staged.open("a") as csv_file:
+        csv_file.write("2026-01-02,MSFT,200,205,199,204,100,204,manual,,,,,\n")
+    options = dict(tickers=[" msft "])
+    check = validate_price_imports(tmp_path, **options)
+    preview = preview_price_import_merge(tmp_path, **options)
+    result = apply_price_import_merge(tmp_path, **options)
+    for report in (check, preview, result):
+        assert report["affected_tickers"] == ["MSFT"]
+        assert report["row_count"] == 1
+        assert report["out_of_scope_rows"] == 4
+    assert result["applied"] and result["updated_rows"] == preview["updated_rows"] == 1
+    assert pd.read_csv(tmp_path / "data/prices.csv").set_index("ticker").close.to_dict() == {"NVDA": 100, "MSFT": 204}
+
+
+@pytest.mark.parametrize("scope", [[], [""], ["MISSING"], ["NVDA", "MISSING"]])
+def test_price_apply_refuses_empty_or_incomplete_explicit_scope(tmp_path, scope):
+    _write_price_import_fixture(tmp_path)
+    canonical = tmp_path / "data/prices.csv"
+    before = canonical.read_bytes()
+    result = apply_price_import_merge(tmp_path, tickers=scope, review_cutoff="2026-01-05T00:00:00Z")
+    assert not result["applied"]
+    assert result["status"] == "invalid"
+    assert canonical.read_bytes() == before
+    assert not (tmp_path / "data/backups").exists()
+
+
+def test_import_rejects_unusable_daily_bars_before_staging_and_apply(tmp_path):
+    from src.price_import_normalizer import normalize_price_imports
+
+    bad = tmp_path / "data/imports/prices.csv"
+    bad.parent.mkdir(parents=True)
+    bad.write_text(
+        "date,ticker,open,high,low,close,volume\n"
+        "2026-01-02,AAA,10,12,9,inf,100\n"
+        "2026-01-03,AAA,10,12,9,13,100\n"
+        "2026-01-04,AAA,10,12,-1,10,100\n"
+        "2026-01-05,AAA,13,12,9,11,100\n"
+        "2026-01-06,AAA,10,12,9,11,inf\n"
+    )
+    assert normalize_price_imports(input_path=bad, output_path=tmp_path / "cleaned.csv").invalid_rows == 5
+    result = apply_price_import_merge(tmp_path)
+    assert result["status"] == "invalid" and not result["applied"]
+    assert not (tmp_path / "data/prices.csv").exists()
+
+
 def test_preview_price_import_merge_reports_new_updated_and_skipped(tmp_path: Path):
     _write_price_import_fixture(tmp_path)
 
@@ -1860,6 +2144,173 @@ def test_staged_price_preview_and_apply_share_temporal_blockers_without_mutation
     assert result["apply_blockers"][0] == "price_temporal_review_required"
     assert canonical_path.read_bytes() == before
     assert not (tmp_path / "data" / "backups").exists()
+
+
+@pytest.fixture
+def local_prices(tmp_path):
+    data = tmp_path / "data/local"
+    (data / "imports").mkdir(parents=True)
+    header = "date,ticker,open,high,low,close,volume\n"
+    (data / "prices.csv").write_text(header + "2026-01-02,AAA,10,12,9,10,200\n")
+    (data / "imports/prices.csv").write_text(
+        header + "2026-01-02,AAA,10,12,9,11,200\n2026-01-02,BBB,9,10,7,8,100\n"
+    )
+    return data
+
+
+@pytest.mark.parametrize("drift", ["missing", "stage", "canonical", "tickers", "cutoff", "unscoped", "location"])
+def test_private_price_apply_requires_the_exact_preview(local_prices, drift):
+    scope = dict(data_dir=local_prices, tickers=["AAA"], review_cutoff="2026-01-04T00:00:00Z")
+    saved, staged = local_prices / "prices.csv", local_prices / "imports/prices.csv"
+    if drift == "unscoped":
+        scope.pop("tickers")
+    reviewed = preview_price_import_merge(**scope)
+    digest = reviewed["preview_sha256"]
+    assert len(digest) == 64
+    if drift == "missing":
+        digest = None
+    elif drift == "stage":
+        staged.write_text(staged.read_text().replace(",11,", ",12,"))
+    elif drift == "canonical":
+        saved.write_text(saved.read_text().replace(",10,200", ",12,200"))
+    elif drift == "tickers":
+        scope["tickers"] = ["AAA", "BBB"]
+    elif drift == "cutoff":
+        scope["review_cutoff"] = "2026-01-05T00:00:00Z"
+    elif drift == "location":
+        scope["import_dir"] = local_prices / "other"
+        scope["import_dir"].mkdir()
+        (scope["import_dir"] / "prices.csv").write_bytes(staged.read_bytes())
+    original = saved.read_bytes()
+    result = apply_price_import_merge(**scope, expected_preview_sha256=digest)
+    assert result["apply_status"] == "preview_required" and not result["applied"]
+    assert saved.read_bytes() == original and not (local_prices / "backups").exists()
+
+
+@pytest.mark.parametrize("extra", [
+    "2026-01-02,AAA,10,12,9,12,100", "2026-01-03,AAA,10,12,9,0,100", "01/03/2026,AAA,10,12,9,11,100",
+])
+def test_invalid_or_duplicate_local_staging_never_previews_a_partial_import(local_prices, extra):
+    staged = local_prices / "imports/prices.csv"
+    staged.write_text(staged.read_text() + extra + "\n")
+    review = preview_price_import_merge(data_dir=local_prices, tickers=["AAA"])
+    assert review["status"] == "invalid" and "preview_sha256" not in review
+    assert "preview_sha256" in preview_price_import_merge(data_dir=local_prices, tickers=["BBB"])
+
+
+def test_literal_na_company_survives_price_preview(local_prices):
+    staged = local_prices / "imports/prices.csv"
+    staged.write_text(staged.read_text().replace(",AAA,", ",NA,"))
+    review = preview_price_import_merge(data_dir=local_prices, tickers=["NA"])
+    assert review["affected_tickers"] == ["NA"] and review["new_rows"] == 1
+
+
+def test_duplicate_saved_price_cannot_hide_a_newer_correction(local_prices):
+    saved = local_prices / "prices.csv"
+    saved.write_text(
+        "date,ticker,open,high,low,close,volume,retrieved_at\n"
+        "2026-01-02,AAA,10,12,9,12,200,2026-01-05T01:00:00Z\n"
+        "2026-01-02,AAA,10,12,9,10,200,\n"
+    )
+    original = saved.read_bytes()
+    report = preview_price_import_merge(data_dir=local_prices, tickers=["AAA"])
+    assert report["status"] == "invalid" and "duplicate saved prices" in report["warnings"][-1]
+    assert "preview_sha256" not in report and saved.read_bytes() == original
+
+
+def test_price_files_changed_during_merge_are_not_published(local_prices, monkeypatch):
+    scope = dict(data_dir=local_prices, tickers=["AAA"])
+    digest = preview_price_import_merge(**scope)["preview_sha256"]
+    saved = local_prices / "prices.csv"
+    replacement = saved.read_text().replace(",10,200", ",12,200")
+    original = data_update._load_canonical_price_frame
+
+    def change_after_read(path):
+        frame = original(path)
+        saved.write_text(replacement)
+        return frame
+
+    monkeypatch.setattr(data_update, "_load_canonical_price_frame", change_after_read)
+    result = apply_price_import_merge(**scope, expected_preview_sha256=digest)
+    assert not result["applied"] and "changed during review" in result["warnings"][-1]
+    assert saved.read_text() == replacement and not (local_prices / "backups").exists()
+
+
+def test_local_price_drift_during_csv_serialization_cannot_overwrite_a_correction(local_prices, monkeypatch):
+    scope = dict(data_dir=local_prices, tickers=["AAA"])
+    digest = preview_price_import_merge(**scope)["preview_sha256"]
+    saved = local_prices / "prices.csv"
+    correction = saved.read_text().replace(",10,200", ",12,200")
+    write = pd.DataFrame.to_csv
+
+    def update_saved(*args, **kwargs):
+        write(*args, **kwargs)
+        saved.write_text(correction)
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", update_saved)
+    result = apply_price_import_merge(**scope, expected_preview_sha256=digest)
+    assert not result["applied"] and saved.read_text() == correction
+    assert not (local_prices / "backups").exists()
+    assert not list(local_prices.glob("*.tmp"))
+
+
+def test_local_price_cli_requires_review_and_applies_the_same_scope_once(local_prices, monkeypatch, capsys):
+    args = ["price", "--data-dir", str(local_prices), "--tickers", "AAA"]
+    monkeypatch.setattr(sys, "argv", [*args, "--preview-price-import-merge"])
+    main()
+    text = capsys.readouterr().out
+    digest = text.split("preview_sha256: ")[1].splitlines()[0]
+    assert f"PREVIEW_SHA256={digest}" in text and "TICKERS=AAA" in text
+    monkeypatch.setattr(sys, "argv", [*args, "--apply-price-import-merge"])
+    with pytest.raises(SystemExit, match="1"):
+        main()
+    assert "preview is missing" in capsys.readouterr().out
+    read = data_update._read_price_snapshot
+    calls = []
+
+    def counted(path, **kwargs):
+        calls.append(path)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(data_update, "_read_price_snapshot", counted)
+    monkeypatch.setattr(sys, "argv", [*args, "--apply-price-import-merge", "--expected-preview-sha256", digest])
+    main()
+    assert calls == [local_prices / "imports/prices.csv", local_prices / "prices.csv"]
+    assert pd.read_csv(local_prices / "prices.csv").set_index("ticker").close.to_dict() == {"AAA": 11}
+
+
+@pytest.mark.parametrize(("observation", "cutoff", "reason"), [
+    ("2099-01-01", None, "future_observation_date"),
+    ("2026-01-07", "2026-01-06T00:00:00Z", "observation_unavailable_at_review_cutoff"),
+    ("2026-01-02", "2026-01-02T23:59:59Z", "observation_unavailable_at_review_cutoff"),
+    ("2026-01-02", "2026-01-06", "review_cutoff_timezone_required"),
+])
+def test_missing_retrieval_cannot_bypass_price_date_checks(local_prices, observation, cutoff, reason):
+    staged = local_prices / "imports/prices.csv"
+    staged.write_text(staged.read_text().replace("2026-01-02", observation))
+    scope = dict(data_dir=local_prices, tickers=["AAA"], review_cutoff=cutoff)
+    preview = preview_price_import_merge(**scope)
+    assert preview["price_temporal_blocker_counts"][reason] == 1
+    result = apply_price_import_merge(**scope, expected_preview_sha256=preview["preview_sha256"])
+    assert not result["applied"] and not (local_prices / "backups").exists()
+
+
+@pytest.mark.parametrize(("timestamp", "allowed"), [
+    ("", False), ("2026-01-04T18:30:00-05:00", False), ("2026-01-04T20:30:00-05:00", True),
+])
+def test_preserve_timestamped_correction_against_old_and_undated_exports(local_prices, timestamp, allowed):
+    saved, staged = local_prices / "prices.csv", local_prices / "imports/prices.csv"
+    row = "date,ticker,open,high,low,close,volume,retrieved_at\n2026-01-02,AAA,10,12,9,"
+    saved.write_text(row + "11,200,2026-01-05T01:00:00Z\n")
+    original = saved.read_bytes()
+    staged.write_text(row + f"10,200,{timestamp}\n")
+    scope = dict(data_dir=local_prices, tickers=["AAA"], review_cutoff="2026-01-06T00:00:00Z")
+    preview = preview_price_import_merge(**scope)
+    assert bool(preview["stale_replacement_keys"]) is not allowed
+    result = apply_price_import_merge(**scope, expected_preview_sha256=preview["preview_sha256"])
+    assert result["applied"] is allowed
+    if not allowed:
+        assert saved.read_bytes() == original and not (local_prices / "backups").exists()
 
 
 def test_price_apply_uses_one_validated_staged_frame_and_atomic_replace(tmp_path: Path, monkeypatch):

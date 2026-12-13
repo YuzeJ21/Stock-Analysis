@@ -117,6 +117,13 @@ def _sort(anchor):
     return anchor['period_end'] or '', anchor['filed'], _utc_timestamp(anchor['accepted_at']), anchor['accession']
 
 
+def same_filing_metadata(first, second):
+    """Compare verified filing metadata by its UTC acceptance instant and exact remaining fields."""
+    accepted = _utc_timestamp(first['accepted_at'])
+    return accepted is not None and dict(first, accepted_at=accepted) == dict(
+        second, accepted_at=_utc_timestamp(second['accepted_at']))
+
+
 def _latest(rows):
     if not rows:
         return None

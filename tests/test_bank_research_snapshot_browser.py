@@ -180,9 +180,19 @@ def test_three_bank_snapshots_save_compare_replay_and_return_offline(bank_snapsh
                 research = page.get_by_role('button', name='Research company', exact=True)
                 playwright.expect(research).to_be_visible(timeout=15_000)
                 settle()
+                before = calls()
                 research.click()
                 filing_status = page.locator('[data-online-filing-status="1"]')
                 playwright.expect(filing_status).to_contain_text('Annual 2025-12-31: corroborated', timeout=15_000)
+                settle()
+                company_calls = calls()
+                assert not any(call.startswith(('vendor:', 'industry:'))
+                               for call in company_calls[before:])
+                section('Valuation & Peers')
+                assert calls() == company_calls
+                page.get_by_role('button', name='Refresh peer valuation', exact=True).click()
+                valuation = page.get_by_role('region', name='Online peer valuation', exact=True)
+                playwright.expect(valuation).to_contain_text('3 companies')
                 settle()
                 source_calls = calls()
                 context = read('workbench-' + ticker + '.json')
@@ -192,6 +202,9 @@ def test_three_bank_snapshots_save_compare_replay_and_return_offline(bank_snapsh
                 assert peer['peer_median'] == expected_median
                 assert peer['premium_fraction'] == pytest.approx(peer['subject']['multiple'] / expected_median - 1)
                 assert read('source-audit.json')['source_objects_unchanged'] is True
+                overview = page.get_by_role('radio', name='Overview', exact=True)
+                page.locator('label').filter(has=overview).click()
+                playwright.expect(overview).to_be_checked()
                 surface(ticker.lower() + '-overview')
 
                 section('Valuation & Peers')

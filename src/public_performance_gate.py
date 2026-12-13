@@ -122,7 +122,7 @@ RESEARCH_ROUTE_SPECS: tuple[PublicRouteSpec, ...] = (
             "Find a company",
             "Company name or ticker",
             "Search company",
-            "Saved SEC research",
+            "Resume research",
             "Workspace data details",
             "Research-only",
         ),

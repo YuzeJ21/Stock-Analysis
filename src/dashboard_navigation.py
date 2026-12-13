@@ -230,10 +230,22 @@ def canonical_workspace_query(
         prefix = 'return_' if normalized_page == 'Monitor' else ''
         cik_key, snapshot_key, baseline_key = (prefix + 'research_' + field for field in ('cik', 'snapshot', 'baseline'))
         cik = canonical.get(cik_key, '')
-        if not re.fullmatch('[0-9]{10}', cik) or cik == '0000000000' or not re.fullmatch('[0-9a-f]{64}', canonical.get(snapshot_key, '')):
+        valid_snapshot = bool(re.fullmatch('[0-9]{10}', cik) and cik != '0000000000'
+                              and re.fullmatch('[0-9a-f]{64}', canonical.get(snapshot_key, '')))
+        valid_baseline = bool(re.fullmatch('[0-9a-f]{64}', canonical.get(baseline_key, '')))
+        invalid_pair = baseline_key in canonical and not valid_baseline
+        if normalized_page == 'Company Workbench' and (snapshot_key in canonical or baseline_key in canonical) and (
+            not valid_snapshot or invalid_pair
+        ):
+            # Hold malformed replay links through canonicalization instead of opening current research.
+            canonical[snapshot_key] = 'unavailable'
+            canonical.pop(cik_key, None)
+            canonical.pop(baseline_key, None)
+            canonical.pop('online', None)
+        elif not valid_snapshot:
             for key in (cik_key, snapshot_key, baseline_key):
                 canonical.pop(key, None)
-        elif not re.fullmatch('[0-9a-f]{64}', canonical.get(baseline_key, '')):
+        elif not valid_baseline:
             canonical.pop(baseline_key, None)
     if normalized_page == "Monitor" and "sec_pair" in canonical:
         from src.sec_review_disposition import SUPPORTED_DISPOSITION_COMPANIES

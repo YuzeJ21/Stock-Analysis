@@ -85,24 +85,39 @@ def _filing_periods(raw,observed):
     return {'latest_annual_period_end':max(annual) if annual else None,'latest_quarterly_period_end':max(quarterly) if quarterly else None,'reporting_metadata_status':'inspected'}
 
 
-def fetch_sec_company_profile(cik,*,user_agent,fetcher=None,observed_at=None,workspace_mode='research'):
-    reason=_mode_reason(workspace_mode)
-    held={'status':'unavailable','reason':reason or 'sec_profile_unavailable'}
-    if reason or not _cik(cik): return held
-    receipt=fetch_sec_json_receipt(f'https://data.sec.gov/submissions/CIK{cik}.json',user_agent=user_agent,fetcher=fetcher,observed_at=observed_at)
-    if receipt['status']!='ready': return {**held,'reason':receipt.get('reason','sec_profile_unavailable')}
-    raw=receipt['payload']; raw_cik=raw.get('cik')
+def present_sec_company_profile(receipt, cik):
+    """Extract listing evidence from the exact SEC submissions response already fetched."""
+    held = {'status': 'unavailable', 'reason': 'sec_profile_unavailable'}
+    if not _cik(cik) or not isinstance(receipt, Mapping):
+        return held
+    if receipt.get('status') != 'ready':
+        return {**held, 'reason': receipt.get('reason', 'sec_profile_unavailable')}
+    observed = _utc_timestamp(receipt.get('observed_at'))
+    raw = receipt.get('payload')
+    if (receipt.get('source_url') != f'https://data.sec.gov/submissions/CIK{cik}.json'
+            or observed is None or not _digest(receipt.get('payload_sha256')) or not isinstance(raw, Mapping)):
+        return held
+    raw_cik=raw.get('cik')
     if type(raw_cik) not in {int,str} or not re.fullmatch(r'\d{1,10}',str(raw_cik)) or str(int(raw_cik)).zfill(10)!=cik: return held
     sic=raw.get('sic'); sic=str(sic) if type(sic) in {int,str} else ''
     sic=sic if re.fullmatch(r'\d{4}',sic) and sic!='0000' else None
-    result={k:receipt[k] for k in ('source_url','observed_at','source_last_modified','payload_sha256')}
+    result={k:receipt.get(k) for k in ('source_url','observed_at','source_last_modified','payload_sha256')}
     exchanges=raw.get('exchanges')
     if isinstance(exchanges,list) and all(isinstance(v,str) for v in exchanges): exchanges=list(dict.fromkeys(exchanges))
     result.update(status='inspection_only',sec_cik=cik,name=raw.get('name').strip() if isinstance(raw.get('name'),str) else raw.get('name'),tickers=raw.get('tickers'),exchanges=exchanges,
         sic=sic,sic_description=raw.get('sicDescription') if _text(raw.get('sicDescription')) else None,
         rights_status=PROFILE_RIGHTS,commercial_eligible=False)
-    result.update(_filing_periods(raw,_utc_timestamp(receipt['observed_at'])))
+    result.update(_filing_periods(raw, observed))
     return validated_sec_company_profile(result,cik) or {**held,'reason':'sec_profile_schema_invalid'}
+
+
+def fetch_sec_company_profile(cik,*,user_agent,fetcher=None,observed_at=None,workspace_mode='research'):
+    reason = _mode_reason(workspace_mode)
+    if reason or not _cik(cik):
+        return {'status': 'unavailable', 'reason': reason or 'sec_profile_unavailable'}
+    receipt = fetch_sec_json_receipt(f'https://data.sec.gov/submissions/CIK{cik}.json', user_agent=user_agent,
+                                     fetcher=fetcher, observed_at=observed_at)
+    return present_sec_company_profile(receipt, cik)
 
 
 def _price_identity_valid(ticker,prices):
@@ -129,12 +144,14 @@ def _held(ticker,reason):
     return {'status':'withheld','ticker':ticker,'reason':reason,'valuation_eligible':False,'source_receipts':[]}
 
 
-def build_price_filing_association(ticker,financial_identity,prices,profile):
+def match_current_price_listing(ticker, cik, prices, profile):
+    """Match a dated close to a current SEC listing for personal inspection."""
     reason=_mode_reason('research')
     if reason: return _held(ticker,reason)
-    if not financial_identity_valid(ticker,financial_identity): return _held(ticker,'filing_identity_required')
-    if not _price_identity_valid(ticker,prices): return _held(ticker,'validated_price_identity_required')
-    cik=financial_identity['sec_cik']; profile=validated_sec_company_profile(profile,cik)
+    if (not isinstance(ticker, str) or not re.fullmatch(r'[A-Z0-9][A-Z0-9.-]{0,19}', ticker)
+            or not _price_identity_valid(ticker, prices)):
+        return _held(ticker, 'validated_price_identity_required')
+    profile=validated_sec_company_profile(profile,cik)
     if profile is None: return _held(ticker,'sec_profile_required')
     symbol=prices['provider_symbol']
     matched=[t for t in profile['tickers'] if t.replace('.','-')==symbol]
@@ -146,16 +163,31 @@ def build_price_filing_association(ticker,financial_identity,prices,profile):
         return _held(ticker,'provider_venue_metadata_conflict')
     if len(profile['exchanges'])!=1: return _held(ticker,'ambiguous_or_missing_issuer_exchange')
     if profile['exchanges'][0]!=venue[0]: return _held(ticker,'sec_provider_exchange_mismatch')
+    price_at = _utc_timestamp(prices['observed_at'])
+    listing_at = _utc_timestamp(profile['observed_at'])
+    if abs(price_at - listing_at) > timedelta(hours=24):
+        return _held(ticker, 'cross_source_observation_gap')
+    return {'status': 'matched_current_listing', 'ticker': ticker, 'sec_cik': cik,
+            'provider_symbol': symbol, 'sec_ticker': matched[0], 'exchange': venue[0],
+            'share_class_alias_applied': ticker != symbol, 'provider_exchange_code': code,
+            'provider_full_exchange_name': full_name, 'sec_exchanges': list(profile['exchanges']),
+            'valuation_eligible': False, 'reason': None}
+
+
+def build_price_filing_association(ticker,financial_identity,prices,profile):
+    reason=_mode_reason('research')
+    if reason: return _held(ticker,reason)
+    if not financial_identity_valid(ticker,financial_identity): return _held(ticker,'filing_identity_required')
+    listing = match_current_price_listing(ticker, financial_identity['sec_cik'], prices, profile)
+    if listing['status'] != 'matched_current_listing':
+        return listing
     times=[_utc_timestamp(v) for v in (financial_identity['observed_at'],financial_identity['association_observed_at'],prices['observed_at'],profile['observed_at'])]
     if max(times)-min(times)>timedelta(hours=24): return _held(ticker,'cross_source_observation_gap')
     refs=[{k:v[k] for k in ('source_url','observed_at','payload_sha256')} for v in (financial_identity,prices,profile)]
     refs.append({'source_url':financial_identity['association_source_url'],'observed_at':financial_identity['association_observed_at'],
                  'payload_sha256':financial_identity['association_payload_sha256']})
-    return {'status':'matched_listing_association','ticker':ticker,'sec_cik':cik,'provider_symbol':symbol,'sec_ticker':matched[0],
-            'exchange':venue[0],'share_class_alias_applied':ticker!=symbol,'source_receipts':refs,
-            'provider_exchange_code':code,'provider_full_exchange_name':full_name,'sec_exchanges':list(profile['exchanges']),
-            'issuer_identity_status':'vendor_issuer_identifier_unavailable','point_in_time_continuity_status':'unverified',
-            'valuation_eligible':False,'reason':None}
+    return {**listing, 'status':'matched_listing_association','source_receipts':refs,
+            'issuer_identity_status':'vendor_issuer_identifier_unavailable','point_in_time_continuity_status':'unverified'}
 
 
 def validated_price_filing_association(link):
@@ -184,14 +216,16 @@ def validated_price_filing_association(link):
 
 
 def get_price_filing_association(ticker,financial_identity,prices,session_state,*,refresh_requested,user_agent,
-                                 fetcher=None,observed_at=None,workspace_mode='research'):
+                                 fetcher=None,observed_at=None,workspace_mode='research',profile_observation=None):
     reason=_mode_reason(workspace_mode)
     if reason: return _held(ticker,reason)
     if not financial_identity_valid(ticker,financial_identity): return _held(ticker,'filing_identity_required')
     if not _price_identity_valid(ticker,prices): return _held(ticker,'validated_price_identity_required')
     cik=financial_identity['sec_cik']; cached=session_state.get(SESSION_KEY)
     if refresh_requested:
-        profile=fetch_sec_company_profile(cik,user_agent=user_agent,fetcher=fetcher,observed_at=observed_at)
+        profile = profile_observation
+        if profile is None:
+            profile=fetch_sec_company_profile(cik,user_agent=user_agent,fetcher=fetcher,observed_at=observed_at)
         session_state[SESSION_KEY]={'ticker':ticker,'sec_cik':cik,'profile':profile}
     else:
         profile=cached.get('profile') if isinstance(cached,Mapping) and cached.get('ticker')==ticker and cached.get('sec_cik')==cik else None

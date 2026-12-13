@@ -45,7 +45,7 @@ def test_research_performance_contract_covers_the_commercial_beta_workflow():
         "Find a company",
         "Company name or ticker",
         "Search company",
-        "Saved SEC research",
+        "Resume research",
         "Workspace data details",
         "Research-only",
     )

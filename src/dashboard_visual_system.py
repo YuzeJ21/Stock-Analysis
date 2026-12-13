@@ -1482,6 +1482,7 @@ def research_dossier_css() -> str:
     """Scoped, information-first presentation for Personal Research routes."""
 
     return """
+.stApp:has(.research-workflow-navigation) [data-testid="stSkillsNudge"] { display: none !important; }
 .stApp:has(.research-workflow-navigation) [data-testid="stMainBlockContainer"] {
   max-width: 90rem !important;
   padding: 0 28px 56px !important;

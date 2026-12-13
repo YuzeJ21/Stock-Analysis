@@ -164,3 +164,70 @@ def test_peer_readiness_product_cards_prioritize_active_dcf_workflow_before_broa
     assert "broad master-universe peer fundamentals follow-up" not in rendered
     assert "buy" not in rendered
     assert "sell" not in rendered
+
+
+def test_review_hold_survives_broad_peer_readiness_and_outdated_worklist():
+    frame = pd.DataFrame([
+        dict(ticker="QQQ", peer_ready=False, peer_valuation_comparison_ready=False,
+             peer_blocker_type="excluded_asset_type", next_peer_action="No peer import is required."),
+        dict(ticker="FULL", peer_ready=True, peer_valuation_comparison_ready=True,
+             peer_trend_comparison_ready=True, peer_blocker_type="ready"),
+        dict(ticker="FICT", peer_ready=True, peer_valuation_comparison_ready=False,
+             peer_trend_comparison_ready=True, peer_blocker_type="peer_comparability_unreviewed"),
+    ])
+    worklist = pd.DataFrame([
+        dict(priority=1, ticker=ticker, next_action_summary="Obsolete action.")
+        for ticker in ["QQQ", "FULL", "UNKNOWN", "FICT"]
+    ])
+    for stale in (None, worklist, worklist.iloc[:3]):
+        cards = {c["kicker"]: c for c in peer_readiness.peer_readiness_product_cards(frame, None, stale)}
+        assert "2/3 ready for trend" in cards["PEER READY"]["title"]
+        assert "Valuation comparison ready: 1" in cards["PEER READY"]["body"]
+        assert cards["TOP PEER BLOCKER"]["title"] == "peer comparability unreviewed"
+        target = cards["NEXT PEER TARGET"]
+        assert target["title"] == "FICT" and "comparability" in target["body"]
+        assert target["command"] == "make peer-mapping-source-review DRY_RUN=1 TICKERS=FICT"
+        assert "Obsolete action" not in target["body"]
+
+
+def test_excluded_or_resolved_rows_never_become_a_peer_repair():
+    frame = pd.DataFrame([
+        dict(ticker="QQQ", peer_ready=False, mapping_status="excluded", peer_valuation_comparison_ready=False),
+        dict(ticker="FULL", peer_ready=True, mapping_status="mapped", peer_valuation_comparison_ready=True),
+    ])
+    cards = {c["kicker"]: c for c in peer_readiness.peer_readiness_product_cards(frame, frame, frame)}
+    assert cards["NEXT PEER TARGET"]["title"] == "Not available"
+    assert "TICKER=" not in cards["NEXT PEER TARGET"]["command"]
+    assert cards["TOP PEER BLOCKER"]["body"] == "No peer blockers reported."
+    assert cards["PEER QUEUE"]["title"] == "0 queued"
+
+
+def test_comparability_blocker_wins_over_stale_positive_flags_and_untrusted_ticker_text():
+    frame = pd.DataFrame([
+        dict(ticker=ticker, peer_ready=True, peer_trend_comparison_ready=True, peer_dcf_comparison_ready=True,
+             peer_valuation_comparison_ready=True, peer_blocker_type="peer_comparability_unreviewed")
+        for ticker in ["bad value", "FICT.A", "OTHER-B"]
+    ])
+    cards = {c["kicker"]: c for c in peer_readiness.peer_readiness_product_cards(frame)}
+    assert cards["NEXT PEER TARGET"]["title"] == "FICT.A"
+    assert cards["TOP PEER BLOCKER"]["command"].endswith("TICKERS=FICT.A,OTHER-B")
+    assert "Valuation comparison ready: 0" in cards["PEER READY"]["body"]
+    assert "DCF peer comparison ready: 0" in cards["PEER READY"]["body"]
+
+
+def test_peer_actions_follow_profile_switches_without_reusing_the_first_queue(monkeypatch):
+    from src.peer_mapping_source_review import peer_validation_sequence
+
+    frame = pd.DataFrame([dict(ticker="FICT", peer_blocker_type="missing_peer_mapping")])
+    for profile in ("local", "demo", "default", "local"):
+        monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", profile)
+        cards = {card["kicker"]: card for card in peer_readiness.peer_readiness_product_cards(frame)}
+        prefix = "" if profile == "default" else f"STOCK_RESEARCH_DATA_PROFILE={profile} "
+        assert cards["NEXT PEER TARGET"]["command"] == prefix + "make focus-peers TICKER=FICT"
+        for label in ("PEER QUEUE", "TOP PEER BLOCKER"):
+            assert cards[label]["command"] == prefix + "make peer-mapping-queue TOP_N=25"
+        sequence = peer_validation_sequence("FICT")
+        assert sequence.startswith(prefix + "make imports-validate IMPORT_TICKERS=FICT IMPORT_FILES=peers.csv")
+        assert f"reviewed-batch-compare PROFILE={profile}" in sequence
+    for invalid in ("", "bad symbol", "AAA,BBB", "NAN", None):
+        assert not peer_validation_sequence(invalid)

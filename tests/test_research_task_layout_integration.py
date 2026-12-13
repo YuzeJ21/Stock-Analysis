@@ -27,12 +27,13 @@ def test_company_search_exposes_one_clear_action_and_never_fetches_on_render(mon
         assert [field.label for field in at.text_input]==['Company name or ticker']
     else:
         assert [field.label for field in at.text_input]==[
-            'SEC request identification (name and contact)', 'Company name or ticker',
+            'Company name or ticker', 'SEC request identification (name and contact)',
         ]
         assert len(at.expander)==1 and at.expander[0].label=='SEC access'
-        assert at.expander[0].proto.expanded is False
+        assert at.expander[0].proto.expanded is True
         at.text_input(key=SEC_AGENT_KEY + ':entry').set_value(identification).run()
         assert not at.exception and calls==[]
+        assert at.session_state[SEC_AGENT_KEY] == identification
     assert [button.label for button in at.button]==['Search company']
     assert calls==[]
     at.text_input(key='online-company-query').set_value('AMD')
@@ -56,3 +57,30 @@ def test_desk_search_uses_registered_companies_beyond_the_focused_cohort(monkeyp
     assert dashboard.render_personal_research_route(selected_page='Research Desk',provider=provider,
         context=context,state={},cohort=cohort,coverage=None,weekly_summary=None,ticker='',review_date=date(2026,11,7))
     assert captured[0]['registered_tickers']==('AMD','AAPL')
+
+
+def _resume_app():
+    from src.dashboard import render_research_resume
+
+    render_research_resume('local')
+
+
+def test_research_desk_resumes_the_exact_snapshot_without_a_separate_sec_review(monkeypatch, tmp_path):
+    from src import dashboard
+    from tests.test_online_research_context_store import context, save
+
+    monkeypatch.setattr(dashboard, 'BASE_DIR', tmp_path)
+    scope = dict(profile_key='local', ticker='FICT', sec_cik='0000001234')
+    saved = save(context(**scope), tmp_path, **scope)
+    save(context(**dict(scope, profile_key='default')), tmp_path, **dict(scope, profile_key='default'))
+
+    app = AppTest.from_function(_resume_app).run()
+    assert not app.exception
+    assert [button.label for button in app.button] == ['Resume FICT · CIK 0000001234']
+    assert all('Save a snapshot or filing review' not in caption.value for caption in app.caption)
+    app.button[0].click().run()
+    assert not app.exception
+    assert app.query_params == {
+        'mode': ['research'], 'page': ['company-workbench'], 'ticker': ['FICT'], 'section': ['notes'],
+        'research_cik': ['0000001234'], 'research_snapshot': [saved['snapshot_id']],
+    }

@@ -120,9 +120,11 @@ def sma(series: pd.Series, window: int, min_periods: int = 1) -> pd.Series:
 def compute_return(series: pd.Series, lookback: int) -> float:
     if series.empty or len(series) <= lookback:
         return float("nan")
-    start = float(series.iloc[-(lookback + 1)])
-    end = float(series.iloc[-1])
-    if pd.isna(start) or pd.isna(end) or start <= 0:
+    start, end = series.iloc[-(lookback + 1)], series.iloc[-1]
+    if pd.isna(start) or pd.isna(end):
+        return float("nan")
+    start, end = float(start), float(end)
+    if not (0 < start < math.inf and 0 < end < math.inf):
         return float("nan")
     return end / start - 1
 
@@ -147,11 +149,17 @@ def relative_strength(stock_series: pd.Series, benchmark_series: pd.Series, look
 
 def average_true_range_pct(frame: pd.DataFrame, window: int = 14) -> float:
     needed = {"high", "low", "close"}
-    if not needed.issubset(frame.columns):
+    if frame.empty or window <= 0 or not needed.issubset(frame.columns):
         return float("nan")
 
-    ohlc = frame[["high", "low", "close"]].copy()
-    if ohlc[["high", "low"]].isna().all().all():
+    # The first true range also uses the preceding close when available.
+    ohlc = frame[["high", "low", "close"]].tail(window + 1)
+    days = ohlc.tail(window)
+    if not ohlc["close"].between(0, math.inf, inclusive="neither").fillna(False).all():
+        return float("nan")
+    valid = days["low"].gt(0) & days["high"].lt(math.inf)
+    valid &= days["close"].between(days["low"], days["high"])
+    if not valid.fillna(False).all():
         return float("nan")
 
     prev_close = ohlc["close"].shift(1)

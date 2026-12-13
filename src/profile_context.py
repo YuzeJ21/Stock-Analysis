@@ -9,9 +9,11 @@ import json
 import subprocess
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
+from src.observation_recency import parse_source_date
 from src.paths import (
     profile_display_label,
     resolve_data_dir,
@@ -118,20 +120,6 @@ def _coverage_counts(path: Path) -> CoverageCounts:
     )
 
 
-def _parse_date(value: object) -> date | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    normalized = text.replace("Z", "+00:00")
-    try:
-        return datetime.fromisoformat(normalized).date()
-    except ValueError:
-        try:
-            return date.fromisoformat(text[:10])
-        except ValueError:
-            return None
-
-
 def _parse_datetime(value: object) -> datetime | None:
     text = str(value or "").strip()
     if not text:
@@ -145,21 +133,40 @@ def _parse_datetime(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _latest_date(rows: Iterable[dict[str, str]], columns: tuple[str, ...], *, today: date) -> str:
-    values = {
-        parsed
-        for row in rows
-        for column in columns
-        for parsed in [_parse_date(row.get(column))]
-        if parsed is not None and parsed <= today
-    }
-    return max(values).isoformat() if values else ""
+def _latest_source_date(lines: Iterable[str], columns: tuple[str, ...], *, today: date) -> str:
+    rows = csv.reader(lines)
+    # As with DictReader, the last occurrence of a repeated header wins.
+    positions = {column: index for index, column in enumerate(next(rows, ()))}
+    date_positions = tuple(positions[column] for column in columns if column in positions)
+    if not date_positions:
+        return ""
+
+    # Market rows repeat trading dates across issuers. Reuse parsing within this file scan.
+    parse_date = lru_cache(maxsize=4096)(parse_source_date)
+    latest: date | None = None
+    for row in rows:
+        for index in date_positions:
+            if index < len(row):
+                parsed = parse_date(row[index])
+                if parsed is not None and parsed <= today and (latest is None or parsed > latest):
+                    latest = parsed
+    return latest.isoformat() if latest is not None else ""
 
 
-def _lane_source_dates(data_dir: Path, *, today: date) -> tuple[tuple[str, str], ...]:
+def _lane_source_dates(
+    data_dir: Path, *, today: date, price_source_date: str | None = None,
+) -> tuple[tuple[str, str], ...]:
     dates: list[tuple[str, str]] = []
     for relative_path, (lane, columns) in SOURCE_DATE_COLUMNS.items():
-        value = _latest_date(_read_csv(data_dir / relative_path), columns, today=today)
+        if lane == "prices" and price_source_date is not None:
+            if price_source_date:
+                dates.append((lane, price_source_date))
+            continue
+        try:
+            with (data_dir / relative_path).open(newline="", encoding="utf-8") as handle:
+                value = _latest_source_date(handle, columns, today=today)
+        except (OSError, UnicodeError, csv.Error):
+            continue
         if value:
             dates.append((lane, value))
     return tuple(sorted(dates))
@@ -309,6 +316,7 @@ def build_profile_context(
     data_dir: Path | str | None = None,
     output_dir: Path | str | None = None,
     now: datetime | None = None,
+    price_source_date: str | None = None,
 ) -> ProfileContext:
     root = resolve_project_root(project_root)
     selected_profile = resolve_data_profile(profile, project_root=root)
@@ -320,7 +328,7 @@ def build_profile_context(
     ):
         raise ValueError("explicit overrides must match the selected profile paths")
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    lanes = _lane_source_dates(data_path, today=current.date())
+    lanes = _lane_source_dates(data_path, today=current.date(), price_source_date=price_source_date)
     source_as_of = max((value for _, value in lanes), default="")
 
     if selected_profile.name == "demo" and data_dir is None:
@@ -342,7 +350,7 @@ def build_profile_context(
         data_path,
         profile_key=selected_profile.name,
     )
-    source_date = _parse_date(source_as_of)
+    source_date = parse_source_date(source_as_of)
     readiness_time = _parse_datetime(readiness_built_at)
     if (
         freshness_state == "current"

@@ -581,11 +581,12 @@ def test_peer_frontier_ranks_mapping_before_mapped_peer_inputs_when_mapping_is_p
         root / "data" / "reports" / "peer_readiness_report.csv",
         "\n".join(
             [
-                "ticker,peer_count,mapping_status,peer_blocker_type,peer_price_ready,peer_momentum_ready,peer_fundamentals_ready,peer_valuation_ready,peer_valuation_comparison_ready",
-                "AAA,0,missing_mapping,missing_peer_mapping,false,false,false,false,false",
-                "BBB,0,missing_mapping,missing_peer_mapping,false,false,false,false,false",
-                "CCC,2,mapped,peer_fundamentals_missing,true,true,false,false,false",
-                "DDD,2,mapped,ready,true,true,true,true,true",
+                "ticker,peer_count,mapping_status,peer_blocker_type,peer_price_ready,peer_momentum_ready,peer_fundamentals_ready,peer_valuation_ready,peer_valuation_comparison_ready,"
+                "peer_valuation_ready_count,peer_valuation_anchor_eligible_count,peer_valuation_anchor_blockers",
+                "AAA,0,missing_mapping,missing_peer_mapping,false,false,false,false,false,0,0,",
+                "BBB,0,missing_mapping,missing_peer_mapping,false,false,false,false,false,0,0,",
+                "CCC,2,mapped,peer_fundamentals_missing,true,true,false,false,false,0,0,",
+                "DDD,2,mapped,ready,true,true,true,true,true,2,2,",
             ]
         )
         + "\n",

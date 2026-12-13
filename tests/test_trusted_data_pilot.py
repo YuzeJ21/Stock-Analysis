@@ -1,6 +1,8 @@
 import json
 import sys
 
+import pytest
+
 from src.trusted_data_pilot import (
     build_trusted_data_pilot_evidence_rows,
     build_trusted_data_pilot_candidates,
@@ -487,8 +489,9 @@ def test_trusted_data_pilot_evidence_records_supported_peer_rebuild(tmp_path):
     )
     _write_text(
         tmp_path / "data" / "reports" / "peer_readiness_report.csv",
-        "ticker,peer_valuation_ready,peer_valuation_comparison_ready\n"
-        "MU,True,True\n",
+        "ticker,peer_valuation_ready,peer_valuation_comparison_ready,"
+        "peer_count,peer_valuation_ready_count,peer_valuation_anchor_eligible_count,peer_valuation_anchor_blockers\n"
+        "MU,True,True,2,2,2,\n",
     )
     _write_text(
         tmp_path / "outputs" / "stock_reports" / "mu.md",
@@ -509,7 +512,8 @@ def test_trusted_data_pilot_evidence_records_supported_peer_rebuild(tmp_path):
     assert "sell" not in rendered
 
 
-def test_peer_valuation_input_evidence_requires_peer_valuation_readiness(tmp_path):
+@pytest.mark.parametrize("legacy_flags", ["False,False", "True,True"])
+def test_peer_valuation_input_evidence_requires_peer_valuation_readiness(tmp_path, legacy_flags):
     candidate = build_trusted_data_pilot_candidates(
         [
             {
@@ -533,7 +537,7 @@ def test_peer_valuation_input_evidence_requires_peer_valuation_readiness(tmp_pat
     _write_text(
         tmp_path / "data" / "reports" / "peer_readiness_report.csv",
         "ticker,peer_ready,peer_trend_comparison_ready,peer_valuation_ready,peer_valuation_comparison_ready\n"
-        "CRDO,True,True,False,False\n",
+        f"CRDO,True,True,{legacy_flags}\n",
     )
     _write_text(
         tmp_path / "outputs" / "stock_reports" / "crdo.md",
@@ -602,8 +606,9 @@ def test_evidence_loader_preserves_completed_peer_pilot_for_selected_ticker(tmp_
     )
     _write_text(
         tmp_path / "data" / "reports" / "peer_readiness_report.csv",
-        "ticker,sample_peers,peer_ready,peer_valuation_ready,peer_valuation_comparison_ready\n"
-        "MU,\"SNDK, WDC\",True,True,True\n",
+        "ticker,sample_peers,peer_ready,peer_valuation_ready,peer_valuation_comparison_ready,"
+        "peer_count,peer_valuation_ready_count,peer_valuation_anchor_eligible_count,peer_valuation_anchor_blockers\n"
+        "MU,\"SNDK, WDC\",True,True,True,2,2,2,\n",
     )
     _write_text(
         tmp_path / "outputs" / "stock_reports" / "mu.md",
@@ -1979,7 +1984,9 @@ def test_evidence_rows_use_selected_profile_readiness_and_report(tmp_path, monke
     )
     _write_text(
         tmp_path / "data" / "local" / "reports" / "peer_readiness_report.csv",
-        "ticker,peer_valuation_ready,sample_peers\nMU,True,SNDK|000660.KS\n",
+        "ticker,peer_valuation_ready,sample_peers,"
+        "peer_count,peer_valuation_ready_count,peer_valuation_anchor_eligible_count,peer_valuation_anchor_blockers\n"
+        "MU,True,SNDK|000660.KS,2,2,2,\n",
     )
     _write_text(
         tmp_path / "outputs" / "local" / "stock_reports" / "mu.md",

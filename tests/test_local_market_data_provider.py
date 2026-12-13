@@ -35,6 +35,54 @@ def test_local_provider_returns_quote_for_known_ticker(tmp_path: Path):
     assert quote.source.provider == "local:prices.csv"
 
 
+@pytest.mark.parametrize("column", ["close", "adj_close"])
+def test_local_provider_dates_quote_and_lineage_from_the_last_usable_close(tmp_path, column):
+    path = tmp_path / "data/prices.csv"
+    path.parent.mkdir()
+    path.write_text(
+        f"date,ticker,{column},volume,source,source_ref\n"
+        "2026-01-01,AAA,9,100,manual,first\n"
+        "2026-01-02,AAA,10,100,manual,reviewed\n"
+        "2026-01-03,AAA,0,100,manual,zero\n"
+        "2026-01-04,AAA,-1,100,manual,negative\n"
+        "2026-01-05,AAA,inf,100,manual,infinite\n"
+        "2026-01-06,AAA,,100,manual,blank\n"
+        "2026-01-05,BBB,-1,100,manual,negative\n"
+    )
+    saved = path.read_bytes()
+    provider = LocalCSVMarketDataProvider(base_dir=tmp_path)
+    quote = provider.get_quote("AAA")
+    assert (quote.price, quote.previous_close) == (10, 9)
+    assert quote.market_time.startswith("2026-01-02")
+    assert quote.source.freshness == "daily CSV through 2026-01-02"
+    assert quote.source.source_ref == "reviewed"
+    assert provider.get_price_history("AAA", "1y", "1d").close.tolist() == [9, 10]
+    with pytest.raises(LookupError):
+        provider.get_quote("BBB")
+    assert provider.get_price_history("BBB", "1y", "1d").empty
+    assert path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("values", ["13,12,10", "10,10,9", "10,12,12", "10,inf,9", "0,12,9"])
+def test_local_provider_withholds_inconsistent_ranges_but_keeps_valid_raw_close(tmp_path, values):
+    path = tmp_path / "data/prices.csv"
+    path.parent.mkdir()
+    path.write_text(
+        "date,ticker,open,high,low,close,adj_close,volume\n"
+        "2026-01-01,AAA,9,11,8,10,-1,200\n"
+        f"2026-01-02,AAA,{values},11,-1,200\n"
+    )
+    provider = LocalCSVMarketDataProvider(base_dir=tmp_path)
+    quote = provider.get_quote("AAA")
+    assert (quote.price, quote.previous_close) == (11, 10)
+    assert (quote.open, quote.day_high, quote.day_low) == (None, None, None)
+    history = provider.get_price_history("AAA", "1y", "1d")
+    assert history.close.tolist() == [10, 11]
+    ranges = history[["open", "high", "low"]]
+    assert ranges.iloc[0].tolist() == [9, 11, 8]
+    assert ranges.iloc[-1].isna().all()
+
+
 def test_local_provider_handles_missing_ticker_gracefully(tmp_path: Path):
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "prices.csv").write_text(
@@ -51,8 +99,8 @@ def test_local_provider_handles_missing_ticker_gracefully(tmp_path: Path):
 def test_local_provider_handles_sparse_csv_with_missing_optional_fields(tmp_path: Path):
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "prices.csv").write_text(
-        "date,ticker,adj_close,volume\n"
-        "2026-01-02,NVDA,900,2000\n",
+        "date,ticker,adj_close\n"
+        "2026-01-02,NVDA,900\n",
         encoding="utf-8",
     )
     provider = LocalCSVMarketDataProvider(base_dir=tmp_path)
@@ -63,6 +111,7 @@ def test_local_provider_handles_sparse_csv_with_missing_optional_fields(tmp_path
     assert quote.open is None
     assert quote.day_high is None
     assert quote.day_low is None
+    assert quote.volume is None
     assert list(history.columns) == ["date", "open", "high", "low", "close", "volume"]
 
 

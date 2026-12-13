@@ -2158,6 +2158,10 @@ def build_peer_mapping_queue(
     data_dir: Path | str | None = None,
     output_dir: Path | str | None = None,
 ) -> list[PeerMappingQueueRow]:
+    from src.peer_mapping_source_review import (
+        peer_command_symbol, peer_import_target, peer_make_prefix, peer_preview_command,
+    )
+
     root = resolve_project_root(project_root)
     data_path = resolve_data_dir(data_dir, root)
     output_path = resolve_outputs_dir(output_dir, root)
@@ -2170,6 +2174,9 @@ def build_peer_mapping_queue(
     active_tickers = _ticker_set(active_universe)
     context_lookup = _ticker_context_lookup(project_root, data_dir=data_dir, output_dir=output_dir)
     coverage_by_ticker = {coverage.ticker.upper(): coverage for coverage in coverage_rows}
+    make = peer_make_prefix()
+    selected_data = data_path == resolve_data_dir(project_root=root)
+    peer_target = peer_import_target()
     rows: list[PeerMappingQueueRow] = []
     for coverage in coverage_rows:
         if coverage.peer_ready:
@@ -2195,38 +2202,54 @@ def build_peer_mapping_queue(
                 candidate_context_count,
                 candidate_context_peers,
             ) = _peer_candidate_context(coverage.ticker, context_lookup, coverage_by_ticker)
-            if candidate_context_state == "candidate_context_only":
-                next_action_summary = (
-                    "Candidate context only: review classification fallback names as research leads; "
-                    "not trusted peer proof until source-backed rows are promoted."
-                )
-                fallback_context_note = (
-                    "Candidate context only from local classification fallback; not trusted peer proof and not peer valuation input."
-                )
-                next_input_file = "data/imports/peers.csv"
-                validation_sequence = f"make templates -> fill source-backed peers -> {_scoped_import_review_sequence(coverage.ticker)}"
-                trusted_source_requirement = (
-                    "Each row needs ticker, peer_ticker, peer_group, source, and as_of_date from a trusted research source; "
-                    "do not use sector/theme fallback as trusted manual peer data."
-                )
-            elif candidate_context_state == "excluded":
+            symbol = peer_command_symbol(coverage.ticker)
+            if coverage.asset_type in {"etf", "fund", "index_proxy"}:
+                candidate_context_state, candidate_context_source = "excluded", "asset_type_scope"
+                candidate_context_count, candidate_context_peers = 0, ""
+            if candidate_context_state == "excluded":
                 next_action_summary = (
                     "Excluded / not applicable: ETF, index, or fund monitor context does not need operating-company peer mapping."
                 )
                 fallback_context_note = (
                     "Excluded monitor context; do not create candidate or trusted operating-company peer rows for this ticker."
                 )
-                next_input_file = "not_applicable"
-                validation_sequence = f"make stock-report-md TICKER={coverage.ticker} -> confirm excluded monitor context"
+                next_input_file = target_file = "not_applicable"
                 trusted_source_requirement = "Operating-company peer mapping is excluded for this monitor-context row."
+                focus_command = example_command = f"{make} stock-report-md TICKER={symbol}"
+                validation_sequence = f"{focus_command} -> confirm excluded monitor context"
+                recommended_action = f"No peer import is required for {symbol}. Run {focus_command} to confirm monitor context."
+                safe_next_step = "Keep this row excluded unless the asset type is corrected to an operating company with source-backed peer proof."
             else:
-                next_action_summary = "Add at least two trusted, source-backed peer rows; no candidate context is available yet."
-                fallback_context_note = "No candidate context is available; add only source-backed peer mappings."
-                next_input_file = "data/imports/peers.csv"
-                validation_sequence = f"make templates -> fill source-backed peers -> {_scoped_import_review_sequence(coverage.ticker)}"
+                if candidate_context_state == "candidate_context_only":
+                    next_action_summary = (
+                        "Candidate context only: review classification fallback names as research leads; "
+                        "not trusted peer proof until source-backed rows are promoted."
+                    )
+                    fallback_context_note = (
+                        "Candidate context only from local classification fallback; not trusted peer proof and not peer valuation input."
+                    )
+                else:
+                    next_action_summary = "Add at least two trusted, source-backed peer rows; no candidate context is available yet."
+                    fallback_context_note = "No candidate context is available; add only source-backed peer mappings."
                 trusted_source_requirement = (
                     "Each row needs ticker, peer_ticker, peer_group, source, and as_of_date from a trusted research source; "
                     "do not use sector/theme fallback as trusted manual peer data."
+                )
+                next_input_file = target_file = peer_target
+                focus_command = f"{make} focus-peers TICKER={symbol}"
+                example_command = f"{make} templates"
+                recommended_action = f"Run {focus_command}, then fill {target_file} with reviewed, source-backed mappings."
+                validation_sequence = (
+                    f"{example_command} -> fill {target_file} -> {peer_preview_command(symbol)}. "
+                    "Review the changes and apply only after validation passes, preview scope is intended, and rejected rows are zero."
+                )
+                safe_next_step = validation_sequence
+            if not symbol or not selected_data:
+                focus_command = example_command = validation_sequence = ""
+                next_input_file = target_file = "not_applicable"
+                recommended_action = safe_next_step = (
+                    "Verify the ticker before continuing." if not symbol
+                    else "Select the profile for this data directory before reviewing peer mappings."
                 )
         else:
             workflow_group = "peer_valuation_unlock" if coverage.dcf_ready else "peer_metric_follow_through"
@@ -2241,24 +2264,6 @@ def build_peer_mapping_queue(
                 "Existing mappings still need verified peer fundamentals and price context before peer valuation is ready."
             )
             fallback_context_note = "Existing fallback context remains secondary to source-backed peer mappings and metrics."
-        recommended_action = _peer_action_text(coverage.ticker, missing_mapping=not coverage.has_peer_mapping)
-        target_file = "data/imports/peers.csv"
-        focus_command = focus_command_for_ticker("peers", coverage.ticker)
-        example_command = "make templates"
-        safe_next_step = (
-            "Run make templates, fill only manually researched peers in data/imports/peers.csv, then run "
-            f"{_scoped_import_review_sequence(coverage.ticker)} before make status refreshes readiness."
-        )
-        if not coverage.has_peer_mapping and candidate_context_state == "excluded":
-            recommended_action = (
-                f"No peer import is required for {coverage.ticker}; generate make stock-report-md TICKER={coverage.ticker} "
-                "to confirm ETF/index/fund monitor context remains excluded from operating-company peer valuation."
-            )
-            target_file = "not_applicable"
-            focus_command = f"make stock-report-md TICKER={coverage.ticker}"
-            example_command = f"make stock-report-md TICKER={coverage.ticker}"
-            safe_next_step = "Keep this row excluded unless the asset type is corrected to an operating company with source-backed peer proof."
-        if coverage.has_peer_mapping:
             if _has_staged_peer_follow_through(coverage):
                 recommended_action = coverage.next_best_action
                 target_file = coverage.target_file

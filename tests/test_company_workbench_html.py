@@ -1684,6 +1684,16 @@ def test_portable_field_values_withhold_paths_preceded_by_punctuation(field_name
     assert unsafe not in rendered
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_current_profile_cannot_supply_issuer_freshness_without_a_matching_observation(missing):
+    inputs = _inputs()
+    assert inputs.profile_context.freshness_state == "current"
+    recency = inputs.observation_recency
+    wrong = replace(recency, selected_ticker=replace(recency.selected_ticker, scope="AMD"))
+    snapshot = build_company_workbench_html_snapshot(replace(inputs, observation_recency=None if missing else wrong))
+    assert snapshot.freshness_state == snapshot.recency.state == "withheld"
+
+
 def test_empty_or_invalid_report_ticker_never_matches_empty_scoped_objects():
     report = _inputs().report_payload
     report["ticker"] = "BAD/TICKER"

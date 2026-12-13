@@ -186,6 +186,36 @@ def test_batches_count_unique_issuers_and_leave_failures_and_unprobed_in_denomin
     assert '"value"' not in json.dumps(result)
 
 
+def test_failed_inventory_refresh_retains_verified_progress_and_explains_the_failure():
+    from src.online_us_universe import get_online_us_universe
+    from src.online_us_universe_view import universe_coverage_html
+
+    session = {}
+    kwargs = dict(user_agent='Research contact', observed_at=OBSERVED)
+    get_online_us_universe(session, load_requested=True, source_fetcher=_fetch([]), **kwargs)
+    checked = get_online_us_universe(session, inspect_requested=True, batch_size=1,
+                                    source_fetcher=_fetch([]), **kwargs)
+
+    def broken(*_):
+        raise OSError('private failure')
+
+    failed = get_online_us_universe(session, load_requested=True, source_fetcher=broken, **kwargs)
+    assert failed['inventory'] == checked['inventory']
+    assert failed['coverage'] == checked['coverage']
+    assert failed['observations'] == checked['observations']
+    assert failed['inventory_refresh_error'] == 'listing_source_unavailable'
+    assert failed == get_online_us_universe(session, source_fetcher=broken, **kwargs)
+    html = universe_coverage_html(failed)
+    assert 'Showing the previous verified inventory and coverage' in html
+    assert '1 attempted · 2 unprobed' in html
+    assert checked['inventory']['observed_from'] in html
+    assert 'private failure' not in html
+
+    recovered = get_online_us_universe(session, load_requested=True, source_fetcher=_fetch([]), **kwargs)
+    assert 'inventory_refresh_error' not in recovered
+    assert recovered['coverage']['attempted_issuer_count'] == 0
+
+
 def test_invalid_cached_inventory_or_cross_inventory_observation_cannot_be_counted():
     from src.online_us_universe import build_universe_coverage, inspect_next_universe_batch
     inventory = _inventory(); bad = deepcopy(inventory); bad['rows'][0]['sec_cik'] = '0000099999'

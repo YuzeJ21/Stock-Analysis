@@ -3236,7 +3236,7 @@ def test_makefile_verify_and_daily_targets_reuse_shared_make_workflows():
     assert "make imports-validate IMPORT_TICKERS=<ticker> && make imports-preview IMPORT_TICKERS=<ticker>" in makefile
     assert "make imports-apply IMPORT_TICKERS=<ticker> only after validation passes, preview scope is intended, rejected rows are zero" in makefile
     assert "Use the broad imports-apply sequence only after every staged row is source-reviewed and intended." in makefile
-    assert "ifndef IMPORT_TICKERS\nifndef ALLOW_BROAD_IMPORT_APPLY" in makefile
+    assert "ifndef IMPORT_TICKERS\nifneq ($(ALLOW_BROAD_IMPORT_APPLY),1)" in makefile
     assert "$(error IMPORT_TICKERS is required for imports-apply; use ALLOW_BROAD_IMPORT_APPLY=1 only after full staged-scope review)" in makefile
     assert "Check the rejected-row report printed by the packet before treating the lane as available." in makefile
     assert "Run the matching in-memory comparison proof:" in makefile

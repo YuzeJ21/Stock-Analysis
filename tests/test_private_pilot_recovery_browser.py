@@ -122,7 +122,11 @@ def test_private_rehearsal_provider_recovery_and_saved_monitor_replay(recovery_s
             research.click()
             playwright.expect(page.locator('[data-online-filing-status="1"]')).to_be_visible(timeout=30_000)
             settle()
+            company_calls = calls()
+            assert not any(call.startswith(('vendor:', 'industry:')) for call in company_calls)
             section('Valuation & Peers')
+            assert calls() == company_calls
+            page.get_by_role('button', name='Refresh peer valuation', exact=True).click()
             valuation = page.get_by_role('region', name='Online peer valuation', exact=True)
             playwright.expect(valuation).to_contain_text('3 companies', timeout=30_000)
             accepted = peer()

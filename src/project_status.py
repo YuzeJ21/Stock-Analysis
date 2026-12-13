@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import re
 import subprocess
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,15 +23,17 @@ from src.action_queue import write_action_queue_output
 from src.dcf_input_proof_queue import build_dcf_input_proof_queue_from_files
 from src.dcf_input_proof_queue import _reviewed_non_actionable_tickers as _reviewed_non_actionable_dcf_tickers
 from src.hosted_demo_readiness import read_hosted_demo_url
+from src.observation_recency import load_price_recency_coverage
 from src.paths import resolve_data_dir, resolve_data_profile, resolve_outputs_dir, resolve_project_root
 from src.profile_context import CoverageCounts, build_profile_context, render_profile_context_text
 from src.price_history_proof_queue import _reviewed_non_actionable_price_tickers
 from src.public_ux_review_checklist import SUCCESSFUL_REVIEW_CLASSIFICATIONS, public_ux_review_notes_status
 from src.purpose_evaluation import PURPOSE_EVALUATION_SUMMARY_CSV, write_purpose_evaluation_summary
-from src.readiness_coverage import TRUE_VALUES, coverage_fraction as _coverage_fraction, inspect_saved_readiness
+from src.readiness_coverage import TRUE_VALUES, coverage_fraction as _coverage_fraction, inspect_saved_readiness, parse_readiness_flag
 from src.readiness_ops import build_reviewed_batch_ledger_summaries
 from src.research_health import research_health_outputs_current
 from src.research_health import run as run_research_health
+from src.saved_peer_readiness import guard_saved_peer_rows
 from src.trusted_data_pilot import load_trusted_data_pilot_candidates
 
 
@@ -102,7 +106,7 @@ def _read_csv_records(path: Path, *, top_n: int | None = None) -> list[dict[str,
         return []
     if frame.empty:
         return []
-    return frame.fillna("").to_dict("records")
+    return frame.astype(object).where(frame.notna(), "").to_dict("records")
 
 
 def _read_csv_frame(path: Path) -> pd.DataFrame:
@@ -112,6 +116,38 @@ def _read_csv_frame(path: Path) -> pd.DataFrame:
         return pd.read_csv(path)
     except Exception:
         return pd.DataFrame()
+
+
+def _saved_peer_comparisons(root: Path, data: Path, tickers: list[str] | None) -> dict[str, Any]:
+    """Count each saved peer comparison independently, scoped to the requested tickers."""
+    missing = dict(status="unavailable", total=None, trend_ready=None, valuation_ready=None)
+    selected = set(tickers) if tickers else None
+    rows = {}
+    try:
+        with (data / "reports" / "peer_readiness_report.csv").open(encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            headers = reader.fieldnames or []
+            if "ticker" not in headers or len(set(headers)) != len(headers):
+                return missing
+            for row in reader:
+                ticker = (row.get("ticker") or "").strip().upper()
+                if selected is not None and ticker not in selected:
+                    continue
+                if not ticker or ticker in rows or None in row:
+                    return missing
+                rows[ticker] = row
+    except (OSError, UnicodeError, csv.Error):
+        return missing
+    if not rows:
+        return missing
+    checked = guard_saved_peer_rows(list(rows.values()), root=root)
+
+    def count(field: str) -> int | None:
+        flags = [parse_readiness_flag(row.get(field)) for row in checked]
+        return None if None in flags else flags.count(True)
+
+    return dict(status="available", total=len(checked), trend_ready=count("peer_trend_comparison_ready"),
+                valuation_ready=count("peer_valuation_comparison_ready"))
 
 
 def _count_true(rows: list[dict[str, Any]], field: str) -> int:
@@ -2246,6 +2282,10 @@ def _print_human(
     ready_label = "Ready now"
     if has_stale_snapshot_warning or suppress_execution:
         ready_label = "Ready in saved snapshot"
+    comparisons = payload.get("saved_peer_comparisons")
+    if isinstance(comparisons, dict):
+        print(f"- Saved peer comparisons · trend {_coverage_fraction(comparisons, 'trend_ready')} "
+              f"· valuation {_coverage_fraction(comparisons, 'valuation_ready')}")
     if has_explicit_populations:
         saved = explicit_populations["saved_readiness"]
         if saved.get("status") != "available":
@@ -2480,18 +2520,42 @@ def main(argv: list[str] | None = None) -> None:
             tickers=explicit_tickers,
         )
 
+    # Snapshot consistency and the age of the underlying market observations
+    # are different checks. Reuse the price scan for the profile's source date.
+    profile = resolve_data_profile(project_root=root)
+    review_time = datetime.now(timezone.utc)
+    price_source_date = None
+    if (not should_write_output and profile.name == "local"
+            and data_path == profile.data_dir and output_path == profile.outputs_dir):
+        price_source_date, payload["price_recency"] = load_price_recency_coverage(
+            data_path, as_of=review_time.date(), tickers=explicit_tickers,
+        )
     profile_context = build_profile_context(
         project_root=root,
         data_dir=data_path,
         output_dir=output_path,
+        now=review_time,
+        price_source_date=price_source_date,
     )
     continuation_gate = build_continuation_gate(profile_context)
     payload["continuation_gate"] = asdict(continuation_gate)
+    if not should_write_output:
+        payload["saved_peer_comparisons"] = _saved_peer_comparisons(root, data_path, explicit_tickers)
     if args.json:
         print(json.dumps(payload, indent=2))
         return
 
     print(render_profile_context_text(profile_context))
+    if coverage := payload.get("price_recency"):
+        if coverage["status"] == "available":
+            print(
+                f"Price coverage on {coverage['as_of']} · {coverage['current']}/{coverage['total']} "
+                f"within {coverage['policy_days']} days · {coverage['older']} older · {coverage['unavailable']} unavailable"
+            )
+            if coverage["latest_usable_date"]:
+                print(f"Latest usable close on {coverage['latest_usable_date']}")
+        else:
+            print("Price coverage unavailable for this selection. Check the saved ticker list.")
     print(_format_operator_path_context(root, data_path, output_path))
     _print_human(payload, continuation_gate=continuation_gate, saved_coverage=profile_context.coverage)
     if args.write_output:

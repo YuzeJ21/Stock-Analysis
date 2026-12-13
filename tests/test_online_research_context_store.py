@@ -472,14 +472,17 @@ def test_replay_rejects_fifo_without_blocking(tmp_path):
     path = snapshot_path(tmp_path, snapshot)
     path.unlink()
     os.mkfifo(path)
-    code = ("from src.online_research_context_store import load_research_context\n"
+    code = ("from signal import alarm\n"
+        "from src.online_research_context_store import load_research_context\n"
+        "alarm(2)\n"
         "try:\n"
         f"    load_research_context({snapshot['snapshot_id']!r}, project_root={str(tmp_path)!r}, **{SCOPE!r})\n"
         "except ValueError:\n"
         "    pass\n"
         "else:\n"
         "    raise AssertionError('A FIFO was accepted as a saved snapshot')\n")
-    subprocess.run([sys.executable, '-c', code], timeout=2, check=True, capture_output=True)
+    # Bound startup separately so the read deadline starts after imports.
+    subprocess.run([sys.executable, '-c', code], timeout=20, check=True, capture_output=True)
 
 
 def test_changed_source_values_do_not_report_unchanged_user_assumptions_as_edits():

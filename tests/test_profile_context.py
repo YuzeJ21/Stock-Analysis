@@ -126,6 +126,41 @@ def test_explicit_profile_rejects_mismatched_override_paths(tmp_path):
         )
 
 
+@pytest.mark.parametrize("profile", ["local", "demo"])
+@pytest.mark.parametrize("price_csv", [b"ticker,date\nNVDA,2026-07-14\n,2026-07-16T00:00:00Z\n", b"\xff", None])
+def test_monitor_price_date_preserves_profile_context(tmp_path, monkeypatch, profile, price_csv):
+    from src import profile_context
+    from src.observation_recency import load_monitor_price_evidence, load_observation_recency
+
+    data_dir = tmp_path / "data" / profile
+    _write_minimum_profile(data_dir)
+    prices_path = data_dir / "prices.csv"
+    if price_csv is None:
+        prices_path.unlink()
+    else:
+        prices_path.write_bytes(price_csv)
+    if profile == "demo":
+        (data_dir / "manifest.json").write_text(json.dumps({
+            "snapshot_date": "2026-07-15", "files": {"prices.csv": {"sha256": "a" * 64}},
+        }), encoding="utf-8")
+
+    now = datetime(2026, 7, 16, 10, tzinfo=timezone.utc)
+    expected_context = build_profile_context(tmp_path, profile=profile, now=now)
+    source_date, recency = load_monitor_price_evidence(prices_path, as_of=now.date())
+    assert recency == load_observation_recency(prices_path, selected_ticker="", as_of=now.date())
+
+    scan_source_date = profile_context._latest_source_date
+
+    def check_non_price_lane(lines, columns, *, today):
+        assert Path(lines.name) != prices_path
+        return scan_source_date(lines, columns, today=today)
+
+    monkeypatch.setattr(profile_context, "_latest_source_date", check_non_price_lane)
+    assert build_profile_context(
+        tmp_path, profile=profile, now=now, price_source_date=source_date,
+    ) == expected_context
+
+
 def test_missing_local_profile_does_not_fall_back_to_default(tmp_path, monkeypatch):
     monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "local")
     _write_minimum_profile(tmp_path / "data", ticker="DEFAULT")
@@ -157,6 +192,30 @@ def test_context_separates_source_date_from_readiness_build_time(tmp_path, monke
         "peers": "2026-07-12",
         "prices": "2026-07-14",
     }
+
+
+def test_source_dates_respect_csv_headers_future_bounds_and_decode_failures(tmp_path):
+    profile = tmp_path / "data/local"
+    _write_minimum_profile(profile)
+    (profile / "prices.csv").write_text(
+        "ticker,date,date\n"
+        "A,2026-07-14,2026-07-10\n"
+        "B,2026-07-15\n"
+        "C,2026-07-14,2026-07-17\n"
+        "\n"
+        "D,2026-07-14,2026-07-12,unused\n",
+        encoding="utf-8",
+    )
+    (profile / "fundamentals.csv").write_text(
+        'ticker,as_of_date,updated_at\nA,2026-06-30," 2026-07-13T12:00:00Z "\n',
+        encoding="utf-8",
+    )
+    (profile / "peers.csv").write_bytes(b"ticker,review_date\n" + b"A,2026-07-15\n" * 1000 + b"B,\xff\n")
+
+    context = build_profile_context(tmp_path, profile="local", now=datetime(2026, 7, 15, tzinfo=timezone.utc))
+
+    assert dict(context.lane_source_dates) == {"fundamentals": "2026-07-13", "prices": "2026-07-12"}
+    assert context.source_as_of == "2026-07-13"
 
 
 def test_local_snapshot_identity_is_stable_and_changes_with_selected_input(tmp_path, monkeypatch):

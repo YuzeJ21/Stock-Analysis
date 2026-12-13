@@ -5,8 +5,6 @@ import json
 import importlib
 import os
 import re
-import shutil
-import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -28,8 +26,11 @@ from src.commercial_source_rights import (
     review_commercial_field_scope,
 )
 from src.config import AppConfig
-from src.paths import format_path_context, resolve_data_dir, resolve_outputs_dir, resolve_project_root
-from src.price_lineage_temporal import review_daily_price_retrieval
+from src.paths import format_path_context, resolve_data_dir, resolve_data_profile, resolve_outputs_dir, resolve_project_root
+from src.csv_publication import backup_csv as _backup_price_file
+from src.csv_publication import atomic_write_frame as atomic_write_price_frame
+from src.price_import_rows import unambiguous_daily_dates, valid_daily_bar_mask
+from src.price_lineage_temporal import _aware_timestamp, observation_blockers, review_daily_price_retrieval
 from src.provider_env import load_provider_environment
 from src.providers.alternative_fundamentals import ALPHA_VANTAGE_API_KEY_ENV, FMP_API_KEY_ENV, FINNHUB_API_KEY_ENV
 
@@ -323,7 +324,12 @@ class YahooChartDailyPriceSource:
             suffix = f" for {symbol}" if symbol != ticker else ""
             return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: Yahoo chart endpoint returned no rows{suffix}."]
 
+        if len(results) != 1 or not isinstance(results[0], dict):
+            return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: ambiguous Yahoo chart response."]
         result = results[0]
+        meta = result.get("meta", {})
+        if not isinstance(meta, dict) or meta.get("symbol", symbol) != symbol:
+            return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: unexpected Yahoo chart symbol."]
         timestamps = result.get("timestamp") or []
         indicators = result.get("indicators", {}) or {}
         quotes = indicators.get("quote") or []
@@ -403,6 +409,8 @@ class FMPDailyPriceSource:
             return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: FMP historical price response could not be parsed as JSON ({exc})"]
 
         historical = parsed.get("historical") if isinstance(parsed, dict) else None
+        if isinstance(parsed, dict) and parsed.get("symbol", symbol) != symbol:
+            return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: unexpected FMP price symbol."]
         if not isinstance(historical, list) or not historical:
             suffix = f" for {symbol}" if symbol != ticker else ""
             return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: FMP historical price endpoint returned no rows{suffix}."]
@@ -484,6 +492,9 @@ class AlphaVantageDailyPriceSource:
 
         if not isinstance(parsed, dict) or "Note" in parsed or "Information" in parsed:
             return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: Alpha Vantage daily adjusted endpoint returned no usable rows."]
+        metadata = parsed.get("Meta Data", {})
+        if not isinstance(metadata, dict) or metadata.get("2. Symbol", symbol) != symbol:
+            return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: unexpected Alpha Vantage price symbol."]
         series = parsed.get("Time Series (Daily)")
         if not isinstance(series, dict) or not series:
             suffix = f" for {symbol}" if symbol != ticker else ""
@@ -744,27 +755,27 @@ class PriceSourceLadder:
                     "price source label/source_id mismatch: "
                     f"label={label!r}, source_id={exact_source_id!r}"
                 )
-        self.sources = sources
+        self.sources = tuple(sources)
         self.provider_names = [name for name, _source in sources]
         self.source_ids = tuple(self.provider_names)
         self.provider_name = "auto"
         self.last_provider_name = self.provider_name
         self.last_source_id = ""
 
-    def fetch_history(self, ticker: str) -> tuple[pd.DataFrame, list[str]]:
+    def fetch_history(self, ticker: str, *, through: pd.Timestamp | None = None) -> tuple[pd.DataFrame, list[str]]:
         warnings: list[str] = []
         self.last_provider_name = f"auto:{','.join(self.provider_names)}"
         self.last_source_id = ""
+        if through is None:
+            through = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
         for index, (provider_name, source) in enumerate(self.sources):
-            try:
-                frame, provider_warnings = source.fetch_history(ticker)
-            except Exception as exc:  # pragma: no cover - defensive provider boundary
-                frame = pd.DataFrame(columns=PRICE_COLUMNS)
-                provider_warnings = [f"{ticker}: update failed from {provider_name} ({exc})"]
+            _check_provider_identity(provider_name, source)
+            frame, provider_warnings = _fetch_price_response(source, ticker, provider_name, through)
+            _check_provider_identity(provider_name, source)
             warnings.extend(provider_warnings)
             if not frame.empty:
                 self.last_provider_name = provider_name
-                self.last_source_id = _price_source_id(source)
+                self.last_source_id = provider_name
                 if index > 0:
                     warnings.append(
                         f"{ticker}: source ladder resolved price rows from {provider_name} after "
@@ -772,6 +783,28 @@ class PriceSourceLadder:
                     )
                 return frame, warnings
         return pd.DataFrame(columns=PRICE_COLUMNS), warnings
+
+
+def _check_provider_identity(expected: str, source: PriceHistorySource) -> None:
+    actual = _price_source_id(source)
+    if actual != expected:
+        raise RuntimeError(f"commercial_price_source_changed: reviewed={expected}, selected={actual}")
+
+
+def _fetch_price_response(
+    source: PriceHistorySource, ticker: str, provider: str, through: pd.Timestamp
+) -> tuple[pd.DataFrame, list[str]]:
+    """Only a validated history can end a retry or provider search."""
+    try:
+        frame, warnings = source.fetch_history(ticker)
+    except Exception as exc:  # Defensive boundary for remote provider errors.
+        return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: update failed from {provider} ({exc})"]
+    if frame.empty:
+        return frame, warnings
+    try:
+        return _validated_refresh_prices(frame, ticker, through), warnings
+    except (ValueError, TypeError, OverflowError) as exc:
+        return pd.DataFrame(columns=PRICE_COLUMNS), [f"{ticker}: {provider} prices could not be parsed safely ({exc})."]
 
 
 def _price_source_status_name(source: PriceHistorySource) -> str:
@@ -952,30 +985,21 @@ def load_update_tickers(
 
 
 def _load_existing_prices(path: Path) -> pd.DataFrame:
-    frame = _read_csv_if_present(path)
-    if frame.empty:
+    if not path.exists():
         return pd.DataFrame(columns=PRICE_COLUMNS)
+    # Keep source references, custom headers and literal values such as "NA" intact.
+    return _canonical_price_columns(pd.read_csv(path, dtype="string", keep_default_na=False))
 
-    if "adj_close" in frame.columns and "close" not in frame.columns:
-        frame["close"] = frame["adj_close"]
-    if "close" in frame.columns and "adj_close" not in frame.columns:
-        frame["adj_close"] = frame["close"]
-    for optional_column in ("open", "high", "low"):
-        if optional_column not in frame.columns:
-            frame[optional_column] = pd.NA
 
-    if "ticker" in frame.columns:
+def _canonical_price_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    frame.columns = [
+        normalized if normalized in (*PRICE_IMPORT_OUTPUT_COLUMNS, "adjusted_close") else original
+        for original, normalized in zip(frame.columns, _normalize_columns(list(frame.columns)), strict=True)
+    ]
+    frame = _ensure_price_aliases(frame)
+    if "ticker" in frame:
         frame["ticker"] = _normalize_ticker_series(frame["ticker"])
-    if "date" in frame.columns:
-        frame["date"] = pd.to_datetime(frame["date"], errors="coerce", format="mixed")
-    for numeric_column in ("open", "high", "low", "close", "adj_close", "volume"):
-        if numeric_column in frame.columns:
-            frame[numeric_column] = pd.to_numeric(frame[numeric_column], errors="coerce")
-
-    frame = frame.loc[frame.get("date", pd.Series(dtype="datetime64[ns]")).notna()].copy()
-    if frame.empty:
-        return pd.DataFrame(columns=PRICE_COLUMNS)
-    return frame[PRICE_COLUMNS].copy()
+    return frame.reindex(columns=[*PRICE_COLUMNS, *(c for c in frame if c not in PRICE_COLUMNS)])
 
 
 def _chunked(items: list[str], chunk_size: int) -> list[list[str]]:
@@ -998,43 +1022,55 @@ def _ordered_normalized_tickers(tickers: list[str]) -> list[str]:
     return ordered
 
 
-def _fresh_tickers(existing: pd.DataFrame, freshness_days: int) -> set[str]:
-    if existing.empty or "ticker" not in existing.columns or "date" not in existing.columns:
-        return set()
-    cutoff = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta(days=freshness_days)
-    latest_by_ticker = existing.groupby("ticker")["date"].max()
+def _saved_price_dates(existing: pd.DataFrame, through: pd.Timestamp) -> dict[str, pd.DatetimeIndex]:
+    """Index usable observations once, leaving excluded rows in the original file."""
+    dates = pd.to_datetime(existing["date"], errors="coerce", format="%Y-%m-%d")
+    closes = pd.to_numeric(existing["close"], errors="coerce")
+    usable = dates.le(through) & closes.gt(0) & closes.lt(float("inf"))
+    if not existing.empty:
+        usable &= existing["date"].astype("string").str.len().eq(10) & existing["ticker"].ne("")
     return {
-        ticker
-        for ticker, latest_date in latest_by_ticker.items()
-        if pd.notna(latest_date) and latest_date >= cutoff
+        ticker: pd.DatetimeIndex(days.unique())
+        for ticker, days in dates[usable].groupby(existing["ticker"], sort=False)
     }
 
 
-def _tickers_without_local_prices(tickers: list[str], existing: pd.DataFrame) -> list[str]:
-    if existing.empty or "ticker" not in existing.columns:
-        return tickers
-    existing_tickers = set(existing["ticker"].dropna().astype(str).str.upper().str.strip())
-    return [ticker for ticker in tickers if ticker not in existing_tickers]
-
-
-def _latest_price_date(existing: pd.DataFrame, ticker: str) -> str:
-    if existing.empty or "ticker" not in existing.columns or "date" not in existing.columns:
-        return ""
-    rows = existing.loc[existing["ticker"].astype(str).str.upper().str.strip() == ticker]
-    if rows.empty:
-        return ""
-    latest = rows["date"].max()
-    if pd.isna(latest):
-        return ""
-    return pd.Timestamp(latest).date().isoformat()
-
-
-def _next_requested_start(existing: pd.DataFrame, ticker: str) -> str:
-    latest = _latest_price_date(existing, ticker)
-    if not latest:
-        return ""
-    next_date = pd.Timestamp(latest) + pd.Timedelta(days=1)
-    return next_date.date().isoformat()
+def _validated_refresh_prices(frame: pd.DataFrame, ticker: str, through: pd.Timestamp) -> pd.DataFrame:
+    """Reject the whole ticker response if any bar cannot be safely merged."""
+    frame = _ensure_price_aliases(frame)
+    if not {"date", "ticker", "close"}.issubset(frame) or not frame.columns.is_unique:
+        raise ValueError("missing or ambiguous price columns")
+    if not _normalize_ticker_series(frame["ticker"]).eq(ticker).fillna(False).all():
+        raise ValueError("unexpected ticker")
+    raw_dates = frame["date"].astype("string")
+    dates = pd.to_datetime(raw_dates, format="ISO8601", errors="coerce", utc=True)
+    days = dates.dt.tz_localize(None).dt.normalize()
+    frame["date"] = days.dt.strftime("%Y-%m-%d")
+    if days.isna().any() or days.gt(through).any() or days.duplicated().any() or raw_dates.str[:10].ne(frame["date"]).any():
+        raise ValueError("invalid, future or duplicate trading date")
+    frame["ticker"] = ticker
+    for column in ("open", "high", "low", "close", "adj_close", "volume"):
+        if column not in frame:
+            continue
+        values = frame[column]
+        numeric = pd.to_numeric(values, errors="coerce")
+        if values.map(lambda value: isinstance(value, bool)).any() or (values.notna() & numeric.isna()).any():
+            raise ValueError(f"invalid {column}")
+        frame[column] = numeric
+    if {"open", "high", "low"}.intersection(frame):
+        if not set(PRICE_IMPORT_REQUIRED_COLUMNS).issubset(frame) or not valid_daily_bar_mask(
+            frame, adjusted_column="adj_close"
+        ).all():
+            raise ValueError("invalid daily price bar")
+    else:
+        # A close-only history cannot supply a full OHLC range.
+        for column in ("close", "adj_close", "volume"):
+            if column in frame:
+                values = frame[column]
+                positive = values.ge(0) if column == "volume" else values.gt(0)
+                if not (positive & values.lt(float("inf"))).fillna(False).all():
+                    raise ValueError(f"invalid {column}")
+    return frame
 
 
 def _categorize_price_error(messages: list[str]) -> tuple[str, str]:
@@ -1128,25 +1164,6 @@ def _price_target_file(status: str) -> str:
     if status in {"fetched", "skipped_fresh"}:
         return "data/prices.csv"
     return "data/imports/prices.csv"
-
-
-def _valid_price_row_count(frame: pd.DataFrame, ticker: str) -> int:
-    if frame.empty or "ticker" not in frame.columns:
-        return 0
-    rows = frame.loc[frame["ticker"].astype(str).str.upper().str.strip() == ticker].copy()
-    if rows.empty:
-        return 0
-    rows["date"] = pd.to_datetime(rows.get("date"), errors="coerce", format="mixed")
-    rows["close"] = pd.to_numeric(rows.get("close"), errors="coerce")
-    rows = rows.loc[rows["date"].notna() & rows["close"].notna() & rows["close"].gt(0)]
-    return int(len(rows))
-
-
-def _projected_price_row_count(existing: pd.DataFrame, fetched: pd.DataFrame, ticker: str) -> int:
-    projected = pd.concat([existing, fetched], ignore_index=True)
-    if {"date", "ticker"}.issubset(projected.columns):
-        projected = projected.drop_duplicates(subset=["date", "ticker"], keep="last")
-    return _valid_price_row_count(projected, ticker)
 
 
 def _recommended_action_needs_refresh(status: str, recommended_action: str, ticker: str) -> bool:
@@ -1344,13 +1361,16 @@ def update_local_price_data(
     prices_path = data_dir / "prices.csv"
     provider_name = _price_source_status_name(source)
     run_timestamp = datetime.now(timezone.utc).isoformat()
-    requested_end = pd.Timestamp.now(tz="UTC").date().isoformat()
+    through = pd.Timestamp(run_timestamp).tz_localize(None).normalize()
+    requested_end = through.date().isoformat()
     tickers = tickers or load_update_tickers(base_dir, config, universe_file=universe_file, data_dir=data_dir)
     tickers = _ordered_normalized_tickers(tickers)
 
     existing = _load_existing_prices(prices_path)
+    saved_dates = _saved_price_dates(existing, through)
+    latest = {ticker: days.max() for ticker, days in saved_dates.items()}
     if missing_only:
-        tickers = _tickers_without_local_prices(tickers, existing)
+        tickers = [ticker for ticker in tickers if ticker not in latest]
     if max_tickers is not None and max_tickers > 0:
         tickers = tickers[:max_tickers]
 
@@ -1358,12 +1378,16 @@ def update_local_price_data(
     updated: list[str] = []
     missing: list[str] = []
     skipped_fresh: list[str] = []
-    combined = existing.copy()
-    existing_tickers = set(existing["ticker"].dropna().astype(str).str.upper().str.strip()) if "ticker" in existing.columns else set()
+    combined = existing
+    requested_starts = {
+        ticker: (latest[ticker] + pd.Timedelta(days=1)).date().isoformat()
+        for ticker in tickers if ticker in latest
+    }
     status_rows: list[dict[str, Any]] = []
     tickers_to_fetch = tickers
     if not refresh:
-        fresh_ticker_set = _fresh_tickers(existing, freshness_days)
+        cutoff = through - pd.Timedelta(days=freshness_days)
+        fresh_ticker_set = {ticker for ticker, day in latest.items() if day >= cutoff}
         skipped_fresh = [ticker for ticker in tickers if ticker in fresh_ticker_set]
         tickers_to_fetch = [ticker for ticker in tickers if ticker not in fresh_ticker_set]
         for ticker in skipped_fresh:
@@ -1371,7 +1395,7 @@ def update_local_price_data(
                 _price_status_row(
                     run_timestamp=run_timestamp,
                     ticker=ticker,
-                    requested_start=_next_requested_start(existing, ticker),
+                    requested_start=requested_starts.get(ticker, ""),
                     requested_end=requested_end,
                     provider=provider_name,
                     status="skipped_fresh",
@@ -1415,11 +1439,10 @@ def update_local_price_data(
             frame = pd.DataFrame(columns=PRICE_COLUMNS)
             fetch_warnings: list[str] = []
             for attempt in range(retry_attempts + 1):
-                try:
-                    frame, fetch_warnings = source.fetch_history(ticker)
-                except Exception as exc:  # pragma: no cover - defensive runtime path
-                    fetch_warnings = [f"{ticker}: update failed ({exc})"]
-                    frame = pd.DataFrame(columns=PRICE_COLUMNS)
+                if isinstance(source, PriceSourceLadder):
+                    frame, fetch_warnings = source.fetch_history(ticker, through=through)
+                else:
+                    frame, fetch_warnings = _fetch_price_response(source, ticker, provider_name, through)
                 if commercial:
                     assert registry is not None
                     if frame.empty and not isinstance(source, PriceSourceLadder):
@@ -1450,28 +1473,30 @@ def update_local_price_data(
                     _price_status_row(
                         run_timestamp=run_timestamp,
                         ticker=ticker,
-                        requested_start=_next_requested_start(existing, ticker),
+                        requested_start=requested_starts.get(ticker, ""),
                         requested_end=requested_end,
                         provider=provider_name,
                         status=status,
                         rows_fetched=0,
                         rows_merged=0,
                         error_message=message,
-                        fallback_used=ticker in existing_tickers,
-                        has_local_data=ticker in existing_tickers,
+                        fallback_used=ticker in latest,
+                        has_local_data=ticker in latest,
                     )
                 )
                 continue
             fetched_frames.append(frame)
             updated.append(ticker)
             provider_name = _price_source_status_name(source)
-            projected_rows = _projected_price_row_count(combined, frame, ticker)
+            projected_rows = len(frame)
+            if ticker in saved_dates:
+                projected_rows += int((~saved_dates[ticker].isin(pd.to_datetime(frame["date"]))).sum())
             status = "fetched" if projected_rows >= MIN_PRICE_READY_ROWS else "insufficient_history"
             status_rows.append(
                 _price_status_row(
                     run_timestamp=run_timestamp,
                     ticker=ticker,
-                    requested_start=_next_requested_start(existing, ticker),
+                    requested_start=requested_starts.get(ticker, ""),
                     requested_end=requested_end,
                     provider=provider_name,
                     status=status,
@@ -1494,13 +1519,11 @@ def update_local_price_data(
                 )
 
         if fetched_frames:
-            combined = pd.concat([combined, *fetched_frames], ignore_index=True)
-            combined = (
-                combined.drop_duplicates(subset=["date", "ticker"], keep="last")
-                .sort_values(["ticker", "date"])
-                .reset_index(drop=True)
-            )
-            combined.to_csv(prices_path, index=False)
+            incoming = pd.concat(fetched_frames, ignore_index=True)
+            replaced = _price_key_series(combined).isin(_price_key_series(incoming))
+            combined = pd.concat([combined.loc[~replaced], incoming], ignore_index=True)
+            combined = combined.sort_values(["ticker", "date"], ignore_index=True)
+            atomic_write_price_frame(combined, prices_path)
         processed_chunks += 1
         if progress_callback is not None:
             progress_callback(
@@ -1524,7 +1547,11 @@ def update_local_price_data(
             tickers_skipped_fresh=skipped_fresh,
             rows_written=len(existing),
             chunks_processed=processed_chunks,
-            warnings=warnings + ["No remote price rows were added; kept the existing local CSV fallback."],
+            warnings=warnings + [
+                "No remote price rows were added; kept the existing local CSV fallback."
+                if all(ticker in latest for ticker in missing)
+                else "No remote price rows were added. Some requested tickers have no usable local prices."
+            ],
             status_path=status_path,
             status_rows=status_rows,
         )
@@ -1548,13 +1575,26 @@ def _resolve_import_dir(data_dir: Path, import_dir: Path | None = None) -> Path:
     return import_dir or (data_dir / "imports")
 
 
-def _read_price_import(path: Path) -> tuple[pd.DataFrame, list[str]]:
-    if not path.exists():
-        return pd.DataFrame(), ["Staged price import file is not present."]
-    frame = pd.read_csv(path)
+def _read_price_snapshot(path: Path, **options: Any) -> tuple[pd.DataFrame, str]:
+    """Hash the exact bytes parsed by pandas, including the original headers."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        class Reader:
+            def read(self, size: int = -1) -> bytes:
+                block = handle.read(size)
+                digest.update(block)
+                return block
+
+        frame = pd.read_csv(Reader(), **options)
+    return frame, digest.hexdigest()
+
+
+def _read_price_import(path: Path) -> tuple[pd.DataFrame, str]:
+    # Column types are assigned during validation. Source references may start with zeros.
+    frame, digest = _read_price_snapshot(path, dtype=str, keep_default_na=False, na_values=[""])
     frame.columns = _normalize_columns(list(frame.columns))
     frame = _ensure_price_aliases(frame)
-    return frame, []
+    return frame, digest
 
 
 def _serialize_price_date(value: Any) -> str:
@@ -1582,26 +1622,29 @@ def _price_temporal_summary(
         }
 
     reviewed = frame.copy()
+    if "retrieved_at" not in reviewed:
+        reviewed["retrieved_at"] = ""
     blocker_counts: dict[str, int] = {}
     complete_rows = 0
     invalid_rows = 0
-    normalized_cutoff = ""
+    today = datetime.now(timezone.utc).date()
+    cutoff, _ = _aware_timestamp(review_cutoff, label="review_cutoff")
+    normalized_cutoff = cutoff.isoformat() if cutoff else ""
     for index, row in reviewed.iterrows():
         temporal = review_daily_price_retrieval(
             row.get("date"),
-            row.get("retrieved_at"),
+            None if pd.isna(row["retrieved_at"]) else row["retrieved_at"],
             review_cutoff=review_cutoff,
         )
-        if temporal.review_cutoff:
-            normalized_cutoff = temporal.review_cutoff
-        if not temporal.blockers:
-            complete_rows += 1
-            reviewed.at[index, "retrieved_at"] = temporal.retrieved_at
-            continue
+        date_errors = observation_blockers(row["date"].date(), today=today, review_cutoff=review_cutoff)
+        blockers = tuple(dict.fromkeys((*temporal.blockers, *date_errors)))
         reviewed.at[index, "retrieved_at"] = temporal.retrieved_at
-        if temporal.blockers != ("missing_retrieved_at",):
+        if not blockers:
+            complete_rows += 1
+            continue
+        if blockers != ("missing_retrieved_at",):
             invalid_rows += 1
-        for blocker in temporal.blockers:
+        for blocker in blockers:
             blocker_counts[blocker] = blocker_counts.get(blocker, 0) + 1
 
     required_rows = len(reviewed) - complete_rows
@@ -1627,12 +1670,12 @@ def _price_lineage_summary(frame: pd.DataFrame) -> dict[str, Any]:
         }
 
     present: dict[str, pd.Series] = {}
-    for field in ("source", "source_ref", "retrieved_at"):
-        if field not in frame.columns:
-            present[field] = pd.Series(False, index=frame.index, dtype=bool)
+    for column in ("source", "source_ref", "retrieved_at"):
+        if column not in frame.columns:
+            present[column] = pd.Series(False, index=frame.index, dtype=bool)
             continue
-        values = frame[field].astype("string").str.strip()
-        present[field] = values.notna() & values.ne("")
+        values = frame[column].astype("string").str.strip()
+        present[column] = values.notna() & values.ne("")
 
     complete_mask = present["source"] & present["source_ref"] & present["retrieved_at"]
     complete_rows = int(complete_mask.sum())
@@ -1741,6 +1784,7 @@ def _normalize_price_import_frame(
     frame: pd.DataFrame,
     *,
     review_cutoff: str | None = None,
+    strict: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     warnings: list[str] = []
     unknown_columns = sorted(set(frame.columns) - set(PRICE_IMPORT_REQUIRED_COLUMNS) - set(PRICE_IMPORT_OPTIONAL_COLUMNS) - {"adj_close"})
@@ -1770,6 +1814,8 @@ def _normalize_price_import_frame(
 
     normalized = frame.copy()
     normalized["ticker"] = _normalize_ticker_series(normalized["ticker"])
+    if strict:
+        normalized["date"] = normalized["date"].where(unambiguous_daily_dates(normalized["date"]))
     normalized["date"] = pd.to_datetime(normalized["date"], errors="coerce", format="mixed")
     for text_column in ("source", "source_ref"):
         if text_column in normalized.columns:
@@ -1791,12 +1837,11 @@ def _normalize_price_import_frame(
 
     valid_mask = pd.Series(True, index=normalized.index)
     valid_mask &= normalized["date"].notna()
-    valid_mask &= normalized["ticker"].notna() & normalized["ticker"].astype(str).str.strip().ne("")
-    for required_numeric in ("open", "high", "low", "close", "volume"):
-        valid_mask &= normalized[required_numeric].notna()
-    valid_mask &= normalized["close"].gt(0)
-    valid_mask &= normalized["volume"].ge(0)
-    valid_mask &= normalized["high"].ge(normalized["low"])
+    valid_mask &= normalized["ticker"].str.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,19}", na=False)
+    valid_mask &= valid_daily_bar_mask(normalized, adjusted_column="adj_close")
+    if strict and "adj_close" in frame:
+        supplied = frame["adj_close"].astype("string").str.strip().ne("").fillna(False)
+        valid_mask &= ~supplied | normalized["adj_close"].notna()
     skipped_invalid = int((~valid_mask).sum())
     if skipped_invalid:
         warnings.append(f"Skipped {skipped_invalid} invalid price import file row(s).")
@@ -1850,6 +1895,9 @@ def _normalize_price_import_frame(
             + "."
         )
     status = "valid_with_warnings" if warnings else "valid"
+    if strict and (skipped_invalid or duplicate_rows):
+        status = "invalid"
+        warnings.append("Repair invalid or duplicate daily prices for the selected tickers before import.")
     return (
         valid,
         {
@@ -1868,11 +1916,16 @@ def _normalize_price_import_frame(
     )
 
 
+def _is_personal_price_dir(data_dir: Path, base_dir: Path) -> bool:
+    return data_dir == resolve_data_profile("local", project_root=base_dir).data_dir or data_dir.parts[-2:] == ("data", "local")
+
+
 def validate_price_imports(
     base_dir: Path | None = None,
     *,
     data_dir: Path | None = None,
     import_dir: Path | None = None,
+    tickers: list[str] | None = None,
     rights_registry: Mapping[str, SourceRights] | None = None,
     review_cutoff: str | None = None,
 ) -> dict[str, Any]:
@@ -1893,39 +1946,53 @@ def validate_price_imports(
             "affected_tickers": [],
             "missing_required_columns": PRICE_IMPORT_REQUIRED_COLUMNS,
             "unknown_columns": [],
-            "warnings": ["No price import file found at data/imports/prices.csv."],
+            "warnings": [f"No price import file found at {staged_path}."],
             **_price_lineage_summary(pd.DataFrame()),
             **_price_temporal_summary(pd.DataFrame(), review_cutoff=review_cutoff)[1],
             **_price_source_evidence_summary(pd.DataFrame(), rights_registry),
         }
-    staged_frame, read_warnings = _read_price_import(staged_path)
+    staged_frame, staged_sha256 = _read_price_import(staged_path)
+    selected = None if tickers is None else {ticker.strip().upper() for ticker in tickers if ticker.strip()}
+    total_rows = len(staged_frame)
+    if selected is not None and "ticker" in staged_frame:
+        staged_frame = staged_frame.loc[_normalize_ticker_series(staged_frame["ticker"]).isin(selected)]
     valid_frame, summary = _normalize_price_import_frame(
         staged_frame,
         review_cutoff=review_cutoff,
+        strict=_is_personal_price_dir(data_dir, base_dir),
     )
+    if selected is not None:
+        summary["out_of_scope_rows"] = total_rows - len(staged_frame)
+        missing = selected.difference(summary["affected_tickers"])
+        if not selected or missing:
+            summary["status"] = "invalid"
+            summary["warnings"].append(
+                "No valid staged prices for " + ", ".join(sorted(missing))
+                if missing else "An explicit ticker selection cannot be empty."
+            )
     return {
         **summary,
         **_price_source_evidence_summary(valid_frame, rights_registry),
         "staged_path": str(staged_path),
+        "staged_sha256": staged_sha256,
         "canonical_path": str(data_dir / "prices.csv"),
-        "warnings": read_warnings + summary["warnings"],
         "valid_frame": valid_frame,
     }
 
 
-def _load_canonical_price_frame(path: Path) -> pd.DataFrame:
-    frame = _read_csv_if_present(path)
-    if frame.empty:
-        return pd.DataFrame(columns=PRICE_COLUMNS)
-    if "ticker" in frame.columns:
-        frame["ticker"] = _normalize_ticker_series(frame["ticker"])
-    if "date" in frame.columns:
-        frame["date"] = pd.to_datetime(frame["date"], errors="coerce", format="mixed").apply(_serialize_price_date)
-    return frame
+def _load_canonical_price_frame(path: Path) -> tuple[pd.DataFrame, str | None]:
+    if not path.exists():
+        return pd.DataFrame(columns=PRICE_COLUMNS), None
+    frame, digest = _read_price_snapshot(path, dtype="string", keep_default_na=False)
+    frame = _canonical_price_columns(frame)
+    if not frame.empty:
+        dates = pd.to_datetime(frame["date"], errors="coerce", format="mixed")
+        frame["date"] = dates.dt.strftime("%Y-%m-%d").fillna(frame["date"])
+    return frame, digest
 
 
 def _price_key_series(frame: pd.DataFrame) -> pd.Series:
-    return frame[["date", "ticker"]].astype(str).agg("||".join, axis=1)
+    return frame["date"].astype(str) + "||" + frame["ticker"].astype(str)
 
 
 def preview_price_import_merge(
@@ -1933,13 +2000,15 @@ def preview_price_import_merge(
     *,
     data_dir: Path | None = None,
     import_dir: Path | None = None,
+    tickers: list[str] | None = None,
     rights_registry: Mapping[str, SourceRights] | None = None,
     review_cutoff: str | None = None,
 ) -> dict[str, Any]:
-    preview, _ = _prepare_price_import_merge(
+    preview, _, _ = _prepare_price_import_merge(
         base_dir,
         data_dir=data_dir,
         import_dir=import_dir,
+        tickers=tickers,
         rights_registry=rights_registry,
         review_cutoff=review_cutoff,
     )
@@ -1951,25 +2020,38 @@ def _prepare_price_import_merge(
     *,
     data_dir: Path | None = None,
     import_dir: Path | None = None,
+    tickers: list[str] | None = None,
     rights_registry: Mapping[str, SourceRights] | None = None,
     review_cutoff: str | None = None,
-) -> tuple[dict[str, Any], pd.DataFrame]:
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
     base_dir = resolve_project_root(base_dir)
     data_dir = resolve_data_dir(data_dir, base_dir)
     validation = validate_price_imports(
         base_dir,
         data_dir=data_dir,
         import_dir=import_dir,
+        tickers=tickers,
         rights_registry=rights_registry,
         review_cutoff=review_cutoff,
     )
     valid_frame = validation.pop("valid_frame", pd.DataFrame())
     if validation["status"] == "no_staged_file":
-        return ({**validation, "new_rows": 0, "updated_rows": 0, "unchanged_rows": 0, "skipped_rows": 0}, valid_frame)
+        return ({**validation, "new_rows": 0, "updated_rows": 0, "unchanged_rows": 0, "skipped_rows": 0}, valid_frame, pd.DataFrame())
     if validation["status"] == "invalid":
-        return ({**validation, "new_rows": 0, "updated_rows": 0, "unchanged_rows": 0}, valid_frame)
+        return ({**validation, "new_rows": 0, "updated_rows": 0, "unchanged_rows": 0}, valid_frame, pd.DataFrame())
 
-    canonical = _load_canonical_price_frame(Path(validation["canonical_path"]))
+    saved, saved_sha256 = _load_canonical_price_frame(Path(validation["canonical_path"]))
+    identity = {
+        "staged": [str(Path(validation["staged_path"]).resolve()), validation["staged_sha256"]],
+        "saved": [validation["canonical_path"], saved_sha256],
+        "tickers": validation["affected_tickers"] if tickers is not None else None,
+        "cutoff": review_cutoff,
+    }
+    preview_sha256 = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    canonical = saved.loc[saved["ticker"].isin(validation["affected_tickers"])].copy()
+    # Compare prices numerically, keeping literal text for the subsequent file merge.
+    for column in ("open", "high", "low", "close", "adj_close", "volume"):
+        canonical[column] = pd.to_numeric(canonical[column], errors="coerce")
     canonical_keys = _price_key_series(canonical) if not canonical.empty and {"date", "ticker"}.issubset(canonical.columns) else pd.Series(dtype="object")
     canonical_lookup = canonical.assign(_merge_key=canonical_keys).set_index("_merge_key") if not canonical.empty else pd.DataFrame()
     staged_keys = _price_key_series(valid_frame)
@@ -1979,72 +2061,93 @@ def _prepare_price_import_merge(
     overwrite_keys: list[str] = []
     new_keys: list[str] = []
     compare_columns = [column for column in PRICE_IMPORT_OUTPUT_COLUMNS if column not in {"date", "ticker"} and column in valid_frame.columns]
-    for _, staged_row in valid_frame.assign(_merge_key=staged_keys).iterrows():
+    changed_indices = []
+    stale_replacements: list[str] = []
+    for index, staged_row in valid_frame.assign(_merge_key=staged_keys).iterrows():
         merge_key = staged_row["_merge_key"]
         key_text = f"date={staged_row['date']}, ticker={staged_row['ticker']}"
         if canonical_lookup.empty or merge_key not in canonical_lookup.index:
             new_rows += 1
             new_keys.append(key_text)
+            changed_indices.append(index)
             continue
         canonical_row = canonical_lookup.loc[merge_key]
         if isinstance(canonical_row, pd.DataFrame):
-            canonical_row = canonical_row.iloc[-1]
+            # Using the last row could conceal a more recent saved correction.
+            validation["warnings"].append(f"Resolve duplicate saved prices for {key_text} before importing.")
+            return (
+                {**validation, "status": "invalid", "new_rows": 0, "updated_rows": 0, "unchanged_rows": 0},
+                valid_frame.iloc[:0],
+                saved,
+            )
         changed = False
         for column in compare_columns:
             left = staged_row.get(column)
             right = canonical_row.get(column)
-            if pd.isna(left) and pd.isna(right):
+            if (pd.isna(left) or left == "") and (pd.isna(right) or right == ""):
+                continue
+            if column in PRICE_COLUMNS and pd.notna(left) and pd.notna(right) and left == right:
                 continue
             if str(left) != str(right):
                 changed = True
                 break
         if changed:
+            prior = canonical_row.get("retrieved_at")
+            if pd.notna(prior) and str(prior).strip():
+                old_time, _ = _aware_timestamp(prior, label="retrieved_at")
+                new_time, _ = _aware_timestamp(staged_row.get("retrieved_at"), label="retrieved_at")
+                if old_time is None or new_time is None or new_time < old_time:
+                    stale_replacements.append(key_text)
             updated_rows += 1
             overwrite_keys.append(key_text)
+            changed_indices.append(index)
         else:
             unchanged_rows += 1
 
+    if validation["price_temporal_invalid_rows"]:
+        validation["warnings"].append("Check the trading dates, retrieval timestamps and review cutoff before applying prices.")
+    if stale_replacements:
+        validation["warnings"].append(
+            "A replacement must have a verified retrieval time at least as recent as the saved observation. "
+            + "Check " + "; ".join(stale_replacements[:3]) + "."
+        )
     return (
         {
             **validation,
+            "preview_sha256": preview_sha256,
+            "stale_replacement_keys": stale_replacements,
             "new_rows": new_rows,
             "updated_rows": updated_rows,
             "unchanged_rows": unchanged_rows,
             "overwrite_keys": overwrite_keys,
             "new_keys": new_keys,
         },
-        valid_frame,
+        valid_frame.loc[changed_indices],
+        saved,
     )
 
 
-def _backup_price_file(path: Path, data_dir: Path) -> str | None:
-    if not path.exists():
-        return None
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup_dir = data_dir / "backups" / timestamp
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = backup_dir / path.name
-    shutil.copy2(path, backup_path)
-    return str(backup_path)
+class _PriceFilesChanged(Exception):
+    """The files being merged no longer match the reviewed inputs."""
 
 
-def _atomic_write_price_frame(frame: pd.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=path.parent,
-    )
-    temporary_path = Path(temporary_name)
+def _price_file_identity(path: Path) -> tuple[int, ...] | None:
     try:
-        with os.fdopen(descriptor, "w", newline="", encoding="utf-8") as handle:
-            frame.to_csv(handle, index=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-    finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _blocked_price_preview(preview: dict[str, Any], reason: str) -> dict[str, Any]:
+    return {
+        **{key: value for key, value in preview.items() if key != "preview_sha256"},
+        "applied": False,
+        "apply_status": "preview_required",
+        "apply_blockers": ["price_preview_required"],
+        "warnings": [*preview["warnings"], reason],
+        "backup_path": None,
+    }
 
 
 def apply_price_import_merge(
@@ -2052,18 +2155,24 @@ def apply_price_import_merge(
     *,
     data_dir: Path | None = None,
     import_dir: Path | None = None,
+    tickers: list[str] | None = None,
     backup: bool = True,
     commercial_mode: bool | None = None,
     rights_registry: Mapping[str, SourceRights] | None = None,
     review_cutoff: str | None = None,
+    expected_preview_sha256: str | None = None,
 ) -> dict[str, Any]:
     base_dir = resolve_project_root(base_dir)
     data_dir = resolve_data_dir(data_dir, base_dir)
     commercial_mode = commercial_mode if commercial_mode is not None else commercial_mode_enabled()
-    preview, staged = _prepare_price_import_merge(
+    local = _is_personal_price_dir(data_dir, base_dir)
+    paths = (_resolve_import_dir(data_dir, import_dir) / "prices.csv", data_dir / "prices.csv")
+    original = tuple(map(_price_file_identity, paths))
+    preview, staged, canonical = _prepare_price_import_merge(
         base_dir,
         data_dir=data_dir,
         import_dir=import_dir,
+        tickers=tickers,
         rights_registry=rights_registry,
         review_cutoff=review_cutoff,
     )
@@ -2076,9 +2185,19 @@ def apply_price_import_merge(
             "backup_path": None,
         }
 
+    if local and not tickers:
+        return _blocked_price_preview(preview, "Select specific tickers and run price-preview before applying local prices.")
+    if local or expected_preview_sha256 is not None:
+        if expected_preview_sha256 != preview["preview_sha256"]:
+            return _blocked_price_preview(
+                preview, "The price preview is missing or has changed. Preview the same tickers and cutoff again before applying."
+            )
+
     apply_blockers: list[str] = []
     if preview["price_temporal_invalid_rows"]:
         apply_blockers.append("price_temporal_review_required")
+    if preview["stale_replacement_keys"]:
+        apply_blockers.append("price_retrieval_regression")
     if commercial_mode:
         if preview["lineage_status"] != "lineage_complete":
             apply_blockers.append("price_lineage_review_required")
@@ -2097,15 +2216,19 @@ def apply_price_import_merge(
             "applied": False,
             "apply_status": (
                 "technical_temporal_validation_required"
-                if preview["price_temporal_invalid_rows"]
+                if preview["price_temporal_invalid_rows"] or preview["stale_replacement_keys"]
                 else "commercial_evidence_review_required"
             ),
             "apply_blockers": apply_blockers,
             "backup_path": None,
         }
 
+    if staged.empty:
+        return {
+            **preview, "applied": False, "apply_status": "unchanged",
+            "apply_blockers": [], "backup_path": None, "rows_written": 0,
+        }
     canonical_path = Path(preview["canonical_path"])
-    canonical = _load_canonical_price_frame(canonical_path)
     output_columns = list(canonical.columns)
     for column in PRICE_IMPORT_OUTPUT_COLUMNS:
         if column in staged.columns and column not in output_columns:
@@ -2113,23 +2236,45 @@ def apply_price_import_merge(
     if not output_columns:
         output_columns = PRICE_IMPORT_OUTPUT_COLUMNS
     canonical = canonical.reindex(columns=output_columns)
+    # On replacement never attribute new prices to old source metadata. Keep
+    # unrelated local columns outside the price import schema intact.
+    update_columns = [
+        column for column in output_columns if column in PRICE_IMPORT_OUTPUT_COLUMNS and column not in {"date", "ticker"}
+    ]
     staged = staged.reindex(columns=output_columns)
 
-    backup_path = _backup_price_file(canonical_path, data_dir) if backup and (preview["new_rows"] or preview["updated_rows"]) else None
     if canonical.empty:
         merged = staged.copy()
     else:
         canonical_indexed = canonical.set_index(["date", "ticker"], drop=False).astype(object)
         staged_indexed = staged.set_index(["date", "ticker"], drop=False).astype(object)
         overlapping = canonical_indexed.index.intersection(staged_indexed.index)
-        update_columns = [column for column in staged_indexed.columns if column not in {"date", "ticker"}]
         if len(overlapping) and update_columns:
             canonical_indexed.loc[overlapping, update_columns] = staged_indexed.loc[overlapping, update_columns]
         new_rows = staged_indexed.loc[~staged_indexed.index.isin(canonical_indexed.index)]
         merged = pd.concat([canonical_indexed, new_rows], axis=0).reset_index(drop=True)
     if {"ticker", "date"}.issubset(merged.columns):
         merged = merged.sort_values(["ticker", "date"]).reset_index(drop=True)
-    _atomic_write_price_frame(merged, canonical_path)
+    backup_path = None
+
+    def check_inputs() -> None:
+        if original != tuple(map(_price_file_identity, paths)):
+            raise _PriceFilesChanged
+
+    def before_replace() -> None:
+        nonlocal backup_path
+        # Serializing a full market history can take seconds. Check again
+        # before touching the backup directory and before replacing the CSV.
+        check_inputs()
+        if backup:
+            backup_path = _backup_price_file(canonical_path, data_dir)
+            check_inputs()
+
+    try:
+        check_inputs()
+        atomic_write_price_frame(merged, canonical_path, before_replace=before_replace)
+    except _PriceFilesChanged:
+        return _blocked_price_preview(preview, "Price files changed during review. Preview the batch again.")
     return {
         **preview,
         "applied": True,
@@ -2207,6 +2352,7 @@ def main() -> None:
     parser.add_argument("--validate-price-imports", action="store_true", help="Validate data/imports/prices.csv without mutating data/prices.csv.")
     parser.add_argument("--preview-price-import-merge", action="store_true", help="Preview price import file changes without mutating data/prices.csv.")
     parser.add_argument("--apply-price-import-merge", action="store_true", help="Apply price import file rows into data/prices.csv with a backup.")
+    parser.add_argument("--expected-preview-sha256", help="Exact digest from the scoped price preview. Required for local apply.")
     parser.add_argument("--review-cutoff", help="Explicit timezone-aware cutoff for staged price retrieval review.")
     parser.add_argument("--price-status", action="store_true", help="Display outputs/price_update_status.csv if present.")
     parser.add_argument("--top-n", type=int, help="Optional cap for human-readable price status rows.")
@@ -2217,7 +2363,7 @@ def main() -> None:
     if args.max_tickers is not None and args.max_tickers <= 0:
         parser.error("--max-tickers must be a positive integer")
 
-    explicit_tickers = [ticker.strip() for ticker in args.tickers.split(",") if ticker.strip()] if args.tickers else None
+    explicit_tickers = [ticker.strip() for ticker in args.tickers.split(",") if ticker.strip()] if args.tickers is not None else None
     project_root = resolve_project_root(args.project_root)
     data_dir = resolve_data_dir(args.data_dir, project_root)
     output_dir = resolve_outputs_dir(args.output_dir, project_root)
@@ -2226,6 +2372,7 @@ def main() -> None:
         summary = validate_price_imports(
             project_root,
             data_dir=data_dir,
+            tickers=explicit_tickers,
             review_cutoff=args.review_cutoff,
         )
         if args.json:
@@ -2239,6 +2386,7 @@ def main() -> None:
         summary = preview_price_import_merge(
             project_root,
             data_dir=data_dir,
+            tickers=explicit_tickers,
             review_cutoff=args.review_cutoff,
         )
         if args.json:
@@ -2246,19 +2394,32 @@ def main() -> None:
         else:
             print(format_path_context(project_root, data_dir, output_dir))
             _print_price_import_summary(summary)
+            if summary.get("preview_sha256") and not summary["price_temporal_invalid_rows"] and not summary["stale_replacement_keys"]:
+                if explicit_tickers:
+                    print(
+                        "After checking this preview, use price-apply with the same "
+                        f"TICKERS={','.join(summary['affected_tickers'])} and AS_OF cutoff. "
+                        f"Supply PREVIEW_SHA256={summary['preview_sha256']}."
+                    )
+                else:
+                    print("Select specific tickers and preview again before applying local prices.")
         return
 
     if args.apply_price_import_merge:
         summary = apply_price_import_merge(
             project_root,
             data_dir=data_dir,
+            tickers=explicit_tickers,
             review_cutoff=args.review_cutoff,
+            expected_preview_sha256=args.expected_preview_sha256,
         )
         if args.json:
             print(json.dumps(summary, indent=2))
         else:
             print(format_path_context(project_root, data_dir, output_dir))
             _print_price_import_summary(summary)
+        if not summary["applied"] and summary["apply_status"] != "unchanged":
+            raise SystemExit(1)
         return
 
     if args.price_status:

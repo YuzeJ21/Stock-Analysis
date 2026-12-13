@@ -9,8 +9,8 @@ from tests.test_multi_company_sec_review import capture
 
 
 @pytest.mark.parametrize("page,purpose", [
-    ("Research Desk", "Find a company, continue research"),
-    ("Discover", "Find a company online or browse saved research"),
+    ("Research Desk", "Find a company or resume a saved filing review"),
+    ("Discover", "Find a company in the SEC directory or browse the local research cohort"),
     ("Monitor", "Review saved SEC evidence and research follow-ups"),
 ])
 def test_task_header_has_one_clear_title_and_closed_workspace_details(page, purpose):
@@ -39,6 +39,18 @@ def test_task_header_escapes_workspace_values_and_rejects_other_pages():
     assert '<dd>bad" onfocus="alert(1)</dd>' in html
     with pytest.raises(ValueError):
         task_page_header_html("Data Health", profile_label="Local", freshness="Current")
+
+
+def test_desk_evidence_dates_distinguish_stale_prices_from_missing_data():
+    from src.observation_recency import ObservationRecency
+    from src.personal_terminal import desk_evidence_dates_html
+
+    prices = ObservationRecency("profile_price_lane", "2026-07-06", 150, "stale_review_only", "")
+    historical = desk_evidence_dates_html(prices)
+    assert "Latest date in the local price file" in historical
+    assert "<time>2026-07-06</time>" in historical and "Historical only" in historical
+    assert "Ready" not in historical
+    assert "Unavailable" in desk_evidence_dates_html(None)
 
 
 def _saved_queue(tmp_path):

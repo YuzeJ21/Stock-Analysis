@@ -110,12 +110,18 @@ def fetch_sec_online_research_view(
     captured = {}
     def fetch(url, agent, sleep):
         receipt=fetch_sec_json_receipt(url,user_agent=agent,fetcher=source_fetcher,observed_at=observed_at)
-        if receipt['status']!='ready': raise RuntimeError('SEC facts receipt unavailable')
+        if receipt['status']!='ready':
+            captured['failed_receipt'] = receipt
+            raise RuntimeError('SEC facts receipt unavailable')
         captured['receipt']=receipt
         return receipt['payload']
     def fetch_map(url,agent,sleep):
         receipt=ticker_map_receipt if ticker_map_receipt is not None else fetch_sec_json_receipt(url,user_agent=agent,fetcher=source_fetcher,observed_at=observed_at)
         if not isinstance(receipt,Mapping) or receipt.get('status')!='ready' or receipt.get('source_url')!=url:
+            captured['failed_receipt'] = (
+                receipt if isinstance(receipt, Mapping) and receipt.get('status')!='ready'
+                else {'reason':'unverified_sec_response'}
+            )
             raise RuntimeError('SEC ticker map receipt unavailable')
         payload=receipt.get('payload')
         if not isinstance(payload,Mapping) or not 1<=len(payload)<=100000: raise ValueError('Invalid SEC ticker map')
@@ -135,11 +141,21 @@ def fetch_sec_online_research_view(
     if observed_at is not None:
         if not isinstance(observed_at,datetime) or observed_at.utcoffset() is None: raise ValueError('Invalid SEC observation')
         options['retrieval_timestamp']=observed_at.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    preview = build_sec_fundamentals_preview(
-        ticker, canonical_path=None, staged_path=None, user_agent=user_agent,
-        companyfacts_fetcher=fetch, ticker_map_fetcher=fetch_map, **options,
-    )
+    try:
+        preview = build_sec_fundamentals_preview(
+            ticker, canonical_path=None, staged_path=None, user_agent=user_agent,
+            companyfacts_fetcher=fetch, ticker_map_fetcher=fetch_map, **options,
+        )
+    except RuntimeError:
+        if 'failed_receipt' not in captured:
+            raise
+        preview = {}
     view = present_company_sec_annual_preview(ticker, preview)
+    if failed_receipt := captured.get('failed_receipt'):
+        reason = failed_receipt.get('reason')
+        view['reason'] = 'sec_fetch_unavailable' if reason == 'sec_receipt_unavailable' else reason or 'unverified_sec_response'
+        if transport := failed_receipt.get('transport_status'):
+            view['transport_status'] = transport
     receipt=captured.get('receipt'); cik=captured.get('expected_cik')
     if receipt and cik:
         payload=receipt['payload']; raw_cik=payload.get('cik')
@@ -147,7 +163,7 @@ def fetch_sec_online_research_view(
             return {**view,'companyfacts_identity':{'status':'withheld','reason':'companyfacts_identity_mismatch'}}
     profile_receipt = None
     if cik:
-        from src.online_company_identity import _mode_reason
+        from src.online_company_identity import _mode_reason, present_sec_company_profile
         mode_reason = _mode_reason('research')
         from src.sec_exact_filing import MAX_BANK_SCOPE_RAW_BYTES
         profile_receipt = {'status':'unavailable','reason':mode_reason} if mode_reason else fetch_sec_json_receipt(
@@ -155,6 +171,7 @@ def fetch_sec_online_research_view(
             fetcher=source_fetcher, observed_at=observed_at, retain_raw=True,
             max_retained_raw_bytes=MAX_BANK_SCOPE_RAW_BYTES,
         )
+        view['sec_listing_profile'] = present_sec_company_profile(profile_receipt, cik)
     if receipt and cik:
         identity={k:receipt[k] for k in ('source_url','observed_at','source_last_modified','payload_sha256')}
         mapping=captured['map_receipt']

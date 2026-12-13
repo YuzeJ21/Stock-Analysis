@@ -20,6 +20,7 @@ from typing import Iterable
 from src.paths import format_path_context, resolve_data_dir, resolve_outputs_dir
 from src.profile_context import build_profile_context, render_profile_context_text
 from src.providers.sec_submissions import build_sec_filing_share_count_evidence, build_sec_submission_metadata_packet
+from src.saved_peer_readiness import guard_saved_peer_rows
 from src.session_source_preflight import load_session_source_preflight
 
 
@@ -1540,7 +1541,8 @@ def build_trusted_data_pilot_evidence_rows(
     """Build a read-only pilot evidence ledger from current local artifacts."""
 
     rows: list[dict[str, str]] = []
-    peer_readiness_lookup = _readiness_lookup(_read_csv(_data_root(root) / "reports" / "peer_readiness_report.csv"))
+    peer_rows = _read_csv(_data_root(root) / "reports" / "peer_readiness_report.csv")
+    peer_readiness_lookup = _readiness_lookup(guard_saved_peer_rows(peer_rows, root=root))
     for candidate in candidates:
         prior_readiness = _readiness_row(root, candidate.ticker, previous=True)
         current_readiness = _readiness_row(root, candidate.ticker)

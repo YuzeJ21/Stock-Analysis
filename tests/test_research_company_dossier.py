@@ -3,16 +3,15 @@
 from src import dashboard, dashboard_visual_system, research_workspace
 
 
-def test_discover_scope_is_compact_and_keeps_populations_distinct():
+def test_discover_scope_is_compact_and_labels_the_research_cohort():
     rendered = dashboard.discover_primary_answer_html(
         25,
-        0,
         research_boundary="Do not rank companies.",
     )
 
     assert "class='research-discover-scope'" in rendered
-    assert "25 saved companies" in rendered
-    assert "0 strict-screen eligible" in rendered
+    assert "25 companies in research cohort" in rendered
+    assert "strict-screen eligible" not in rendered
     assert "Do not rank companies." in rendered
     assert "The results below are alphabetical evidence paths" not in rendered
 

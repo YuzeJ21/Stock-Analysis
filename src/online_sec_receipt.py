@@ -5,6 +5,7 @@ import hashlib
 import re
 import time
 from datetime import datetime, timezone
+from http.client import HTTPException
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from src.providers.sec_company_discovery import _modified_at
@@ -51,13 +52,20 @@ def fetch_sec_json_receipt(url, *, user_agent, fetcher=None, observed_at=None, r
         return {**held,'reason':'invalid_observation'}
     try:
         raw,headers,final_url=(fetcher or _fetch_raw)(url,user_agent.strip())
+    except (OSError, HTTPException, RuntimeError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        from src.source_request_status import source_request_status
+
+        transport = source_request_status(exc)
+        return {**held, 'reason': 'sec_receipt_unavailable',
+                **({'transport_status': transport} if transport else {})}
+    try:
         observed=(observed_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
         if not isinstance(raw,bytes) or not 0<len(raw)<=MAX_SEC_RESPONSE_BYTES or final_url!=url:
             return {**held,'reason':'unverified_sec_response'}
         modified=_modified_at(headers,observed)
         payload=_json_object(raw,'invalid_sec_json')
     except (OSError,RuntimeError,TimeoutError,ValueError,TypeError,AttributeError,RecursionError):
-        return {**held,'reason':'sec_receipt_unavailable'}
+        return {**held,'reason':'unverified_sec_response'}
     result={'status':'ready','payload':payload,'source_url':url,
             'observed_at':observed.strftime('%Y-%m-%dT%H:%M:%SZ'),
             'source_last_modified':modified,'payload_sha256':hashlib.sha256(raw).hexdigest()}

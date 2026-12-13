@@ -329,6 +329,7 @@ def test_research_routes_keep_observation_summary_and_advanced_evidence_responsi
                             summaries = advanced.locator(
                                 "section.observation-recency-summary"
                             )
+                            summaries.first.wait_for(state="visible", timeout=60_000)
                             assert summaries.count() == 1
                             evidence = advanced.locator(
                                 "section.observation-recency-evidence"
@@ -393,7 +394,7 @@ def test_research_routes_render_without_exceptions_and_keep_answer_first_markers
     )
     assert "Find a company" in desk_route.required_markers
     assert "Search company" in desk_route.required_markers
-    assert "Saved SEC research" in desk_route.required_markers
+    assert "Resume research" in desk_route.required_markers
     assert "Today's Research Brief" not in desk_route.required_markers
     assert "Workspace details" in desk_route.required_markers
     assert "Open Discover" not in desk_route.required_markers
@@ -404,9 +405,10 @@ def test_research_routes_render_without_exceptions_and_keep_answer_first_markers
     )
     assert "Find a company" in discover_route.required_markers
     assert "Search company" in discover_route.required_markers
-    assert "strict-screen eligible" in discover_route.required_markers
+    assert "Read the AMD filing case" in discover_route.required_markers
+    assert "Find company online" not in discover_route.required_markers
     assert "Screen eligibility — when supported" not in discover_route.required_markers
-    assert "Browse saved companies" in discover_route.required_markers
+    assert "Saved companies" in discover_route.required_markers
     data_health_route = next(
         route for route in RESEARCH_RENDER_ROUTES if route.name == "Research Data Health"
     )
@@ -457,7 +459,6 @@ def test_research_routes_render_without_exceptions_and_keep_answer_first_markers
     assert all(result.expanded_advanced == () for result in results)
     primary_routes = {
         "Research Desk",
-        "Discover",
         "Monitor",
     }
     assert all(
@@ -465,6 +466,8 @@ def test_research_routes_render_without_exceptions_and_keep_answer_first_markers
         for result in results
         if result.name in primary_routes
     )
+    discover = next(result for result in results if result.name == "Discover")
+    assert "profile_price_lane" not in "\n".join(discover.rendered_blocks)
     workbench = next(result for result in results if result.name == "Company Workbench")
     workbench_blocks = "\n".join(workbench.rendered_blocks)
     assert "Research company" in workbench_blocks
@@ -827,7 +830,7 @@ def test_research_desk_uses_natural_multi_tab_order_in_normal_and_forced_colors(
                         roles = []
                         outlines = []
                         focused_nodes = []
-                        for _ in range(20):
+                        for _ in range(30):
                             page.keyboard.press("Tab")
                             observed = page.evaluate(
                                 """
@@ -869,8 +872,7 @@ def test_research_desk_uses_natural_multi_tab_order_in_normal_and_forced_colors(
                         assert action_index > 1
                         expected_before_action = {"navigation", "workspace-details", "company-query"}
                         if not configured_sec_access:
-                            expected_before_action.add('sec-access')
-                            assert roles.index('sec-access') < roles.index('company-query')
+                            assert action_index < roles.index('sec-access') < len(roles) - 1
                         assert set(roles[1:action_index]) == expected_before_action
                         assert roles.index("workspace-details") < roles.index("company-query") < action_index
                         assert roles[-1] == "advanced-detail"

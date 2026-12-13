@@ -309,27 +309,40 @@ def get_online_us_universe(session_state, *, user_agent, load_requested=False, i
                            batch_size=20, source_fetcher=None, observed_at=None, workspace_mode='research'):
     reason = _mode_reason(workspace_mode)
     if reason: return {'status': 'unavailable', 'reason': reason}
-    if load_requested:
-        inventory = load_online_us_universe(user_agent=user_agent, fetcher=source_fetcher,
-            observed_at=observed_at, workspace_mode=workspace_mode)
-        if inventory['status'] != 'inspection_only':
-            session_state[SESSION_KEY] = inventory
-            return inventory
-        session_state[SESSION_KEY] = dict(status='inspection_only', inventory=inventory, observations=[])
     state = session_state.get(SESSION_KEY)
+    if load_requested:
+        attempt = load_online_us_universe(user_agent=user_agent, fetcher=source_fetcher,
+            observed_at=observed_at, workspace_mode=workspace_mode)
+        inventory = validated_us_universe(attempt)
+        if inventory is not None:
+            state = dict(status='inspection_only', inventory=inventory, observations=[])
+        else:
+            failure = attempt.get('reason') or 'invalid_or_incompatible_universe_evidence'
+            if not isinstance(state, Mapping) or 'inventory' not in state:
+                state = dict(status='unavailable', reason=failure)
+            else:
+                state = {**state, 'inventory_refresh_error': failure}
+        session_state[SESSION_KEY] = state
     if state is None: return {'status': 'not_requested'}
+    if isinstance(state, Mapping) and state.get('status') == 'unavailable':
+        return {'status': 'unavailable', 'reason': state.get('reason') or 'listing_source_unavailable'}
     if not isinstance(state, Mapping) or 'inventory' not in state:
         return {'status': 'unavailable', 'reason': 'listing_source_unavailable'}
+    refresh_error = state.get('inventory_refresh_error')
     if inspect_requested:
         result = inspect_next_universe_batch(state, user_agent=user_agent, batch_size=batch_size,
             source_fetcher=source_fetcher, observed_at=observed_at, workspace_mode=workspace_mode)
         if result.get('status') != 'inspection_only': return result
+        if refresh_error:
+            result['inventory_refresh_error'] = refresh_error
         session_state[SESSION_KEY] = result
         return result
     inventory = validated_us_universe(state.get('inventory'))
     coverage = build_universe_coverage(inventory, state.get('observations', []))
     if coverage['status'] != 'inspection_only': return coverage
     result=dict(status='inspection_only', inventory=inventory, observations=state.get('observations', []), coverage=coverage)
+    if refresh_error:
+        result['inventory_refresh_error'] = refresh_error
     if state.get('source_access_pause') is not None:
         pause=validated_access_pause(state['source_access_pause'])
         if pause is None:return {'status':'unavailable','reason':'invalid_source_access_pause'}

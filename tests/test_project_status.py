@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -2420,3 +2421,90 @@ def test_project_status_json_includes_fail_closed_continuation_gate(
     assert payload["continuation_gate"]["state"] == "inspection_required"
     assert payload["continuation_gate"]["next_safe_command"] == "make readiness-preview TOP_N=20"
     assert payload["continuation_gate"]["suppress_execution"] is True
+
+
+def test_status_separates_saved_peer_trends_from_reviewed_valuation(tmp_path, capsys):
+    _write_fast_status_artifacts(tmp_path)
+    path = tmp_path / "data/reports/peer_readiness_report.csv"
+    rows = [
+        dict(ticker="NVDA", peer_count=3, peer_trend_comparison_ready=True,
+             peer_valuation_comparison_ready=True, peer_valuation_ready_count=3),
+        dict(ticker="AMD", peer_count=3, peer_trend_comparison_ready=True,
+             peer_valuation_comparison_ready=True, peer_valuation_ready_count=2,
+             peer_valuation_anchor_eligible_count=2, peer_valuation_anchor_blockers=""),
+    ]
+    pd.DataFrame(rows).to_csv(path, index=False)
+    before = path.read_bytes()
+    args = ["--project-root", str(tmp_path), "--check"]
+    main(args)
+    assert "Saved peer comparisons · trend 2/2 · valuation 1/2" in capsys.readouterr().out
+    main([*args, "--json", "--tickers", "nvda"])
+    result = json.loads(capsys.readouterr().out)["saved_peer_comparisons"]
+    assert result == {"status": "available", "total": 1, "trend_ready": 1, "valuation_ready": 0}
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("csv_text, expected", [
+    ("", "trend unavailable · valuation unavailable"),
+    ("ticker,peer_trend_comparison_ready\nAAA,true\n", "trend 1/1 · valuation unavailable"),
+    ("ticker,peer_trend_comparison_ready\nAAA,true\naaa,true\n", "trend unavailable · valuation unavailable"),
+])
+def test_status_does_not_replace_missing_or_ambiguous_peer_evidence_with_zero(tmp_path, capsys, csv_text, expected):
+    _write_fast_status_artifacts(tmp_path)
+    if csv_text:
+        (tmp_path / "data/reports/peer_readiness_report.csv").write_text(csv_text, encoding="utf-8")
+    main(["--project-root", str(tmp_path), "--check"])
+    assert "Saved peer comparisons · " + expected in capsys.readouterr().out
+
+
+def test_local_check_separates_market_recency_from_saved_readiness(tmp_path, monkeypatch, capsys):
+    _write_fast_status_artifacts(tmp_path)
+    for folder in ("data", "outputs"):
+        (tmp_path / folder).rename(tmp_path / "saved")
+        (tmp_path / folder).mkdir()
+        (tmp_path / "saved").rename(tmp_path / folder / "local")
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "local")
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            assert tz == timezone.utc
+            return datetime(2026, 7, 27, tzinfo=tz)
+
+    monkeypatch.setattr(project_status, "datetime", Clock)
+    prices = tmp_path / "data/local/prices.csv"
+    prices.write_text(
+        "date,ticker,close\n2026-07-19,NVDA,5\n2026-07-27,NVDA,inf\n"
+        "2026-07-20,AMD,6\n2026-07-27,XXX,7\n"
+    )
+    (tmp_path / "data/prices.csv").write_text("date,ticker,close\n2026-07-27,NVDA,10\n")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.csv")}
+    args = ["--check", "--project-root", str(tmp_path)]
+    main(args)
+    output = capsys.readouterr().out
+    assert "Sources through: 2026-07-27" in output
+    assert "Saved price-ready tickers: 1/2" in output
+    assert "Price coverage on 2026-07-27 · 1/2 within 7 days · 1 older · 0 unavailable" in output
+    assert "Latest usable close on 2026-07-20" in output
+    main([*args, "--json", "--tickers", "nvda,XXX"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["price_recency"] == dict(
+        status="available", as_of="2026-07-27", policy_days=7,
+        total=1, current=0, older=1, unavailable=0, latest_usable_date="2026-07-19",
+    )
+    assert payload["coverage_populations"]["saved_readiness"]["price_ready"] == 1
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.csv")} == before
+    prices.unlink()
+    main(args)
+    output = capsys.readouterr().out
+    assert "0/2 within 7 days · 0 older · 2 unavailable" in output
+    assert "Latest usable close on" not in output
+    main([*args, "--tickers", "XXX"])
+    assert "Price coverage unavailable" in capsys.readouterr().out
+
+
+def test_default_status_does_not_report_private_price_recency(tmp_path, monkeypatch, capsys):
+    _write_fast_status_artifacts(tmp_path)
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "default")
+    main(["--check", "--json", "--project-root", str(tmp_path)])
+    assert "price_recency" not in json.loads(capsys.readouterr().out)

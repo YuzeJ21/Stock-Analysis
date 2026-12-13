@@ -148,3 +148,33 @@ def test_recovery_does_not_clear_source_rights_or_hosted_pilot_gates():
         assert areas[key] == 'external_account_required'
     for key in ('rollback', 'incident_response', 'owner_capacity'):
         assert areas[key] == 'external_operations_required'
+
+
+def test_pilot_profile_applies_before_monitor_resolves_the_saved_link(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from tests import private_pilot_rehearsal_fixture as fixture
+
+    profile = "pilot-workbench-alpha"
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "demo")
+    monkeypatch.setattr(fixture, "MonkeyPatch", lambda: monkeypatch)
+    scope = dict(profile_key=profile, ticker="FICT", sec_cik="0000001234")
+    snapshot = store.save_research_context(context(**scope), **scope, project_root=tmp_path)
+    source = (
+        "from pathlib import Path\nfrom tests.private_pilot_rehearsal_fixture import run\n"
+        f"run(Path({str(tmp_path)!r}), {profile!r}, Path({str(tmp_path)!r}) / 'unexpected')\n"
+    )
+    app = AppTest.from_string(source, default_timeout=45)
+    app.query_params.update(mode="research", page="monitor", return_ticker="FICT", return_section="valuation",
+                            return_research_cik=scope["sec_cik"], return_research_snapshot=snapshot["snapshot_id"])
+    try:
+        app.run()
+        assert not app.exception
+        assert app.query_params.get("return_research_snapshot") == [snapshot["snapshot_id"]]
+        assert any(item.value == "Snapshot " + snapshot["snapshot_id"][:12] for item in app.caption)
+        app.button(key="online-research-monitor-open:" + profile).click().run()
+        assert not app.exception and app.query_params.get("research_snapshot") == [snapshot["snapshot_id"]]
+        assert app.query_params.get("section") == ["valuation"]
+        assert any("Historical replay" in item.value for item in app.info)
+        assert not (tmp_path / "unexpected").exists()
+    finally:
+        fixture._configure.cache_clear()

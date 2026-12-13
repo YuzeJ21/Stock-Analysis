@@ -195,7 +195,7 @@ RESEARCH_ROUTES: tuple[ResearchRoute, ...] = (
         "Discover",
         "/?mode=research&page=discover",
         "Company name or ticker",
-        "Discover",
+        "Find a company",
         ".st-key-research-company-search",
         ".st-key-research-company-search [data-testid='stFormSubmitButton'] button",
     ),
@@ -442,25 +442,22 @@ def evaluate_discover_evidence_access(
     answer_before_stop_rule: bool,
     stop_rule_before_result: bool,
     result_after_filters: bool,
-    expected_strict_count: int | None = None,
+    expected_cohort_count: int | None = None,
 ) -> dict[str, object]:
     """Require search-first Discover and one actual saved-company evidence route."""
 
     answer = str(primary_answer or "").strip()
     count_match = re.fullmatch(
-        r"([\d,]+) saved compan(?:y|ies); ([\d,]+) strict-screen eligible",
+        r"(\d{1,3}(?:,\d{3})*|\d+) compan(?:y|ies) in research cohort",
         answer,
         flags=re.IGNORECASE,
     )
-    answer_has_counts = count_match is not None
-    strict_count = (
-        int(count_match.group(2).replace(",", ""))
+    cohort_count = (
+        int(count_match.group(1).replace(",", ""))
         if count_match is not None
         else None
     )
-    strict_count_matches = (
-        expected_strict_count is None or strict_count == expected_strict_count
-    )
+    cohort_count_matches = expected_cohort_count is None or cohort_count == expected_cohort_count
     label = str(first_result[0] or "").strip()
     href = str(first_result[1] or "").strip()
     match = re.fullmatch(r"Open ([A-Z0-9][A-Z0-9./-]*) Company Brief", label)
@@ -480,8 +477,8 @@ def evaluate_discover_evidence_access(
         }
     )
     passed = (
-        answer_has_counts
-        and strict_count_matches
+        cohort_count is not None
+        and cohort_count_matches
         and search_count == 1
         and quick_link_count == 0
         and result_is_bound
@@ -494,10 +491,10 @@ def evaluate_discover_evidence_access(
         "passed": passed,
         "first_result": (label, href),
         "detail": (
-            "Discover starts with search, live counts, and the first saved-company result after the stop rule"
+            "Discover starts with search, the saved cohort count, and the first saved-company result after the stop rule"
             if passed
             else (
-                f"answer_has_counts={answer_has_counts}; strict_count={strict_count}; expected_strict_count={expected_strict_count}; "
+                f"cohort_count={cohort_count}; expected_cohort_count={expected_cohort_count}; "
                 f"search_count={search_count}; quick_link_count={quick_link_count}; "
                 f"result_is_bound={result_is_bound}; search_before_answer={search_before_answer}; "
                 f"answer_before_stop_rule={answer_before_stop_rule}; "
@@ -2906,9 +2903,9 @@ def _discover_action_assertion(page: Any) -> dict[str, object]:
 def _discover_evidence_access_assertion(page: Any) -> dict[str, object]:
     """Read the search-first Discover sequence and its actual saved result."""
 
-    saved_tab = page.get_by_role("tab", name="Saved companies", exact=True)
-    if saved_tab.count() == 1:
-        saved_tab.click()
+    saved_disclosure = page.locator("summary").filter(has_text=re.compile(r"^\s*Saved companies\s*$"))
+    saved_disclosure.click()
+    page.get_by_role("textbox", name="Search saved companies", exact=True).wait_for()
     observed = page.evaluate(
         """
 () => {
@@ -2918,7 +2915,7 @@ def _discover_evidence_access_assertion(page: Any) -> dict[str, object]:
   const quickCount = document.querySelectorAll(".discover-quick-company-links a").length;
   const answer = document.querySelector(".research-discover-scope-counts");
   const stop = document.querySelector(
-    ".research-discover-scope [data-sr-region='stop-rule']"
+    ".research-discover-scope [data-saved-detail-region='stop-rule']"
   );
   const advanced = [...document.querySelectorAll("details")].find(
     (node) => node.querySelector("summary")?.innerText.trim() ===
@@ -2930,10 +2927,7 @@ def _discover_evidence_access_assertion(page: Any) -> dict[str, object]:
   const before = (first, second) => Boolean(first && second &&
     (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING));
   return {
-    primary_answer: answer ? [
-      answer.querySelector("strong")?.textContent.trim() || "",
-      answer.querySelector("span")?.textContent.trim() || "",
-    ].join("; ") : "",
+    primary_answer: answer?.querySelector("strong")?.textContent.trim() || "",
     search_count: searches.length,
     quick_link_count: quickCount,
     first_result: [result?.innerText.trim() || "", result?.getAttribute("href") || ""],

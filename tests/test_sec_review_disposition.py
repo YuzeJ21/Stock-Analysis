@@ -78,6 +78,23 @@ def test_amd_disposition_can_hold_an_incompatible_but_valid_pair(tmp_path):
     ) == saved
 
 
+def test_open_disposition_index_preserves_valid_pairs_when_another_record_is_damaged(tmp_path):
+    before, middle, after = [_save_amd_receipt(tmp_path, "research", minute) for minute in (1, 2, 3)]
+    old_ids = (before["receipt_id"], middle["receipt_id"])
+    new_ids = (middle["receipt_id"], after["receipt_id"])
+    old = disposition.save_disposition(tmp_path, "research", *old_ids, "still_open", "Check revenue.", ticker="AMD")
+    disposition.save_disposition(tmp_path, "research", *new_ids, "still_open", "Check margins.", ticker="AMD")
+    sidecar = next(path for path in (tmp_path / "outputs/local/sec-review-dispositions").rglob("*.json")
+                   if path.stem == "-".join(new_ids))
+    sidecar.write_text("{}")
+
+    exact = {"ticker": "AMD", "sec_cik": disposition.SUPPORTED_DISPOSITION_COMPANIES["AMD"]}
+    assert disposition.list_open_dispositions(tmp_path, "research", **exact) == (((old, before, middle),), True)
+    assert disposition.list_open_dispositions(tmp_path, "another-profile", **exact) == ((), False)
+    with pytest.raises(ValueError, match="scope"):
+        disposition.list_open_dispositions(tmp_path, "research", ticker="AMD", sec_cik="0001326160")
+
+
 @pytest.mark.parametrize("difference", ["missing_field", "different_period"])
 def test_amd_review_keeps_individual_field_and_period_gaps(tmp_path, difference):
     before = _save_amd_receipt(tmp_path, "research", 1)

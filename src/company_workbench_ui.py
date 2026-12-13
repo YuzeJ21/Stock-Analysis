@@ -1,15 +1,17 @@
 """Lazy Personal Research compositor over existing, separately qualified evidence."""
 from collections.abc import Mapping
+from contextlib import nullcontext
 from html import escape
 import os
 from urllib.parse import urlencode
 
 from src.company_answer_summary import build_company_answers, company_answers_html
+from src.company_refresh_outcomes import refresh_outcomes_html
 from src.company_sec_online_preview import get_company_sec_annual_preview
 from src.online_company_prices import get_online_company_prices
 from src.online_company_identity import get_price_filing_association, _mode_reason
 from src.company_workbench_sections import (
-    SECTIONS, section_key, workbench_projection, workbench_header_html, workbench_facts_html,
+    SECTIONS, section_key, workbench_projection, workbench_header_html,
 )
 from src.online_research_history_view import annual_history_html, online_price_history_html
 from src.online_research_expansion_view import quarterly_history_html, price_filing_association_html
@@ -58,13 +60,18 @@ def load_workbench_observations(ticker, state, *, refresh_financials=False, refr
         prices=get_online_company_prices(ticker,state,refresh_requested=refresh_prices,
             include_verified_session_close=True)
     projection=workbench_projection(ticker,financial,prices,expected_cik=expected_cik)
-    if projection['identity_conflict']:
+    identity = financial.get('companyfacts_identity')
+    reported_conflict = isinstance(identity, Mapping) and identity.get('reason') == 'companyfacts_identity_mismatch'
+    if projection['identity_conflict'] or reported_conflict:
         financial={'ticker':ticker,'status':'unavailable','reason':'sec_identity_mismatch','safe_to_apply':False}
         prices={'ticker':ticker,'status':'unavailable','reason':'sec_identity_mismatch'}
+        projection=workbench_projection(ticker,financial,prices,expected_cik=expected_cik)
+        projection['identity_conflict']=True
     identity=financial.get('companyfacts_identity',{}) if isinstance(financial,Mapping) else {}
+    profile_observation = financial.get('sec_listing_profile') if refresh_financials else None
     association=get_price_filing_association(ticker,identity,prices,state,
         refresh_requested=bool(refresh_financials or refresh_prices) and not projection['identity_conflict'],
-        user_agent=user_agent)
+        user_agent=user_agent, profile_observation=profile_observation)
     return dict(financial=financial,prices=prices,association=association,projection=projection)
 
 
@@ -79,6 +86,8 @@ def render_saved_company_replay(st, snapshot, *, baseline=None, retained_only=Fa
         _business_trend, _forward_decision, _scenario, _scenario_key, _scenario_result,
         filing_status_html, render_saved_online_snapshot,
     )
+    from src.personal_research_list import personal_research_list_enabled
+    from src.personal_research_list_ui import render_track_company
     from src.research_workspace import open_research_monitor
 
     if _mode_reason('research'):
@@ -126,6 +135,11 @@ def render_saved_company_replay(st, snapshot, *, baseline=None, retained_only=Fa
             with st.expander('Saved online research · replay and compare', expanded=True):
                 st.info('Historical replay · ' + snapshot['observed_at'])
                 st.caption('Snapshot ' + snapshot['snapshot_id'][:12] + ' · SEC CIK ' + cik)
+                if not retained_only and personal_research_list_enabled(profile):
+                    from src.online_research_context_store import PROJECT_ROOT
+
+                    render_track_company(st, profile, ticker, cik, project_root=PROJECT_ROOT,
+                                         saved_snapshot=snapshot)
                 if invalid_sap_peer:
                     st.warning('Saved SAP peer evidence could not be verified. Other filing fields keep their own evidence checks.')
                 if selected in {'overview', 'valuation'}:
@@ -186,9 +200,46 @@ def render_saved_company_replay(st, snapshot, *, baseline=None, retained_only=Fa
                           args=(st, ticker, profile))
 
 
+def _render_company_update_actions(st_api, *, enable_online_tools):
+    with st_api.container(key='company-update-actions',horizontal=True,vertical_alignment='center'):
+        update_all=st_api.button('Research company' if enable_online_tools else 'Refresh financials and prices',
+                                 key='company-refresh-all',type='secondary',width='content')
+        with st_api.popover('Refresh options'):
+            update_financial=st_api.button('Financials only',key='company-refresh-financials',width='content')
+            update_exact_quarter=enable_online_tools and st_api.button(
+                'Refresh exact SEC quarter',key='company-refresh-exact-quarter',width='content')
+            update_prices=st_api.button('Prices only',key='company-refresh-prices',width='content')
+            if enable_online_tools and not os.getenv('SEC_USER_AGENT'):
+                from src.online_research_tools_ui import sec_request_identification
+                sec_request_identification(st_api,show_input=True)
+    return dict(update_all=update_all,update_financial=update_financial,
+                update_exact_quarter=update_exact_quarter,update_prices=update_prices)
+
+
+def _render_personal_research_actions(st, context, bundle, *, selected, attempted, project_root):
+    from src.company_research_notes import valid_notes_cik
+    from src.online_research_tools_ui import render_research_snapshot_save
+    from src.personal_research_list import personal_research_list_enabled
+    from src.personal_research_list_ui import render_track_company
+
+    profile_key, ticker, cik = (context[key] for key in ('profile_key', 'ticker', 'sec_cik'))
+    if not personal_research_list_enabled(profile_key) or bundle['projection']['identity_conflict']:
+        return
+    # The Notes disclosure remains the single save location in that section.
+    show_save = selected != 'notes' and attempted
+    if valid_notes_cik(cik) or show_save:
+        with st.container(key='company-research-actions', horizontal=True, vertical_alignment='center'):
+            if valid_notes_cik(cik):
+                render_track_company(st, profile_key, ticker, cik, project_root=project_root)
+            if show_save:
+                key = f'company-save:{profile_key}:{ticker}:{cik}'
+                render_research_snapshot_save(st, context, bundle, key=key)
+
+
 def render_integrated_company(st_api, ticker, *, profile_scope, saved_available,
                               online_candidate=None, render_saved, render_sources,saved_receipt_only=False,
-                              render_notes=None,saved_notes_cik=None,enable_online_tools=False):
+                              render_notes=None,saved_notes_cik=None,enable_online_tools=False,
+                              workspace_rail=None):
     """Render one company section, keeping online and saved identities distinct."""
     candidate=online_candidate if isinstance(online_candidate,Mapping) else None
     expected_cik=candidate.get('cik') if candidate else saved_notes_cik
@@ -196,48 +247,46 @@ def render_integrated_company(st_api, ticker, *, profile_scope, saved_available,
     retain_saved_tool_inputs(st_api.session_state,profile_scope,ticker,identity_scope=expected_cik if candidate or saved_notes_cik else None)
     st_api.html(WORKBENCH_STYLE)
     with st_api.container(key='company-workbench-layout'):
-        rail,content=st_api.columns([1,4],gap='large')
+        rail,content=(st_api.columns([1,4],gap='large') if workspace_rail is None
+                      else (workspace_rail,nullcontext()))
         with rail,st_api.container(key='company-workbench-rail'):
-            st_api.markdown('<p class="company-rail-title">Company research</p>',unsafe_allow_html=True)
+            st_api.markdown('<p class="company-rail-title">Company Workbench</p>',unsafe_allow_html=True)
             nav_key=f'company-section:{profile_scope}:{ticker}:{scope}'
             if st_api.session_state.get(nav_key) not in dict(SECTIONS):
                 st_api.session_state[nav_key]=section_key(st_api.query_params.get('section'))
             with st_api.container(key='company-section-navigation'):
                 selected=st_api.radio('Company research sections',tuple(dict(SECTIONS)),format_func=dict(SECTIONS).get,
                                       horizontal=False,label_visibility='collapsed',key=nav_key)
-            with st_api.container(key='company-update-actions',horizontal=True,vertical_alignment='center'):
-                update_all=st_api.button('Research company' if enable_online_tools else 'Refresh financials and prices',key='company-refresh-all',type='secondary',width='content')
-                with st_api.popover('Refresh options'):
-                    update_financial=st_api.button('Financials only',key='company-refresh-financials',width='content')
-                    update_exact_quarter=enable_online_tools and st_api.button(
-                        'Refresh exact SEC quarter',key='company-refresh-exact-quarter',width='content')
-                    update_prices=st_api.button('Prices only',key='company-refresh-prices',width='content')
-                    if enable_online_tools and not os.getenv('SEC_USER_AGENT'):
-                        from src.online_research_tools_ui import sec_request_identification
-                        sec_request_identification(st_api,show_input=True)
+            if workspace_rail is None:
+                updates=_render_company_update_actions(st_api,enable_online_tools=enable_online_tools)
         with content:
-            return _render_company_content(st_api,ticker,profile_scope=profile_scope,scope=scope,
+            if workspace_rail is None:
+                header=st_api.empty()
+            else:
+                with st_api.container(key='company-workbench-intro'):
+                    header=st_api.empty()
+                    updates=_render_company_update_actions(st_api,enable_online_tools=enable_online_tools)
+            return _render_company_content(st_api,ticker,header=header,profile_scope=profile_scope,scope=scope,
                 candidate=candidate,expected_cik=expected_cik,selected=section_key(selected),
-                update_all=update_all,update_financial=update_financial,update_prices=update_prices,
-                update_exact_quarter=update_exact_quarter,
                 saved_available=saved_available,saved_receipt_only=saved_receipt_only,
                 render_saved=render_saved,render_sources=render_sources,render_notes=render_notes,
-                enable_online_tools=enable_online_tools)
+                enable_online_tools=enable_online_tools,**updates)
 
 
-def _render_company_content(st_api,ticker,*,profile_scope,scope,candidate,expected_cik,selected,
+def _render_company_content(st_api,ticker,*,header,profile_scope,scope,candidate,expected_cik,selected,
                             update_all,update_financial,update_prices,update_exact_quarter,saved_available,
                             saved_receipt_only,render_saved,render_sources,render_notes=None,enable_online_tools=False):
     """The main column stays focused on the selected company's analysis."""
-    header=st_api.empty()
     user_agent = os.getenv('SEC_USER_AGENT')
     if enable_online_tools:
-        from src.online_research_tools_ui import SEC_AGENT_KEY, prepare_online_tools, render_online_tools, filing_status_html, qualify_current_answers, qualify_peer_view
+        from src.online_research_tools_ui import PROJECT_ROOT, SEC_AGENT_KEY, prepare_online_tools, render_online_tools, filing_status_html, qualify_current_answers, qualify_peer_view
         user_agent = user_agent or st_api.session_state.get(SEC_AGENT_KEY)
-    bundle=load_workbench_observations(ticker,st_api.session_state,
-        refresh_financials=bool(update_all or update_financial),refresh_prices=bool(update_all or update_prices),
-        exact_quarter_requested=bool(update_exact_quarter),
-        expected_cik=expected_cik,user_agent=user_agent)
+    requested = update_all or update_financial or update_prices or update_exact_quarter
+    with st_api.spinner('Checking requested research sources…') if requested else nullcontext():
+        bundle=load_workbench_observations(ticker,st_api.session_state,
+            refresh_financials=bool(update_all or update_financial),refresh_prices=bool(update_all or update_prices),
+            exact_quarter_requested=bool(update_exact_quarter),
+            expected_cik=expected_cik,user_agent=user_agent)
     financial,prices,projection=bundle['financial'],bundle['prices'],bundle['projection']
     if selected!='overview' or 'section' in st_api.query_params:
         st_api.query_params['section']=selected
@@ -253,7 +302,7 @@ def _render_company_content(st_api,ticker,*,profile_scope,scope,candidate,expect
             }[selected])
         refresh_peers = selected=='valuation' and st_api.button(
             'Refresh peer valuation',key=f'company-refresh-peers:{ticker}:{scope}')
-        if refresh_peers or (enable_online_tools and update_all):
+        if refresh_peers and not projection['identity_conflict']:
             with st_api.spinner('Checking company identity, annual earnings, and industry sources…'):
                 peer_view=get_online_peer_valuation(ticker,st_api.session_state,
                     refresh_requested=True,expected_cik=expected_cik,user_agent=user_agent)
@@ -272,21 +321,54 @@ def _render_company_content(st_api,ticker,*,profile_scope,scope,candidate,expect
         if enable_online_tools:answers=qualify_current_answers(answers,context)
         attempted={key for key,source in (('financial',financial),('price',prices),('valuation',peer_view))
                    if source.get('status') not in (None,'not_requested')}
+        awaiting_observations = (
+            enable_online_tools and selected == 'overview' and not attempted
+            and not projection['facts'] and not projection['identity_conflict']
+        )
         if projection['identity_conflict']:
             answers_html=''
+        elif awaiting_observations:
+            answers_html = (
+                '<aside class="company-evidence-empty" aria-label="Evidence status">'
+                '<strong>Observations not requested</strong>'
+                '<p class="company-load-prompt company-load-prompt-online">'
+                'Select <strong>Research company</strong> to check SEC filings and daily prices.</p></aside>'
+            )
         elif not attempted:
-            answers_html='<p class="company-load-prompt">Refresh financials and prices to load company observations.</p>'
+            answers_html = (
+                '<p class="company-load-prompt company-load-prompt-online">'
+                'Select <strong>Research company</strong> to load financials and prices.</p>'
+                if enable_online_tools else
+                '<p class="company-load-prompt">Refresh financials and prices to load company observations.</p>'
+            )
         elif selected=='overview':
             answers_html=workbench_metrics_html(ticker,answers,peer_view,projection=projection,
                                                research_context=context if enable_online_tools else None)
         else:
             answers_html=company_answers_html(tuple(answer for answer in answers if answer['key'] in attempted),compact=True)
+        if enable_online_tools and not _mode_reason('research'):
+            requested_sources = {
+                name for name, requested in (
+                    ('financial', update_all or update_financial or update_exact_quarter),
+                    ('prices', update_all or update_prices),
+                    ('peers', refresh_peers),
+                ) if requested
+            }
+            answers_html = refresh_outcomes_html(
+                st_api.session_state, context, bundle, peer_view, expected_cik=expected_cik,
+                requested=requested_sources, project_root=PROJECT_ROOT,
+            ) + answers_html
         header.markdown(workbench_header_html(ticker,projection,saved_scope=candidate is None,
             title=candidate.get('title') if candidate else None,saved_receipt_only=saved_receipt_only,
             answers_html=answers_html),
             unsafe_allow_html=True)
         if enable_online_tools:
-            st_api.markdown(filing_status_html(context),unsafe_allow_html=True)
+            filing_status = filing_status_html(context, include_empty=not awaiting_observations)
+            if filing_status:
+                st_api.markdown(filing_status,unsafe_allow_html=True)
+            if not _mode_reason('research'):
+                _render_personal_research_actions(st_api, context, bundle, selected=selected,
+                                                  attempted=bool(attempted), project_root=PROJECT_ROOT)
             if financial.get('exact_quarter_requested') is True and selected not in {'financials', 'sources'}:
                 st_api.caption('See Financial Trends for the exact SEC quarter and any filing gaps.')
         if selected=='overview':
@@ -315,7 +397,8 @@ def _render_company_content(st_api,ticker,*,profile_scope,scope,candidate,expect
                 st_api.caption('Vendor issuer identity, historical continuity, security type, and model eligibility each require their own evidence.')
         elif selected=='financials':
             if financial.get('status')=='not_requested':
-                st_api.info('Refresh financials and prices to load reported periods.')
+                st_api.info('Select Research company to load reported periods.' if enable_online_tools else
+                            'Refresh financials and prices to load reported periods.')
             elif projection.get('bank_annual'):
                 from src.sec_exact_filing_view import bank_annual_html, bank_interim_html, bank_quarter_comparison_html
                 interim=projection.get('bank_interim')

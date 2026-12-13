@@ -1,24 +1,32 @@
 from __future__ import annotations
 
+import html
+import json
+import os
+import re
+from contextlib import nullcontext
+from dataclasses import asdict
+from datetime import date
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import quote, urlencode
+
+import pandas as pd
+import streamlit as st
+
+if __name__ == "__main__":
+    from src.dashboard_startup import check_dashboard_source
+
+    check_dashboard_source(st, Path(__file__).resolve().parent.parent)
+
+
 from src.reviewed_batch_proof import (
     primary_profile_bound_reviewed_write_proof_sequence,
     primary_profile_scoped_reviewed_step,
     profile_bound_reviewed_write_proof_sequence,
     resolve_readiness_proof_profile,
 )
-
-import html
-import json
-import os
-import re
-from dataclasses import asdict
-from functools import lru_cache
-from pathlib import Path
-from typing import Any, Iterable, Mapping
-from urllib.parse import quote, urlencode
-
-import pandas as pd
-import streamlit as st
 
 from src.accessibility_bridge import render_semantic_main_bridge
 from src.company_sec_online_preview import (
@@ -43,7 +51,7 @@ from src.sec_exact_filing import get_company_filing_preview
 from src.sec_exact_filing_view import filing_preview_html
 from src.security_classification import get_company_security_context
 from src.security_classification_view import LISTING_OBSERVATION_SCOPES, get_listing_classification, classification_html, company_security_html
-from src.online_coverage_checkpoint import handle_coverage_checkpoint_action
+from src.online_coverage_checkpoint import SESSION_RECEIPT_KEY, handle_coverage_checkpoint_action
 from src.online_research_expansion_view import quarterly_history_html, price_filing_association_html, coverage_study_html
 from src.artifact_freshness import generated_artifact_stale_warning
 from src.action_queue import write_action_queue_output
@@ -94,8 +102,16 @@ from src.data_health_coverage_delta import (
 from src.data_health_recent_progress import readiness_recent_progress_cards
 from src.data_health_summary import dashboard_readiness_summary, market_wide_readiness_summary
 from src.data_health_feature_readiness import feature_readiness_cards
-from src.data_health_peer_readiness import peer_readiness_product_cards
+from src.data_health_peer_readiness import (
+    peer_command_symbols,
+    peer_readiness_product_cards,
+    peer_source_review_commands,
+    peer_trend_ready_mask,
+    peer_valuation_blocked_mask,
+)
 from src.data_health_peer_mapping_studio import peer_mapping_studio_summary_cards
+from src.peer_review_ui import render_saved_peer_reviews
+from src.price_export_review_ui import render_price_export_review
 from src.data_health_peer_analysis import peer_analysis_boundary_cards, peer_function_quality_frame
 from src.data_health_peer_operator_summary import peer_operator_summary_cards, peer_operator_summary_frame
 from src.data_health_peer_unlock import peer_unlock_operator_cards
@@ -334,6 +350,7 @@ from src.research_comparison import (
     build_research_comparison,
     comparison_matrix_rows,
 )
+from src.saved_peer_readiness import guard_saved_peer_frame, peer_valuation_held
 from src.peer_read_through_map import (
     PeerReadThroughMap,
     build_peer_read_through_map,
@@ -403,6 +420,11 @@ from src.proof_readiness_reconciliation import (
 from src.peer_mapping_source_review import (
     PeerMappingSourceReviewPacket,
     build_peer_mapping_source_review_packet,
+    peer_command_symbol,
+    peer_import_target,
+    peer_make_prefix,
+    peer_preview_command,
+    peer_validation_sequence,
     peer_mapping_import_preview,
     peer_mapping_proof_record_command,
     peer_mapping_proof_record_missing_fields,
@@ -418,7 +440,10 @@ from src.project_status import (
     build_project_status_payload,
 )
 from src.profile_context import ProfileContext, build_profile_context
-from src.observation_recency import ObservationRecency, ObservationRecencySet, load_observation_recency
+from src.observation_recency import (
+    ObservationRecency, ObservationRecencySet, load_monitor_price_evidence, load_observation_recency,
+    load_price_recency_coverage,
+)
 from src.company_workbench_cash_generation_preview import (
     CompanyWorkbenchCashGenerationPreview,
     company_workbench_cash_preview_requested,
@@ -476,11 +501,12 @@ from src.research_workspace import (
     validated_research_return_ticker,
     research_workflow_navigation_html,
     research_workspace_header_html,
+    research_workspace_masthead_html,
     _quoted_ticker,
     weekly_summary_cards,
 )
 from src.purpose_evaluation import PURPOSE_EVALUATION_SUMMARY_CSV, build_purpose_evaluation_drilldown
-from src.paths import resolve_data_dir, resolve_data_profile, resolve_outputs_dir
+from src.paths import DataProfile, profile_display_label, resolve_data_dir, resolve_data_profile, resolve_outputs_dir
 from src.stock_report import DCF_INPUT_TRIAGE, build_provider, build_stock_report, export_stock_report_json
 from src.track_record import calculate_monthly_track_record
 from src.universe_builder import SOURCE_PRESETS, summarize_universe_manager
@@ -1599,7 +1625,8 @@ def load_feature_readiness_summary(data_dir: Path = DATA_DIR) -> tuple[pd.DataFr
 
 
 def load_peer_readiness_report(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame | None, str | None]:
-    return load_output(data_dir / PEER_READINESS_REPORT_FILE)
+    frame, message = load_output(data_dir / PEER_READINESS_REPORT_FILE)
+    return (None if frame is None else guard_saved_peer_frame(frame, root=BASE_DIR)), message
 
 
 def load_peer_unlock_worklist(outputs_dir: Path = OUTPUTS_DIR) -> tuple[pd.DataFrame | None, str | None]:
@@ -5556,6 +5583,7 @@ def observation_recency_summary_html(
     row = result.selected_ticker if include_selected else result.profile_price_lane
     state_presentation = {
         "current": ("Current", "current"),
+        "partial": ("Partial coverage", "stale"),
         "stale_review_only": ("Stale", "stale"),
         "unavailable": ("Unavailable", "unavailable"),
     }
@@ -7638,28 +7666,38 @@ def render_public_workflow_skip_link(
 def render_research_workflow_navigation(
     selected_page: str, *, ticker: str = "", monitor_profile_key: str = "",
     monitor_origin: MonitorOrigin | None = None,
-) -> None:
+    paired_layout: bool = False,
+):
     if selected_page not in {*RESEARCH_PATH_PAGE_TITLES, "Data Health", PROOF_HISTORY_PATH_TITLE}:
         return
     monitor_handoff = selected_page == "Company Workbench" and bool(ticker and monitor_profile_key)
     online_workbench = monitor_handoff and st.query_params.get("online") == "1"
-    st.markdown(
-        research_workflow_navigation_html(
-            active_page=selected_page, ticker=ticker,
-            monitor_handoff=monitor_handoff, online_workbench=online_workbench,
-            monitor_origin=monitor_origin,
-            replay_query=st.query_params if monitor_handoff else None,
-            **({"notes_cik":st.query_params.get("notes_cik")} if st.query_params.get("notes_cik") else {}),
-        ),
-        unsafe_allow_html=True,
-    )
-    if monitor_handoff or monitor_origin is not None:
-        st.html(RESEARCH_MONITOR_NAVIGATION_BRIDGE, unsafe_allow_javascript=True)
-    if monitor_handoff:
-        st.button(
-            "Open Monitor", key="research-nav-monitor", on_click=open_research_monitor,
-            args=(st, ticker, monitor_profile_key),
+    rail = None
+    content = None
+    if paired_layout:
+        st.markdown(research_workspace_masthead_html(), unsafe_allow_html=True)
+        with st.container(key="personal-research-layout"):
+            rail, content = st.columns((0.23, 1), gap="large")
+    with (rail if rail is not None else nullcontext()):
+        st.markdown(
+            research_workflow_navigation_html(
+                active_page=selected_page, ticker=ticker,
+                monitor_handoff=monitor_handoff, online_workbench=online_workbench,
+                monitor_origin=monitor_origin,
+                replay_query=st.query_params if monitor_handoff else None,
+                sidebar_layout=paired_layout,
+                **({"notes_cik":st.query_params.get("notes_cik")} if st.query_params.get("notes_cik") else {}),
+            ),
+            unsafe_allow_html=True,
         )
+        if monitor_handoff or monitor_origin is not None:
+            st.html(RESEARCH_MONITOR_NAVIGATION_BRIDGE, unsafe_allow_javascript=True)
+        if monitor_handoff:
+            st.button(
+                "Open Monitor", key="research-nav-monitor", on_click=open_research_monitor,
+                args=(st, ticker, monitor_profile_key),
+            )
+    return (rail, content) if paired_layout else None
 
 
 def public_workflow_skip_target_html() -> str:
@@ -9718,6 +9756,15 @@ def stock_report_md_command(ticker: object, fallback: str = "TICKER") -> str:
     return f"make stock-report-md TICKER={ticker_text}"
 
 
+def _peer_mapping_path(ticker: object) -> str:
+    symbol = peer_command_symbol(ticker)
+    if not symbol:
+        return ""
+    make = peer_make_prefix()
+    return (f"{make} focus-peers TICKER={symbol} -> {make} templates -> fill {peer_import_target()} "
+            f"with source-backed mappings -> {peer_validation_sequence(symbol)}")
+
+
 def active_unlock_validation_sequence(ticker: object, dataset: str, asset_type: object = "") -> str:
     ticker_text = format_missing(ticker, "TICKER").upper()
     asset_text = format_missing(asset_type, "").lower()
@@ -9730,7 +9777,7 @@ def active_unlock_validation_sequence(ticker: object, dataset: str, asset_type: 
             return "make readiness-preview TOP_N=20 -> confirm ETF/index DCF exclusion; no operating-company fundamentals import is required"
         return f"make focus-fundamentals TICKER={ticker_text} -> make sec-stage-queue TOP_N=25 or prepare trusted fundamentals import file rows -> {scoped_import_sequence(ticker_text)}"
     if dataset == "peers":
-        return f"make focus-peers TICKER={ticker_text} -> make templates -> fill data/imports/peers.csv with source-backed mappings -> {scoped_import_sequence(ticker_text)}"
+        return _peer_mapping_path(ticker_text)
     if dataset == "earnings":
         return f"make templates -> make import-earnings -> {scoped_import_sequence(ticker_text)}"
     if dataset == "analyst_estimates":
@@ -10700,6 +10747,11 @@ def _stock_report_payload_readiness(report_payload: dict[str, object]) -> dict[s
         )
     if "dcf_ready" not in readiness:
         readiness["dcf_ready"] = valuation_status == "calculated"
+    if peer_valuation_held(
+        report_payload, report_payload.get("readiness"), report_payload.get("valuation_readiness"),
+        report_payload.get("peer_context"), report_payload.get("peer_analysis"), readiness.get("peer_summary"),
+    ):
+        readiness["peer_ready"] = False
     return readiness
 
 
@@ -10739,6 +10791,8 @@ def stock_report_function_quality_frame(report_payload: dict[str, object]) -> pd
         peer_status = "Excluded for monitor context"
     elif peer_ready:
         peer_status = "Ready for peer-relative review"
+    elif str(readiness.get("peer_trend_comparison_ready")).lower() in {"true", "1", "yes", "ready"}:
+        peer_status = "Peer trend available · valuation withheld"
     else:
         peer_status = "Blocked until source-backed peer mappings and peer valuation inputs are ready"
     optional_status = (
@@ -12341,8 +12395,9 @@ def load_saved_project_status_payload(root: Path | None = None) -> dict[str, Any
     """Load the latest saved project status without refreshing generated artifacts."""
 
     project_root = Path(root or BASE_DIR).resolve()
-    context = build_profile_context(project_root=project_root)
-    path = context.outputs_dir / "project_status.json"
+    # Only profile identity is needed here. Rebuilding context would rescan prices.
+    profile = resolve_data_profile(project_root=project_root)
+    path = profile.outputs_dir / "project_status.json"
     if not path.exists():
         return None
     try:
@@ -12364,7 +12419,7 @@ def load_saved_project_status_payload(root: Path | None = None) -> dict[str, Any
         data_path = Path(data_dir).expanduser()
         if not data_path.is_absolute():
             data_path = project_root / data_path
-        if profile_key != context.profile_key or data_path.resolve() != context.data_dir:
+        if profile_key != profile.name or data_path.resolve() != profile.data_dir:
             return "mismatch"
         return "match"
 
@@ -12376,16 +12431,16 @@ def load_saved_project_status_payload(root: Path | None = None) -> dict[str, Any
         return None
     if not all(state == "match" for state in identities):
         populations = {}
-    saved = _saved_readiness_population(project_root, context.data_dir)
-    saved["profile_key"] = context.profile_key
-    saved["data_dir"] = str(context.data_dir)
+    saved = _saved_readiness_population(project_root, profile.data_dir)
+    saved["profile_key"] = profile.name
+    saved["data_dir"] = str(profile.data_dir)
     saved["loaded_from_current_profile"] = True
     populations["saved_readiness"] = saved
     populations.setdefault(
         "working_universe",
         {
             "status": "unavailable", "total": None, "has_prices": None, "momentum_usable": None,
-            "profile_key": context.profile_key, "data_dir": str(context.data_dir),
+            "profile_key": profile.name, "data_dir": str(profile.data_dir),
         },
     )
     payload["coverage_populations"] = populations
@@ -12722,6 +12777,63 @@ def data_health_public_coverage_cards(
     return primary_cards
 
 
+def data_health_price_evidence(
+    profile: DataProfile, as_of: date, cache,
+) -> tuple[str, dict[str, int | str | None]]:
+    """Reuse one local price scan across reruns while both files and the review date match."""
+    def signature(path: Path):
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    identity = (
+        profile.name, profile.data_dir, as_of,
+        signature(profile.data_dir / "prices.csv"),
+        signature(profile.data_dir / "reports/ticker_readiness_report.csv"),
+    )
+    key = "_data_health_price_evidence"
+    previous = cache.get(key)
+    if previous is None or previous[0] != identity:
+        cache[key] = (identity, load_price_recency_coverage(profile.data_dir, as_of=as_of))
+    return cache[key][1]
+
+
+def _research_price_lane(summary: Mapping[str, object]) -> dict[str, str]:
+    coverage = summary.get("_price_recency")
+    if not isinstance(coverage, Mapping) or coverage.get("status") != "available":
+        return {
+            "state": "unavailable",
+            "ready_coverage": "Recent coverage unavailable",
+            "one_clear_answer": "The saved ticker list could not be verified.",
+            "why_blocked_or_limited": "Check the local readiness report before assessing price coverage.",
+        }
+    total, current = coverage["total"], coverage["current"]
+    latest = coverage["latest_usable_date"]
+    evidence = summary.get("_count_evidence_keys")
+    saved = _summary_optional_count(summary, "price_ready") if evidence is None or "price_ready" in evidence else None
+    history = f"{saved:,} with enough saved history." if saved is not None else "History depth unknown."
+    through = f"Latest usable close {latest}." if latest else "No usable closes."
+    if current:
+        state = "recent" if current == total else "partial"
+    else:
+        state = "historical" if latest else "unavailable"
+    guidance = (
+        "Check each company's history depth before using trends."
+        if current == total
+        else "Refresh older or missing prices before using them for current market context."
+    )
+    return {
+        "state": state,
+        "ready_coverage": f"{_coverage_summary_fraction(current, total)} recent",
+        "one_clear_answer": f"Recent closes fall within {coverage['policy_days']} days of {coverage['as_of']} UTC. {through} {history}",
+        "why_blocked_or_limited": (
+            f"{coverage['older']:,} older · {coverage['unavailable']:,} unavailable. {guidance}"
+        ),
+    }
+
+
 def data_health_public_lane_list_html(
     readiness_summary: dict[str, object],
     peer_readiness_frame: pd.DataFrame | None = None,
@@ -12733,6 +12845,9 @@ def data_health_public_lane_list_html(
 
     frame = data_health_coverage_summary_frame(readiness_summary, peer_readiness_frame, root=root)
     rows_by_lane = {str(row.get("lane")): row for row in frame.to_dict("records")}
+    has_price_recency = research_mode and "_price_recency" in readiness_summary
+    if has_price_recency:
+        rows_by_lane["Price / setup"].update(_research_price_lane(readiness_summary))
     lane_rows: list[dict[str, object]] = []
     for lane in ("Price / setup", "Fundamentals / DCF", "Peers"):
         row = rows_by_lane.get(lane)
@@ -12764,8 +12879,9 @@ def data_health_public_lane_list_html(
         state = format_missing(row.get("state"), "blocked")
         state_class = re.sub(r"[^a-z0-9]+", "-", state.lower()).strip("-") or "blocked"
         coverage = format_missing(row.get("ready_coverage"), "Not recorded")
-        answer = compact_card_fragment(row.get("one_clear_answer"), max_chars=128)
-        blocker = compact_card_fragment(row.get("why_blocked_or_limited"), max_chars=130)
+        price_review = has_price_recency and lane == "Price / setup"
+        answer = compact_card_fragment(row.get("one_clear_answer"), max_sentences=3 if price_review else 1, max_chars=128)
+        blocker = compact_card_fragment(row.get("why_blocked_or_limited"), max_sentences=2 if price_review else 1, max_chars=130)
         if lane == "Peers":
             blocker = "Candidate peers remain context until trusted mappings and required inputs exist."
         match = re.search(r"\((\d+(?:\.\d+)?)%\)", coverage)
@@ -12784,7 +12900,7 @@ def data_health_public_lane_list_html(
             "</div>"
             "</div>"
             "<div class='public-lane-blocker'>"
-            "<span>Blocked by</span>"
+            f"<span>{'Price check' if price_review else 'Blocked by'}</span>"
             f"<p>{html.escape(blocker)}</p>"
             "</div>"
             "</article>"
@@ -12894,6 +13010,10 @@ def data_health_public_proof_map_cards(
     needs_fundamentals = max(price_ready - fundamentals_ready, 0)
     needs_peers = max(fundamentals_ready - peer_ready, 0)
     freshness_label = "Proof is current" if freshness.status == "current" else "Proof is stale"
+    price_title = f"{price_ready:,} price-ready"
+    if "_price_recency" in readiness_summary:
+        price_title = f"{price_ready:,} with enough saved history"
+        freshness_label = saved_readiness_display_label(freshness.status)
     freshness_body = (
         "Use exact counts with the current saved proof trail."
         if freshness.status == "current"
@@ -12902,7 +13022,7 @@ def data_health_public_proof_map_cards(
     return [
         {
             "kicker": "PRICE PROOF",
-            "title": f"{price_ready:,} price-ready",
+            "title": price_title,
             "body": f"Needs price history: {needs_price:,} tracked rows still need local price proof before setup review expands.",
             "badges": ["Needs price history", "price coverage"],
             "command": "",
@@ -17975,9 +18095,10 @@ def _first_peer_unlock_ticker(peer_unlock_worklist_frame: pd.DataFrame | None) -
 
 
 def first_peer_mapping_unlock_frame(peer_unlock_worklist_frame: pd.DataFrame | None = None, next_ticker: str | None = None) -> pd.DataFrame:
-    ticker = str(next_ticker or _first_peer_unlock_ticker(peer_unlock_worklist_frame) or "").strip().upper()
-    has_ticker = bool(ticker and ticker not in {"NOT AVAILABLE", "NONE", "NAN"})
-    focus_command = f"make focus-peers TICKER={ticker}" if has_ticker else "make peer-mapping-queue TOP_N=25"
+    ticker = peer_command_symbol(next_ticker or _first_peer_unlock_ticker(peer_unlock_worklist_frame))
+    make = peer_make_prefix()
+    target = peer_import_target()
+    focus_command = f"{make} focus-peers TICKER={ticker}" if ticker else f"{make} peer-mapping-queue TOP_N=25"
     rows = [
         {
             "Step": "1. Pick the next peer-limited company",
@@ -17989,20 +18110,16 @@ def first_peer_mapping_unlock_frame(peer_unlock_worklist_frame: pd.DataFrame | N
             "Step": "2. Add source-backed mappings only",
             "Why It Matters": (
                 "Peer relationships must come from trusted research context; sector or industry fallback is not trusted peer data. "
-                "Schema guide for data/imports/peers.csv: ticker, peer_ticker, peer_group, sector, industry, peer_role, relationship_rationale, comparability_basis, valuation_anchor_eligible, source, as_of_date."
+                f"Schema guide for {target}: ticker, peer_ticker, peer_group, sector, industry, peer_role, relationship_rationale, comparability_basis, valuation_anchor_eligible, source, as_of_date."
             ),
-            "Copy Command": "make templates",
-            "Trusted Input": "data/imports/peers.csv",
+            "Copy Command": f"{make} templates",
+            "Trusted Input": target,
         },
         {
             "Step": "3. Validate before applying",
             "Why It Matters": "Peer readiness should improve only after mapped rows pass validation, preview, and apply.",
-            "Copy Command": (
-                "make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                "make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                "make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch>"
-            ),
-            "Trusted Input": "Rejected rows: data/rejected/peers_import_rejected.csv",
+            "Copy Command": peer_preview_command(ticker),
+            "Trusted Input": "Review all proposed changes and rejected rows before applying.",
         },
         {
             "Step": "4. Rebuild peer readiness",
@@ -18018,7 +18135,6 @@ def first_peer_mapping_unlock_cards(peer_unlock_worklist_frame: pd.DataFrame | N
     frame = first_peer_mapping_unlock_frame(peer_unlock_worklist_frame, next_ticker)
     first = frame.iloc[0]
     mapping = frame.iloc[1]
-    selected_profile = _active_data_profile_name()
     return [
         {
             "kicker": "FIRST PEER UNLOCK",
@@ -18036,15 +18152,10 @@ def first_peer_mapping_unlock_cards(peer_unlock_worklist_frame: pd.DataFrame | N
         },
         {
             "kicker": "PEER READINESS PROOF",
-            "title": "Validate, preview, apply, then rebuild",
+            "title": "Check the preview before applying changes",
             "body": "Do not show peer-relative valuation until source-backed mappings and required peer inputs pass readiness after a rebuild.",
             "badges": ["peer valuation gated", "copy-only"],
-            "command": (
-                f"make readiness-snapshot PROFILE={selected_profile} && "
-                "make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                "make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                f"make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE={selected_profile} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
-            ),
+            "command": frame.iloc[2]["Copy Command"],
         },
     ]
 
@@ -18523,7 +18634,14 @@ def data_health_peer_unlock_frame(
         .str.strip()
         .ne("")
     )
-    unlock_rows = frame.loc[missing_mapping | peer_not_ready | missing_peer_inputs].copy()
+    frame["_needs_mapping"] = missing_mapping
+    frame["ticker"] = peer_command_symbols(frame)
+    excluded = frame.get("asset_type", pd.Series("", index=frame.index)).astype(str).str.lower().isin(
+        {"etf", "index", "index_proxy", "fund"}
+    ) | frame.get("peer_blocker_type", pd.Series("", index=frame.index)).eq("excluded_asset_type")
+    unlock_rows = frame.loc[
+        (missing_mapping | peer_not_ready | missing_peer_inputs) & frame["ticker"].ne("") & ~excluded
+    ].copy()
     if unlock_rows.empty:
         return pd.DataFrame(columns=columns)
     peer_schema_guide = "ticker, peer_ticker, peer_group, sector, industry, peer_role, relationship_rationale, comparability_basis, valuation_anchor_eligible, source, as_of_date"
@@ -18553,14 +18671,14 @@ def data_health_peer_unlock_frame(
         unlock_rows = unlock_rows.sort_values(["_active_rank", "_dcf_rank", "ticker"], kind="stable")
 
     rows: list[dict[str, object]] = []
+    make = peer_make_prefix()
+    target = peer_import_target()
     for _, row in unlock_rows.head(limit).iterrows():
         ticker = format_missing(row.get("ticker"), "TICKER").upper()
         requirement = _plain_missing_input_list(
             first_meaningful_text(row.get("missing_required_for_peer_relative"), row.get("recommended_action"), fallback="source-backed peer mappings")
         )
-        command = format_missing(row.get("focus_command"), f"make focus-peers TICKER={ticker}")
-        if not command.startswith("make focus-peers"):
-            command = f"make focus-peers TICKER={ticker}"
+        command = f"{make} focus-peers TICKER={ticker}"
         priority = format_missing(row.get("priority"), "not ranked")
         active_scope = str(row.get("in_active_universe", "")).strip().lower() in {"true", "1", "yes", "y"} or "active" in str(row.get("workflow_scope", "")).lower()
         scope = format_missing(row.get("workflow_scope"), "active universe" if active_scope else "master universe").replace("_", " ")
@@ -18575,13 +18693,21 @@ def data_health_peer_unlock_frame(
         )
         trend_state = format_missing(row.get("peer_trend_status"), "peer trend blocked until source-backed mappings and peer price history are ready").replace("_", " ")
         valuation_state = format_missing(row.get("peer_valuation_status"), "peer valuation blocked until source-backed peer mappings and valuation inputs pass").replace("_", " ")
-        input_path = format_missing(row.get("next_input_file"), "data/imports/peers.csv with source-backed peer mappings")
-        if input_path == "data/imports/peers.csv":
-            input_path = "data/imports/peers.csv with source-backed peer mappings"
-        validation_path = format_missing(
-            row.get("validation_sequence"),
-            f"make readiness-snapshot PROFILE={_active_data_profile_name()} -> make templates -> fill data/imports/peers.csv -> {scoped_import_sequence()} -> make reviewed-batch-compare PROFILE={_active_data_profile_name()} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> -> make peer-mapping-queue TOP_N=25",
-        )
+        if row["_needs_mapping"]:
+            input_path = f"{target} with source-backed peer mappings"
+            validation_path = (
+                f"{make} readiness-snapshot PROFILE={_active_data_profile_name()} -> {make} templates -> "
+                f"fill {target} -> {peer_validation_sequence(ticker)}"
+            )
+            safe_sequence = (
+                f"1. Inspect `{command}`. 2. Run `{make} templates`, then add source-backed peer rows in `{target}`. "
+                f"Schema guide: {peer_schema_guide}. "
+                f"3. Run `{peer_preview_command(ticker)}`. Check the preview and rejected rows before applying."
+            )
+        else:
+            input_path = format_missing(row.get("next_input_file"), "Review missing peer metrics")
+            validation_path = format_missing(row.get("validation_sequence"), command)
+            safe_sequence = f"Inspect `{command}` and review the missing inputs for each mapped peer."
         can_review = (
             "Peer trend context may be reviewed from mapped peer price history; peer valuation stays locked until trusted valuation inputs pass."
             if "possible" in trend_state or ("ready" in trend_state and "blocked" not in trend_state)
@@ -18601,12 +18727,7 @@ def data_health_peer_unlock_frame(
                 "Trusted Input Path": input_path,
                 "What This Unlocks": "Source-backed peer mappings can unlock peer trend context first and peer valuation only after peer valuation inputs also pass.",
                 "No-Conclusion Boundary": "Do not show peer-relative valuation, peer premium/discount, or peer DCF comparison until trusted peer inputs pass readiness.",
-                "Next Safe Sequence": (
-                    f"1. Inspect `{command}`. 2. Run `make templates`, then add source-backed peer rows in `data/imports/peers.csv`. "
-                    f"Schema guide: {peer_schema_guide}. "
-                    "3. Run `make imports-validate`, `make imports-preview`, and `make imports-apply`. "
-                    "4. Run the profile-bound in-memory comparison and `make peer-mapping-queue TOP_N=25` before reading peer valuation."
-                ),
+                "Next Safe Sequence": safe_sequence,
                 "Readiness Proof": f"Run `make readiness-snapshot PROFILE={_active_data_profile_name()}` before reviewed validate/preview/apply, then `make reviewed-batch-compare PROFILE={_active_data_profile_name()} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd>` and `make peer-mapping-queue TOP_N=25` before reading peer-relative valuation.",
                 "Copy-Only Command": command,
                 "Validation Path": validation_path,
@@ -18643,7 +18764,11 @@ def data_health_peer_unlock_cards(peer_unlock_frame: pd.DataFrame | None) -> lis
     proof = format_missing(first.get("Readiness Proof"), f"Run make readiness-snapshot PROFILE={selected_profile} before reviewed validate/preview/apply, then make reviewed-batch-compare PROFILE={selected_profile} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> and make peer-mapping-queue TOP_N=25 before reading peer-relative valuation.")
     sequence_summary = validation_sequence_summary(sequence)
     validation_summary = validation_sequence_summary(first.get("Validation Path"))
-    command = format_missing(first.get("Copy-Only Command"), f"make focus-peers TICKER={ticker}")
+    symbol = peer_command_symbol(first.get("Ticker"))
+    command = f"{peer_make_prefix()} focus-peers TICKER={symbol}" if symbol else ""
+    mapping_target = "peers.csv" in str(first.get("Trusted Input Path", ""))
+    input_title = (f"{peer_import_target()} with source-backed peer mappings" if mapping_target
+                   else format_missing(first.get("Trusted Input Path"), "Review missing peer inputs"))
     peer_schema_guide = "ticker, peer_ticker, peer_group, sector, industry, peer_role, relationship_rationale, comparability_basis, valuation_anchor_eligible, source, as_of_date"
     return [
         {
@@ -18666,19 +18791,14 @@ def data_health_peer_unlock_cards(peer_unlock_frame: pd.DataFrame | None) -> lis
         },
         {
             "kicker": "TRUSTED PEER PATH",
-            "title": format_missing(first.get("Trusted Input Path"), "data/imports/peers.csv"),
+            "title": input_title,
             "body": (
                 f"Schema guide: {peer_schema_guide}. Next proof: {sequence_summary} "
                 f"Validation proof: {validation_summary} "
                 f"Readiness proof: {proof}"
             ),
             "badges": ["validate", "preview before apply", "proof before valuation"],
-            "command": (
-                f"make readiness-snapshot PROFILE={selected_profile} && make templates && "
-                "make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                "make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                f"make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE={selected_profile} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
-            ),
+            "command": peer_preview_command(symbol) if mapping_target else command,
         },
     ]
 
@@ -18783,7 +18903,6 @@ def data_health_peer_source_review_cards(packet: PeerMappingSourceReviewPacket |
             }
         ]
 
-    selected_profile = _active_data_profile_name()
     first = packet.rows[0]
     first_completion = peer_mapping_source_review_completion(first, packet.freshness)
     first_import_preview = peer_mapping_import_preview(first, packet.freshness)
@@ -18799,12 +18918,12 @@ def data_health_peer_source_review_cards(packet: PeerMappingSourceReviewPacket |
             "kicker": "PEER SOURCE REVIEW",
             "title": f"{len(packet.rows)} fillable source-proof slot(s)",
             "body": (
-                f"Scope: {tickers}. Use this before editing data/imports/peers.csv. "
+                f"Scope: {tickers}. Use this before editing {first.target_file}. "
                 f"Candidate-only context appears for {len(candidate_rows)} slot(s). "
                 "The packet scaffolds proof fields; it does not infer peer relationships or unlock peer valuation."
             ),
             "badges": ["manual source proof", "candidate context separated", "copy-only"],
-            "command": f"DRY_RUN=1 make peer-mapping-source-review TOP_N={packet.top_n}",
+            "command": f"DRY_RUN=1 {peer_make_prefix()} peer-mapping-source-review TOP_N={packet.top_n}",
         },
         {
             "kicker": "TOP PROOF SLOT",
@@ -18838,7 +18957,7 @@ def data_health_peer_source_review_cards(packet: PeerMappingSourceReviewPacket |
             ),
             "badges": ["copy-only", "duplicate check", "proof scaffold"],
             "command": (
-                "make peer-mapping-writeback-guard TICKER=<ticker> PEER_TICKER=<peer> "
+                f"{peer_make_prefix()} peer-mapping-writeback-guard TICKER=<ticker> PEER_TICKER=<peer> "
                 'PEER_GROUP="<group>" SOURCE="<url>" AS_OF_DATE=<yyyy-mm-dd> '
                 'REVIEWER="<name>" REVIEW_DATE=<yyyy-mm-dd> SOURCE_PROOF_STATUS=reviewed IMPORT_ROW_READY=yes'
             ),
@@ -18850,12 +18969,7 @@ def data_health_peer_source_review_cards(packet: PeerMappingSourceReviewPacket |
                 "After source review, run validate and preview first. Apply only reviewed rows, then rebuild readiness and the peer queue before reading peer-relative context."
             ),
             "badges": ["validate", "preview", "proof after apply"],
-            "command": (
-                f"make readiness-snapshot PROFILE={selected_profile} && "
-                "make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                "make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                f"make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE={selected_profile} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
-            ),
+            "command": first_import_preview.validation_command,
         },
     ]
 
@@ -18911,7 +19025,7 @@ def data_health_peer_proof_batch_planner_frame(
     guard_status = "ready_for_validate_preview" if preview.status == "ready_for_validate_preview" else "blocked"
     proof_record_command = peer_mapping_proof_record_command(first, guard_status)
     tickers = ",".join(packet.tickers[: max(packet.top_n, 1)]) or first.ticker
-    source_packet_command = f"DRY_RUN=1 make peer-mapping-source-review TOP_N={packet.top_n}"
+    source_packet_command = f"DRY_RUN=1 {peer_make_prefix()} peer-mapping-source-review TOP_N={packet.top_n}"
     reviewed_batch_packet = f"DRY_RUN=1 make reviewed-batch PROFILE={_active_data_profile_name()} LANE=peers TICKERS={tickers}"
     latest = data_health_peer_latest_proof_row(batch_proof_frame)
     latest_status = "not_recorded"
@@ -18950,7 +19064,7 @@ def data_health_peer_proof_batch_planner_frame(
                 "Status": preview.status,
                 "Scope": f"{first.ticker} / {first.proposed_peer_ticker or '<peer_ticker>'}",
                 "Copy-Ready Action": (
-                    "make peer-mapping-writeback-guard TICKER=<ticker> PEER_TICKER=<peer> "
+                    f"{peer_make_prefix()} peer-mapping-writeback-guard TICKER=<ticker> PEER_TICKER=<peer> "
                     'PEER_GROUP="<group>" SOURCE="<url>" AS_OF_DATE=<yyyy-mm-dd> '
                     'REVIEWER="<name>" REVIEW_DATE=<yyyy-mm-dd> SOURCE_PROOF_STATUS=reviewed IMPORT_ROW_READY=yes'
                 ),
@@ -18960,11 +19074,7 @@ def data_health_peer_proof_batch_planner_frame(
                 "Step": "5. Validate, preview, and rebuild",
                 "Status": "copy_only_gate",
                 "Scope": first.target_file,
-                "Copy-Ready Action": (
-                    "make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                    "make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                    f"make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE={_active_data_profile_name()} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
-                ),
+                "Copy-Ready Action": preview.validation_command,
                 "Review Boundary": "Apply only reviewed rows after validate, preview, rejected-row review, and an explicit apply decision.",
             },
             {
@@ -19029,6 +19139,12 @@ def data_health_peer_latest_proof_row(batch_proof_frame: pd.DataFrame | None) ->
     return latest_peer_proof_row(batch_proof_frame)
 
 
+def _peer_packet_preview(packet: PeerMappingSourceReviewPacket | None) -> str:
+    if not packet or not packet.rows or packet.freshness.status in {"missing", "stale"}:
+        return ""
+    return peer_mapping_import_preview(packet.rows[0], packet.freshness).validation_command
+
+
 def data_health_peer_proof_loop_outcome_frame(
     packet: PeerMappingSourceReviewPacket | None,
     batch_proof_frame: pd.DataFrame | None,
@@ -19061,7 +19177,7 @@ def data_health_peer_proof_loop_outcome_frame(
         proof_record_detail = "Do not record peer proof from stale readiness artifacts."
         proof_record_command = snapshot_command
     elif not packet.rows:
-        source_action = f"DRY_RUN=1 make peer-mapping-source-review TOP_N={packet.top_n}"
+        source_action = f"DRY_RUN=1 {peer_make_prefix()} peer-mapping-source-review TOP_N={packet.top_n}"
         source_status = "no_source_rows"
         source_detail = "No missing peer-mapping rows are visible in the current peer readiness report."
         guard_status = "not_applicable"
@@ -19069,7 +19185,7 @@ def data_health_peer_proof_loop_outcome_frame(
         proof_record_status = "not_applicable"
         proof_record_detail = "No peer proof-record row is available without a reviewed peer source row."
     else:
-        source_action = f"DRY_RUN=1 make peer-mapping-source-review TOP_N={packet.top_n}"
+        source_action = f"DRY_RUN=1 {peer_make_prefix()} peer-mapping-source-review TOP_N={packet.top_n}"
         completion_counts: dict[str, int] = {}
         preview_counts: dict[str, int] = {}
         for row in packet.rows:
@@ -19077,7 +19193,7 @@ def data_health_peer_proof_loop_outcome_frame(
             preview = peer_mapping_import_preview(row, packet.freshness)
             completion_counts[completion.status] = completion_counts.get(completion.status, 0) + 1
             preview_counts[preview.status] = preview_counts.get(preview.status, 0) + 1
-        source_status = "ready_for_validate_preview" if set(completion_counts) == {"ready_for_validate_preview"} else "needs_field_fills"
+        source_status = "ready_for_validate_preview" if set(preview_counts) == {"ready_for_validate_preview"} else "needs_field_fills"
         source_detail = ", ".join(f"{status}: {count}" for status, count in completion_counts.items())
         first = packet.rows[0]
         first_completion = peer_mapping_source_review_completion(first, packet.freshness)
@@ -19151,12 +19267,7 @@ def data_health_peer_proof_loop_outcome_frame(
                 "Proof Loop Step": "Validate / preview / rebuild",
                 "Status": "copy_only_gate",
                 "Detail": "Validate and preview reviewed peer rows, apply only after review, then rebuild readiness and peer queue before peer-relative context changes.",
-                "Next Safe Action": (
-                    "make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                    "make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                    "make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                    f"make reviewed-batch-compare PROFILE={profile} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
-                ),
+                "Next Safe Action": _peer_packet_preview(packet),
             },
             {
                 "Proof Loop Step": "Proof-record scaffold",
@@ -19261,22 +19372,16 @@ def data_health_peer_proof_completion_checklist_frame(
         )
 
     proof_loop = data_health_peer_proof_loop_outcome_frame(packet, batch_proof_frame)
-    source_frame = data_health_peer_source_review_frame(packet)
     freshness_status = format_missing(packet.freshness.status, "unknown")
     freshness_need = packet.freshness.message if freshness_status not in {"current", "fresh"} else "freshness current"
-    source_status = "no_source_rows"
+    # Intake summarizes every row. The ten-row display limit must never change the decision.
+    source_status = proof_loop.iloc[0]["Status"]
     source_need = "No peer source-review rows are loaded."
-    if not source_frame.empty:
-        statuses = source_frame["Completion Status"].fillna("").astype(str).value_counts()
-        source_status = "ready_for_validate_preview" if set(statuses.index) == {"ready for validate preview"} else "needs_field_fills"
-        missing_fields = sorted(
-            {
-                field.strip()
-                for value in source_frame["Missing Fields"].fillna("").astype(str).tolist()
-                for field in value.split(",")
-                if field.strip() and field.strip().lower() != "none"
-            }
-        )
+    if packet.rows:
+        missing_fields = sorted({
+            field for row in packet.rows
+            for field in peer_mapping_source_review_completion(row, packet.freshness).missing_fields
+        })
         source_need = "reviewed peer source fields complete" if not missing_fields else ", ".join(missing_fields)
 
     def _proof_row(step: str, field: str, fallback: str) -> str:
@@ -19295,7 +19400,7 @@ def data_health_peer_proof_completion_checklist_frame(
     proof_command = _proof_row("Proof-record scaffold", "Next Safe Action", "DRY_RUN=1 make reviewed-batch-proof-record ...")
     ledger_status = _proof_row("Latest peer ledger outcome", "Status", "not_recorded")
     ledger_need = _proof_row("Latest peer ledger outcome", "Detail", "No peer reviewed batch proof row recorded yet.")
-    packet_command = f"DRY_RUN=1 make peer-mapping-source-review TOP_N={packet.top_n}"
+    packet_command = f"DRY_RUN=1 {peer_make_prefix()} peer-mapping-source-review TOP_N={packet.top_n}"
     tickers = ", ".join(packet.tickers[:10]) if packet.tickers else "<reviewed_tickers>"
     return pd.DataFrame(
         [
@@ -19328,11 +19433,7 @@ def data_health_peer_proof_completion_checklist_frame(
                 "Checklist Item": "4. Validate, preview, and rebuild peer proof",
                 "Status": "copy_only_gate",
                 "Need Before Proceeding": "Validate and preview reviewed peer rows, apply only after review, rebuild readiness, then rerun the peer queue.",
-                "Next Safest Action": (
-                    "make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                    "make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && "
-                    f"make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE={_active_data_profile_name()} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
-                ),
+                "Next Safest Action": _peer_packet_preview(packet),
                 "Stop Rule": "Stop if validate, preview, apply decision, or rebuilt readiness proof is missing.",
             },
             {
@@ -19818,7 +19919,7 @@ def build_peer_mapping_studio_frame(
     frame = peer_readiness_frame.copy()
     if "ticker" not in frame.columns:
         return pd.DataFrame()
-    frame["ticker"] = frame["ticker"].astype(str).str.upper().str.strip()
+    frame["ticker"] = frame["ticker"].fillna("").astype(str).str.upper().str.strip()
 
     if ticker_readiness_frame is not None and not ticker_readiness_frame.empty and "ticker" in ticker_readiness_frame.columns:
         readiness_columns = [
@@ -19866,23 +19967,16 @@ def build_peer_mapping_studio_frame(
         unlock["ticker"] = unlock["ticker"].astype(str).str.upper().str.strip()
         frame = frame.merge(unlock, on="ticker", how="left", suffixes=("", "_unlock"))
 
-    peer_ready = bool_series(frame, "peer_ready")
-    dcf_ready = bool_series(frame, "dcf_ready")
-    blocker = frame.get("peer_blocker_type", pd.Series("", index=frame.index)).fillna("").astype(str)
-
     if active_universe_only:
         frame = frame.loc[bool_series(frame, "in_active_universe")].copy()
-        peer_ready = bool_series(frame, "peer_ready")
-        dcf_ready = bool_series(frame, "dcf_ready")
-        blocker = frame.get("peer_blocker_type", pd.Series("", index=frame.index)).fillna("").astype(str)
     if dcf_ready_only:
-        frame = frame.loc[dcf_ready].copy()
-        peer_ready = bool_series(frame, "peer_ready")
-        dcf_ready = bool_series(frame, "dcf_ready")
-        blocker = frame.get("peer_blocker_type", pd.Series("", index=frame.index)).fillna("").astype(str)
+        frame = frame.loc[bool_series(frame, "dcf_ready")].copy()
 
+    dcf_ready = bool_series(frame, "dcf_ready")
+    blocker = frame.get("peer_blocker_type", pd.Series("", index=frame.index)).fillna("").astype(str)
+    held = peer_valuation_blocked_mask(frame)
     if filter_mode == "DCF-ready but peer-blocked":
-        frame = frame.loc[dcf_ready & ~peer_ready].copy()
+        frame = frame.loc[dcf_ready & held].copy()
     elif filter_mode == "Missing peer mapping":
         frame = frame.loc[blocker.eq("missing_peer_mapping")].copy()
     elif filter_mode == "Peer price missing":
@@ -19890,11 +19984,11 @@ def build_peer_mapping_studio_frame(
     elif filter_mode == "Peer fundamentals missing":
         frame = frame.loc[blocker.eq("peer_fundamentals_missing")].copy()
     elif filter_mode == "Peer valuation blocked":
-        frame = frame.loc[blocker.eq("peer_valuation_blocked")].copy()
+        frame = frame.loc[held & blocker.isin({"peer_valuation_blocked", "peer_comparability_unreviewed"})].copy()
     elif filter_mode == "Peer trend comparison ready":
-        frame = frame.loc[bool_series(frame, "peer_trend_comparison_ready")].copy()
+        frame = frame.loc[peer_trend_ready_mask(frame)].copy()
     elif filter_mode == "All peer-blocked":
-        frame = frame.loc[~peer_ready].copy()
+        frame = frame.loc[held].copy()
 
     if ticker_search.strip():
         search_columns = [
@@ -19948,34 +20042,53 @@ def build_peer_mapping_studio_frame(
         frame["workflow_group"].fillna("").astype(str).str.strip().eq("") & price_ready & missing_mapping & ~peer_ready,
         "workflow_group",
     ] = "price_ready_peer_mapping"
-    fallback_fields = {
+    # Worklists may predate profile isolation. Rebuild the current mapping actions
+    # from the selected profile and symbol, even when the saved row looks complete.
+    make = peer_make_prefix()
+    symbols = peer_command_symbols(frame)
+    mapping = missing_mapping & peer_valuation_blocked_mask(frame) & symbols.ne("")
+    mapping_fields = {
         "unlock_stage": "add_source_backed_peer_mappings",
         "next_action_summary": "Add at least two trusted, source-backed peer rows; fallback sector/industry context is not trusted peer data.",
         "peer_trend_status": "peer_trend_blocked",
         "peer_valuation_status": "peer_valuation_blocked",
-        "next_input_file": "data/imports/peers.csv",
-        "validation_sequence": f"make templates -> fill source-backed peers -> {scoped_import_sequence()}",
-        "example_command": "make peer-mapping-queue TOP_N=25",
-        "copy_only_note": "Copy commands only; review import file rows before applying local CSV changes.",
+        "next_input_file": peer_import_target(),
+        "example_command": f"{make} peer-mapping-queue TOP_N=25",
+        "copy_only_note": "Copy commands only. Review the peer import rows before applying changes.",
     }
-    fallback_mask = missing_mapping & ~peer_ready
-    for column, fallback in fallback_fields.items():
+    for column in (*mapping_fields, "next_action", "focus_command", "validation_sequence"):
         if column not in frame.columns:
             frame[column] = ""
-        empty = frame[column].fillna("").astype(str).str.strip().eq("")
-        frame.loc[fallback_mask & empty, column] = fallback
-    if "next_action" not in frame.columns:
-        frame["next_action"] = ""
-    peer_action = frame["next_action_summary"].fillna("").astype(str).str.strip()
-    frame.loc[fallback_mask & peer_action.ne(""), "next_action"] = peer_action.loc[fallback_mask & peer_action.ne("")]
-    if "focus_command" not in frame.columns:
-        frame["focus_command"] = ""
-    empty_focus = frame["focus_command"].fillna("").astype(str).str.strip().eq("")
-    frame.loc[fallback_mask & empty_focus, "focus_command"] = frame.loc[fallback_mask & empty_focus, "ticker"].apply(
-        lambda ticker: f"make focus-peers TICKER={ticker}"
-    )
+    if mapping.any():
+        for column, value in mapping_fields.items():
+            frame.loc[mapping, column] = value
+        frame.loc[mapping, "next_action"] = mapping_fields["next_action_summary"]
+        frame.loc[mapping, "focus_command"] = f"{make} focus-peers TICKER=" + symbols.loc[mapping]
+        frame.loc[mapping, "validation_sequence"] = (
+            f"{make} templates -> fill source-backed peers -> " + symbols.loc[mapping].map(peer_validation_sequence)
+        )
+    # Current source-review holds supersede commands saved in older worklists.
+    review = blocker.eq("peer_comparability_unreviewed") & peer_valuation_blocked_mask(frame)
+    if review.any():
+        frame.loc[review, "workflow_group"] = "peer_valuation_unlock"
+        frame.loc[review, "unlock_stage"] = "review_peer_comparability"
+        frame.loc[review, "peer_trend_status"] = "peer_trend_blocked"
+        frame.loc[review & peer_trend_ready_mask(frame), "peer_trend_status"] = "peer_trend_possible"
+        frame.loc[review, "peer_valuation_status"] = "peer_comparability_unreviewed"
+        frame.loc[review, "next_action_summary"] = "Review the source, role and economic comparability of each mapped peer."
+        frame.loc[review, "next_action"] = frame.loc[review, "next_action_summary"]
+        frame.loc[review, "focus_command"] = peer_source_review_commands(frame.loc[review])
+        frame.loc[review, "example_command"] = frame.loc[review, "focus_command"]
+        frame.loc[review, "next_input_file"] = peer_import_target()
+        frame.loc[review, "validation_sequence"] = "Review peer evidence before validating and previewing any changes."
+        frame.loc[review, "copy_only_note"] = "Preview only. Valuation stays blocked pending review."
     asset_type = frame.get("asset_type", pd.Series("", index=frame.index)).fillna("").astype(str).str.lower()
-    monitor_proxy = asset_type.isin({"etf", "index_proxy", "fund"}) | asset_type.str.contains("etf|index|fund", na=False)
+    mapping_status = frame.get("mapping_status", pd.Series("", index=frame.index)).fillna("").astype(str).str.lower()
+    monitor_proxy = (
+        asset_type.str.contains("etf|index|fund", na=False)
+        | blocker.eq("excluded_asset_type")
+        | mapping_status.eq("excluded")
+    )
     if monitor_proxy.any():
         frame.loc[monitor_proxy, "workflow_group"] = "monitor_proxy_context"
         frame.loc[monitor_proxy, "next_action_summary"] = (
@@ -19983,14 +20096,22 @@ def build_peer_mapping_studio_frame(
         )
         frame.loc[monitor_proxy, "next_action"] = frame.loc[monitor_proxy, "next_action_summary"]
         frame.loc[monitor_proxy, "peer_valuation_status"] = "operating_company_dcf_excluded"
-        frame.loc[monitor_proxy, "next_input_file"] = frame.loc[monitor_proxy, "ticker"].apply(
-            lambda ticker: f"outputs/stock_reports/{str(ticker).strip().lower()}.md"
+        frame.loc[monitor_proxy, "example_command"] = ""
+        profile = resolve_data_profile(project_root=BASE_DIR)
+        reports = (profile.outputs_dir / "stock_reports").relative_to(BASE_DIR).as_posix()
+        frame.loc[monitor_proxy, "next_input_file"] = reports + "/" + symbols.loc[monitor_proxy].str.lower() + ".md"
+        frame.loc[monitor_proxy, "focus_command"] = f"{make} stock-report-md TICKER=" + symbols.loc[monitor_proxy]
+        frame.loc[monitor_proxy, "validation_sequence"] = (
+            frame.loc[monitor_proxy, "focus_command"] + " -> review source readiness and DCF exclusion"
         )
-        frame.loc[monitor_proxy, "validation_sequence"] = frame.loc[monitor_proxy, "ticker"].apply(
-            lambda ticker: f"{stock_report_md_command(ticker)} -> review source readiness and DCF exclusion"
-        )
-        frame.loc[monitor_proxy, "focus_command"] = frame.loc[monitor_proxy, "ticker"].apply(stock_report_md_command)
-        frame.loc[monitor_proxy, "copy_only_note"] = "Copy command only; monitor context is not peer valuation."
+        frame.loc[monitor_proxy, "copy_only_note"] = "Copy command only. Monitor context is separate from peer valuation."
+    invalid = symbols.eq("")
+    if invalid.any():
+        frame.loc[invalid, ["next_input_file", "example_command", "focus_command", "validation_sequence"]] = ""
+        frame.loc[invalid, ["next_action_summary", "next_action"]] = "Verify the ticker before continuing."
+    if "next_peer_action" in frame:
+        updated = mapping | review | monitor_proxy | invalid
+        frame.loc[updated, "next_peer_action"] = frame.loc[updated, "next_action"]
     if "ticker" in frame.columns:
         frame = frame.sort_values(["priority", "workflow_scope_rank", "workflow_group", "ticker"], kind="stable").copy()
     frame = frame.drop(columns=["workflow_scope_rank"], errors="ignore")
@@ -21107,7 +21228,7 @@ def active_evaluation_validation_sequence(row: pd.Series) -> str:
     ticker = format_missing(row.get("ticker"), "TICKER").upper()
     lane = active_evaluation_lane(row).lower()
     if "peer" in lane and "monitor etf" not in lane:
-        return f"make focus-peers TICKER={ticker} -> make templates -> fill data/imports/peers.csv with source-backed rows -> {scoped_import_sequence(ticker)}"
+        return _peer_mapping_path(ticker)
     if "fundamentals" in lane or "dcf" in lane:
         return f"make focus-fundamentals TICKER={ticker} -> prepare trusted fundamentals import file rows -> {scoped_import_sequence(ticker)}"
     if "price" in lane:
@@ -22746,7 +22867,7 @@ def single_stock_readiness_snapshot(
         "candidate_states": peer_row.get("candidate_states", ""),
         "ready_peer_count": peer_row.get("ready_peer_count", ""),
         "peer_trend_comparison_ready": peer_row.get("peer_trend_comparison_ready", ""),
-        "peer_valuation_comparison_ready": peer_row.get("peer_valuation_comparison_ready", ""),
+        "peer_valuation_comparison_ready": bool(bool_series(pd.DataFrame([peer_row]), "peer_valuation_comparison_ready").any()),
         "peer_dcf_comparison_ready": peer_row.get("peer_dcf_comparison_ready", ""),
         "sample_peers": peer_row.get("sample_peers", ""),
         "candidate_sample_peers": peer_row.get("candidate_sample_peers", ""),
@@ -25146,6 +25267,31 @@ def data_health_selected_lane_answer_cards(
         else {}
     )
     saved_summary = dict(saved_readiness_summary or {})
+    if selected_lane_key == "prices" and "_price_recency" in saved_summary:
+        prices = _research_price_lane(saved_summary)
+        return [
+            {
+                "kicker": "TRACKED TICKERS",
+                "title": prices["ready_coverage"],
+                "body": prices["one_clear_answer"],
+                "badges": [prices["state"]],
+            },
+            {
+                "kicker": "PRICE COVERAGE",
+                "title": "What needs review",
+                "body": prices["why_blocked_or_limited"],
+                "badges": [saved_readiness_display_label(readiness_freshness.status)],
+            },
+            {
+                "kicker": "NEXT STEP",
+                "title": "Check one ticker",
+                "body": (
+                    "Check the close date in Company Workbench. For a dated price export, validate and preview "
+                    "only that ticker before updating the local file."
+                ),
+                "badges": ["read-only"],
+            },
+        ]
     saved_count_evidence_value = saved_summary.get("_count_evidence_keys")
     saved_count_evidence = (
         {str(key) for key in saved_count_evidence_value}
@@ -30620,17 +30766,15 @@ def discover_saved_company_browse_frame(
 
 def discover_primary_answer_html(
     saved_company_count: int,
-    strict_eligible_count: int,
     *,
     research_boundary: str | None = None,
     task_detail: bool = False,
 ) -> str:
-    """Keep saved access, strict eligibility, and the boundary in one short strip."""
+    """Show the saved research cohort population and its scope."""
 
     saved_count = max(int(saved_company_count), 0)
-    eligible_count = max(int(strict_eligible_count), 0)
     boundary = str(research_boundary or "").strip()
-    saved_noun = "saved company" if saved_count == 1 else "saved companies"
+    company_noun = "company" if saved_count == 1 else "companies"
     scope_detail = (
         "<details class='research-discover-scope-detail'>"
         "<summary>Scope and limits</summary>"
@@ -30641,10 +30785,9 @@ def discover_primary_answer_html(
     )
     rendered = (
         "<section class='research-discover-scope' data-sr-region='primary-answer' "
-        "aria-label='Saved company scope'>"
+        "aria-label='Research cohort scope'>"
         "<div class='research-discover-scope-counts'>"
-        f"<strong>{saved_count:,} {saved_noun}</strong>"
-        f"<span>{eligible_count:,} strict-screen eligible</span>"
+        f"<strong>{saved_count:,} {company_noun} in research cohort</strong>"
         "</div>"
         "<p class='sr-stop-rule research-workspace-boundary' data-sr-region='stop-rule'>"
         "Research-only · Saved evidence paths are not a ranking or recommendation.</p>"
@@ -31290,8 +31433,7 @@ def discover_browse_result_summary_html(
 ) -> str:
     return (
         "<div id='saved-company-browser' class='public-selector-result-summary research-discover-summary'>"
-        f"<strong>{filtered_count:,}</strong> of {total_count:,} saved companies "
-        "match the current search and filters."
+        f"<strong>{filtered_count:,}</strong> of {total_count:,} match the search and filters."
         "</div>"
     )
 
@@ -31306,44 +31448,72 @@ def discover_saved_browser_jump_html() -> str:
     )
 
 
-def render_online_company_search(*, saved_tickers: Iterable[str] = ()) -> None:
+def _open_online_company_from_search(ticker: str, cik: str) -> None:
+    candidate = online_company_candidate_for_route(ticker, st.session_state)
+    if candidate is not None and candidate['cik'] == cik:
+        st.query_params.from_dict(dict(mode='research', page='company-workbench', ticker=ticker, online='1'))
+
+
+def render_online_company_search(
+    *, saved_tickers: Iterable[str] | Callable[[], Iterable[str]] = (), discover_results=None,
+) -> None:
     """Reuse one explicit online search entry across company research routes."""
+    from src.online_research_tools_ui import sec_request_identification
+    from src.online_company_search import online_company_result_routes
+    from src.research_task_layout import SEARCH_STYLE
+
+    heading = (
+        "<section data-sr-region='primary-answer' aria-label='Company search'>"
+        "<h2>Find a company</h2></section>"
+    )
+    if discover_results is not None:
+        from src.personal_terminal_discover import DISCOVER_SEARCH_INTRO_HTML
+
+        heading = DISCOVER_SEARCH_INTRO_HTML
     with st.container(key="research-company-search"):
-        st.markdown(
-            "<section data-sr-region='primary-answer' aria-label='Company search'>"
-            "<h2>Find a company</h2></section>",
-            unsafe_allow_html=True,
-        )
-        from src.online_research_tools_ui import sec_request_identification
-        if not os.getenv('SEC_USER_AGENT'):
-            with st.expander('SEC access',expanded=False):
-                sec_request_identification(st,show_input=True)
+        st.markdown(SEARCH_STYLE + heading, unsafe_allow_html=True)
+        result = st.session_state.get(ONLINE_COMPANY_SESSION_KEY)
+        previous_query = result.get("query", "") if isinstance(result, dict) else ""
         with st.form("online-company-search-form", border=False):
             query = st.text_input(
-                "Company name or ticker", placeholder="e.g. AMD or Duke Energy",
+                "Company name or ticker", value=previous_query, placeholder="e.g. AMD or Duke Energy",
                 key="online-company-query",
             ).strip()
             requested = st.form_submit_button("Search company", type="primary")
-        if requested:
-            st.session_state[ONLINE_COMPANY_SESSION_KEY] = search_sec_company_candidates(
-                query, user_agent=sec_request_identification(st),
-            )
-        result = st.session_state.get(ONLINE_COMPANY_SESSION_KEY)
-        if result is not None:
-            st.markdown(online_company_results_html(result, saved_tickers=set(saved_tickers)),
-                        unsafe_allow_html=True)
         st.markdown(
             "<p class='company-scope-note' data-sr-region='stop-rule'>"
-            "Research-only · SEC directory matches. Listing identity, financials and prices are checked separately.</p>",
+            "Research-only · Searches the SEC company directory.</p>",
             unsafe_allow_html=True,
         )
+        if not os.getenv('SEC_USER_AGENT'):
+            with st.expander('SEC access', expanded=not bool(sec_request_identification(st))):
+                sec_request_identification(st, show_input=True)
+        if requested:
+            result = search_sec_company_candidates(
+                query, user_agent=sec_request_identification(st),
+            )
+            st.session_state[ONLINE_COMPANY_SESSION_KEY] = result
+        if result is not None:
+            available = saved_tickers() if callable(saved_tickers) else saved_tickers
+            destination = discover_results if discover_results is not None else st
+            destination.markdown(online_company_results_html(result, saved_tickers=available), unsafe_allow_html=True)
+            routes = online_company_result_routes(result)
+            if routes:
+                destination.html(RESEARCH_MONITOR_NAVIGATION_BRIDGE, unsafe_allow_javascript=True)
+                for (ticker, cik), widget_key in routes.items():
+                    destination.button(f'Open {ticker} company evidence', key=widget_key,
+                                       on_click=_open_online_company_from_search, args=(ticker, cik))
 
 
 def render_online_coverage_study() -> None:
     """Show dated studies and run coverage checks on explicit request."""
-    from src.online_peer_coverage_ui import render_peer_coverage
-    from src.venue_coverage_summary import venue_coverage_summary_html
-    with st.expander("Coverage studies", expanded=False):
+    with st.expander("Coverage studies", key="discover-coverage-studies", on_change="rerun") as studies:
+        if not studies.open:
+            return
+        from src.online_peer_coverage_ui import render_peer_coverage
+        from src.online_research_tools_ui import sec_request_identification
+        from src.venue_coverage_summary import venue_coverage_summary_html
+        sec_identification = sec_request_identification(st)
         tabs = st.tabs(("Peer valuation", "U.S. listings", "Security types", "Industry financials", "Self-service"))
         with tabs[0]:
             render_peer_coverage(st, embedded=True)
@@ -31356,11 +31526,10 @@ def render_online_coverage_study() -> None:
                     st.markdown(nasdaq_texas_detail_markdown())
             with st.expander("NYSE Texas listing check", expanded=False):
                 from src.nyse_texas_reconciliation import get_nyse_texas, reconciliation_html
-                from src.online_research_tools_ui import sec_request_identification
                 st.caption("Check five selected securities using SEC filing covers or a registration and exchange certification pair. DIT’s first NYSE Texas trade remains unverified.")
                 requested = st.button("Check NYSE Texas filings", key="nyse-texas-filing-check")
                 with st.spinner("Checking dated SEC filings…"):
-                    audit = get_nyse_texas(st.session_state, refresh=requested, user_agent=sec_request_identification(st))
+                    audit = get_nyse_texas(st.session_state, refresh=requested, user_agent=sec_identification)
                 st.markdown(reconciliation_html(audit), unsafe_allow_html=True)
             with st.expander("Texas Stock Exchange (TXSE) listing check", expanded=False):
                 from src.txse_reconciliation import txse_first_trade_markdown, txse_identity_markdown, txse_review_markdown
@@ -31371,11 +31540,10 @@ def render_online_coverage_study() -> None:
                     st.markdown(txse_identity_markdown())
             with st.expander("LTSE listing check", expanded=False):
                 from src.ltse_reconciliation import get_ltse, ltse_html
-                from src.online_research_tools_ui import sec_request_identification
                 st.caption("Check exact share classes and both filing venues for three LTSE spotlight companies. The full LTSE roster and current status remain unverified.")
                 requested = st.button("Check LTSE filings", key="ltse-filing-check")
                 with st.spinner("Checking dated LTSE listing evidence…"):
-                    audit = get_ltse(st.session_state, refresh=requested, user_agent=sec_request_identification(st))
+                    audit = get_ltse(st.session_state, refresh=requested, user_agent=sec_identification)
                 st.markdown(ltse_html(audit), unsafe_allow_html=True)
             with st.expander("Green Impact Exchange (GIX) listing check", expanded=False):
                 from src.gix_reconciliation import gix_review_markdown
@@ -31384,25 +31552,34 @@ def render_online_coverage_study() -> None:
             load_requested=st.button("Load U.S. listing inventory",key="online-us-universe-load")
             restore_requested=st.button("Restore saved coverage",key="online-us-universe-restore")
             save_requested=st.button("Save coverage progress",key="online-us-universe-save")
-            checkpoint_action=handle_coverage_checkpoint_action(st.session_state,save_requested=save_requested,restore_requested=restore_requested,new_run_requested=load_requested)
+            prepared_checkpoint = {}
+            if load_requested:
+                # Capture the version before fetching, then adopt it only with a verified replacement.
+                checkpoint_action = handle_coverage_checkpoint_action(prepared_checkpoint, new_run_requested=True)
+            else:
+                checkpoint_action = handle_coverage_checkpoint_action(st.session_state, save_requested=save_requested,
+                                                                     restore_requested=restore_requested)
+            with st.spinner("Loading dated listing inventory…"):
+                universe = get_online_us_universe(st.session_state, user_agent=sec_identification,
+                                                  load_requested=checkpoint_action['status'] == 'run_prepared')
+            if prepared_checkpoint and universe.get('status') == 'inspection_only' and not universe.get('inventory_refresh_error'):
+                st.session_state[SESSION_RECEIPT_KEY] = prepared_checkpoint[SESSION_RECEIPT_KEY]
             if checkpoint_action['status']=="saved":st.caption("Coverage progress saved on this computer; the previous checkpoint is backed up.")
             elif checkpoint_action['status']=="restored":st.caption("Saved coverage restored. Its original source dates still apply.")
             elif checkpoint_action['status']=="unavailable":st.caption("Coverage checkpoint unavailable: "+str(checkpoint_action.get("reason","validation required")).replace("_"," "))
-            with st.spinner("Loading dated listing inventory…"):
-                universe=get_online_us_universe(st.session_state,user_agent=os.getenv("SEC_USER_AGENT"),load_requested=load_requested)
             can_inspect=(universe.get("status")=="inspection_only"
                          and universe["inventory"].get("association_rules_version")==ASSOCIATION_RULES
                          and universe["coverage"]["unprobed_issuer_count"]>0)
             inspect_requested=st.button("Check next 20 issuers",key="online-us-universe-inspect",disabled=not can_inspect)
             if inspect_requested:
                 with st.spinner("Checking the next issuer batch…"):
-                    universe=get_online_us_universe(st.session_state,user_agent=os.getenv("SEC_USER_AGENT"),inspect_requested=True)
+                    universe=get_online_us_universe(st.session_state,user_agent=sec_identification,inspect_requested=True)
             st.markdown(universe_coverage_html(universe),unsafe_allow_html=True)
         with tabs[2]:
             from src.listing_gap_review import listing_gap_review_markdown
 
             requested=st.button("Classify observed listings",key="security-classification-refresh")
-            classified=get_listing_classification(st.session_state,refresh_requested=requested,user_agent=os.getenv("SEC_USER_AGENT"))
+            classified=get_listing_classification(st.session_state,refresh_requested=requested,user_agent=sec_identification)
             observation_scope = LISTING_OBSERVATION_SCOPES[0]
             query = ""
             if classified.get("status") == "inspection_only":
@@ -31417,7 +31594,7 @@ def render_online_coverage_study() -> None:
         with tabs[3]:
             st.markdown("A bounded sample of " + str(len(DEFAULT_SAMPLE)) + " tickers across SEC industries. This is a field-availability study, not a market-wide census; prices are not queried.")
             requested=st.button("Run online coverage sample",key="online-coverage-sample-refresh")
-            result=get_online_coverage_study(st.session_state,refresh_requested=requested,user_agent=os.getenv("SEC_USER_AGENT"))
+            result=get_online_coverage_study(st.session_state,refresh_requested=requested,user_agent=sec_identification)
             st.markdown(coverage_study_html(result),unsafe_allow_html=True)
         with tabs[4]:
             from src.self_service_research_coverage_ui import render_self_service_coverage
@@ -31432,7 +31609,6 @@ def render_stock_selector(
     target_page: str = "single-stock-report",
     allowed_tickers: tuple[str, ...] | None = None,
     research_boundary: str | None = None,
-    strict_eligible_count: int | None = None,
     field_study: BoundedFieldStudy | None = None,
     registered_tickers: tuple[str, ...] | None = None,
     include_online_search: bool = True,
@@ -31478,7 +31654,7 @@ def render_stock_selector(
             allowed_tickers,
         )
 
-    if research_discover:
+    if research_discover and include_online_search:
         saved_tickers: tuple[str, ...] = registered_tickers or ()
         if registered_tickers is None:
             ticker_column = _selector_column(ticker_readiness_frame, "ticker", "Ticker")
@@ -31486,8 +31662,7 @@ def render_stock_selector(
                 saved_tickers = tuple(
                     ticker_readiness_frame[ticker_column].dropna().astype(str).str.upper()
                 )
-        if include_online_search:
-            render_online_company_search(saved_tickers=saved_tickers)
+        render_online_company_search(saved_tickers=saved_tickers)
 
     saved_presets = stock_selector_saved_filter_presets()
     current_filter_values = stock_selector_current_filter_values(saved_presets, st.session_state)
@@ -31504,9 +31679,8 @@ def render_stock_selector(
         st.markdown(
             discover_primary_answer_html(
                 len(selector_frame),
-                0 if strict_eligible_count is None else strict_eligible_count,
                 research_boundary=research_boundary,
-                task_detail=not include_online_search,
+                task_detail=True,
             ),
             unsafe_allow_html=True,
         )
@@ -34375,6 +34549,7 @@ def render_data_health(
     public_mode: bool = True,
     show_public_evidence_return: bool = True,
     workspace_mode: str = PUBLIC_DEMO_MODE,
+    price_recency: Mapping[str, object] | None = None,
 ) -> None:
     if provider is None:
         if public_mode:
@@ -34479,6 +34654,8 @@ def render_data_health(
     public_readiness_freshness = public_freshness_status(readiness_freshness) if public_mode else readiness_freshness
     if public_mode:
         personal_research_mode = workspace_mode == RESEARCH_MODE
+        if personal_research_mode and price_recency is not None:
+            readiness_summary["_price_recency"] = price_recency
         presentation = data_health_read_only_presentation(workspace_mode)
         evidence_drawer_label = presentation["drawer_label"]
         path_options_label = presentation["path_options_label"]
@@ -34533,6 +34710,13 @@ def render_data_health(
             public_mode=True,
             research_mode=personal_research_mode,
         )
+        if personal_research_mode and (not selected_lane_requested or selected_lane_key == "prices"):
+            render_price_export_review(
+                st, BASE_DIR, workspace_mode=workspace_mode, focus=public_focus_ticker,
+                expanded=selected_lane_requested,
+            )
+        if personal_research_mode and (not selected_lane_requested or selected_lane_key == "peers"):
+            render_saved_peer_reviews(st, BASE_DIR, peer_readiness_frame, focus=public_focus_ticker, operator=False)
         render_signal_cards([nowcast_data_health_card(None, ticker=public_focus_ticker or "Selected ticker")], show_commands=False, variant="queue")
         st.markdown(advanced_detail_marker_html().value, unsafe_allow_html=True)
         if public_mode and project_status_payload is None:
@@ -35612,6 +35796,7 @@ def render_data_health(
                 st.dataframe(clean_display_frame(pilot_preview), width="stretch", hide_index=True)
     elif selected_lane == "Peers":
         render_data_health_peer_operator_console(readiness_summary, peer_v2_frame, lane_board)
+        render_saved_peer_reviews(st, BASE_DIR, peer_readiness_frame, focus=public_focus_ticker, operator=True)
         peer_source_review_packet = build_peer_mapping_source_review_packet(BASE_DIR, top_n=10)
         with st.expander("Peer evidence drawer", expanded=False):
             render_section_header("Peer Evidence Answer", "One peer lane answer before source-review intake, proof planners, closeout, or peer matrix details.")
@@ -37064,6 +37249,8 @@ def render_universe_manager(universe_summary: dict[str, Any]) -> None:
 
 
 def render_research_workspace_styles() -> None:
+    from src.personal_terminal import PERSONAL_TERMINAL_STYLE
+
     st.markdown(
         """
         <style>
@@ -37792,6 +37979,7 @@ def render_research_workspace_styles() -> None:
         """,
         unsafe_allow_html=True,
     )
+    st.markdown(PERSONAL_TERMINAL_STYLE, unsafe_allow_html=True)
     st.markdown(
         render_stylesheet(research_accessibility_media_preferences_css()),
         unsafe_allow_html=True,
@@ -37836,6 +38024,44 @@ def render_research_workspace_header(
         )
 
 
+def render_research_resume(profile_key: str) -> None:
+    from src.online_research_context_store import list_research_context_scopes
+    from src.research_task_layout import saved_research_cards_html
+    from src.sec_research_review import review_queue
+
+    st.markdown("<h2 class='research-task-section-title'>Resume research</h2>", unsafe_allow_html=True)
+    try:
+        index = list_research_context_scopes(profile_key, project_root=BASE_DIR)
+    except (ValueError, OSError):
+        index = {"scopes": [], "errors": ["Unavailable"]}
+    if index['errors']:
+        st.caption("Some saved snapshots could not be verified.")
+    resumed = sorted(index['scopes'], key=lambda scope: scope['saved_at'], reverse=True)
+    for scope in resumed[:3]:
+        ticker, cik = scope['ticker'], scope['sec_cik']
+        query = dict(mode='research', page='company-workbench', ticker=ticker, section='notes',
+                     research_cik=cik, research_snapshot=scope['latest_snapshot_id'])
+        st.button(f"Resume {ticker} · CIK {cik}", key=f"research-desk-resume:{profile_key}:{ticker}:{cik}",
+                  on_click=st.query_params.from_dict, args=(query,))
+        st.caption(f"Latest saved snapshot · {scope['saved_at'][:10]} UTC")
+
+    try:
+        saved_queue = review_queue(BASE_DIR, profile_key)
+    except (ValueError, OSError):
+        saved_queue = None
+        st.caption("Saved SEC reviews could not be verified.")
+    if saved_queue and (saved_queue['items'] or saved_queue.get('store_errors')):
+        with st.expander("Saved SEC filing reviews"):
+            st.markdown(saved_research_cards_html(saved_queue), unsafe_allow_html=True)
+    elif not resumed and not index['errors'] and saved_queue is not None:
+        st.caption("Save a snapshot or filing review in Company Workbench to resume it here.")
+    st.markdown(
+        "<p class='research-desk-secondary-actions'>"
+        "<a href='?mode=research&amp;page=monitor' target='_self'>Open Monitor</a></p>",
+        unsafe_allow_html=True,
+    )
+
+
 def render_research_desk(
     state: dict[str, object],
     context: ProfileContext,
@@ -37845,6 +38071,8 @@ def render_research_desk(
     observation_recency: ObservationRecencySet | None = None,
     *, registered_tickers: tuple[str, ...] = (),
 ) -> None:
+    from src.personal_terminal import desk_evidence_dates_html
+
     render_research_workspace_header(
         "Research Desk",
         context,
@@ -37852,41 +38080,23 @@ def render_research_desk(
         compact=True,
         include_boundary=False,
     )
-    render_online_company_search(saved_tickers=registered_tickers)
-    from src.research_task_layout import saved_research_cards_html
-    from src.sec_research_review import review_queue
-    st.markdown("<h2 class='research-task-section-title'>Saved SEC research</h2>", unsafe_allow_html=True)
-    try:
-        saved_queue = review_queue(BASE_DIR, context.profile_key)
-    except (ValueError, OSError):
-        st.info("Saved SEC research is unavailable. You can still search for a company online.")
-    else:
-        st.markdown(saved_research_cards_html(saved_queue), unsafe_allow_html=True)
-    st.markdown(
-        "<p class='research-desk-secondary-actions'>"
-        "<a href='?mode=research&amp;page=discover'>Browse companies</a> · "
-        "<a href='?mode=research&amp;page=monitor'>Review evidence in Monitor</a></p>",
-        unsafe_allow_html=True,
-    )
+    research_column, evidence_column = st.columns((1.65, 1), gap="medium")
+    with research_column:
+        render_online_company_search(saved_tickers=registered_tickers)
+        with st.container(key="terminal-saved-research"):
+            render_research_resume(context.profile_key)
+    profile_prices = observation_recency.profile_price_lane if observation_recency is not None else None
+    with evidence_column:
+        st.markdown(desk_evidence_dates_html(profile_prices), unsafe_allow_html=True)
     brief = build_research_desk_brief(
         weekly_summary,
         change_status=str(state.get("status") or "unavailable"),
         review_items=state.get("queue") or (),
         freshness_state=context.freshness_state,
         freshness_message=context.freshness_message,
-        observation_state=(
-            observation_recency.profile_price_lane.state
-            if observation_recency is not None
-            else None
-        ),
-        observation_message=(
-            _observation_recency_message(observation_recency.profile_price_lane)
-            if observation_recency is not None
-            else ""
-        ),
+        observation_state=profile_prices.state if profile_prices is not None else None,
+        observation_message=_observation_recency_message(profile_prices) if profile_prices is not None else "",
     )
-    if brief.attention_count:
-        st.caption(f"Saved process follow-ups to review: {brief.attention_count}. Open Monitor for the evidence.")
     st.markdown(research_advanced_detail_marker_html(), unsafe_allow_html=True)
     with st.expander("Workspace data details", expanded=False):
         st.markdown(research_desk_brief_html(brief, freshness_state=context.freshness_state)
@@ -37940,65 +38150,11 @@ def _legacy_company_note_paths(context):
         catalysts=directory/'catalyst_evidence.csv',outcomes=directory/'research_outcome_reviews.csv')
 
 
-def render_research_monitor(
-    state: dict[str, object],
-    context: ProfileContext,
-    weekly_summary: WeeklyResearchSummary,
-    cohort: FocusedCohort,
-    observation_recency: ObservationRecencySet | None = None,
-    *,
-    return_ticker: str = "",
-    monitor_origin: MonitorOrigin | None = None,
-) -> None:
-    render_research_workspace_header(
-        "Monitor",
-        context,
-        primary_action="Review unresolved evidence changes; otherwise wait for new source evidence",
-        compact=True,
-        include_boundary=False,
-    )
-    discipline = load_dashboard_research_discipline_rows(
-        context,
-        cohort,
-        state.get("queue") or (),
-    )
-    profile_observation = (
-        observation_recency.profile_price_lane
-        if observation_recency is not None
-        else None
-    )
-    change_frame = research_monitor_frame(state.get("queue") or ())
-    queue = build_monitor_follow_up_queue(
-        weekly_summary,
-        discipline,
-        source_change_count=len(change_frame),
-        readiness_state=context.freshness_state,
-        readiness_message=context.freshness_message,
-        observation_state=(profile_observation.state if profile_observation else "unavailable"),
-        observation_message=(
-            _observation_recency_message(profile_observation)
-            if profile_observation is not None
-            else "Market observation is unavailable."
-        ),
-    )
-    process_state = "follow-up" if queue.has_saved_follow_up else "empty"
-    process_message = ("Saved process follow-ups are listed below." if queue.has_saved_follow_up
-                       else "No saved process follow-up is due.")
-    st.markdown(
-        "<section class='research-monitor-task' data-sr-region='primary-answer' "
-        f"data-monitor-process-state='{process_state}'><p>{process_message}</p></section>"
-        "<p class='company-scope-note' data-sr-region='stop-rule'>"
-        "Research-only · Saved evidence and process follow-ups. This is not a live market alert feed.</p>",
-        unsafe_allow_html=True,
-    )
-    if queue.has_freshness_attention:
-        freshness_note = ("Saved inputs and market observations need a freshness check."
-            if queue.has_readiness_attention and queue.has_observation_attention else
-            "Saved model inputs need a freshness check." if queue.has_readiness_attention else
-            "Market observation dates need a freshness check.")
-        st.markdown("<p class='company-scope-note research-monitor-freshness'>" + freshness_note
-                    + " <a href='?mode=research&amp;page=data-health'>Review data dates</a></p>",
-                    unsafe_allow_html=True)
+def _render_monitor_filing_actions(profile_key: str, return_ticker: str, monitor_origin: MonitorOrigin | None) -> None:
+    from src.personal_research_list_ui import render_filing_inbox
+    from src.personal_terminal_monitor import MONITOR_TERMINAL_STYLE
+
+    st.html(MONITOR_TERMINAL_STYLE)
     if return_ticker:
         return_link = research_monitor_return_link(return_ticker, origin=monitor_origin)
         if monitor_origin is not None:
@@ -38016,27 +38172,124 @@ def render_research_monitor(
             f"{str(return_ticker).strip().upper()} is only the return destination and "
             "does not filter these follow-up items."
         )
-    from src.sec_research_review_ui import render_review_monitor
-    render_review_monitor(st, profile_key=context.profile_key, monitor_origin=monitor_origin)
+    render_filing_inbox(st, profile_key, project_root=BASE_DIR)
+
+
+def render_research_monitor(
+    state: dict[str, object],
+    context: ProfileContext,
+    weekly_summary: WeeklyResearchSummary,
+    cohort: FocusedCohort,
+    observation_recency: ObservationRecencySet | None = None,
+    *,
+    review_date=None,
+    return_ticker: str = "",
+    monitor_origin: MonitorOrigin | None = None,
+) -> None:
+    render_research_workspace_header(
+        "Monitor", context, primary_action="Review unresolved evidence changes; otherwise wait for new source evidence",
+        compact=True, include_boundary=False,
+    )
+    _render_monitor_filing_actions(getattr(context, "profile_key", ""), return_ticker, monitor_origin)
+    if observation_recency is None and review_date is not None:
+        observation_recency = load_observation_recency(
+            context.data_dir / "prices.csv", selected_ticker="", as_of=review_date,
+            saved_universe=getattr(context, "profile_key", "") == "local",
+        )
+    _render_monitor_review(state, context, weekly_summary, cohort, observation_recency, monitor_origin)
+
+
+def _render_monitor_review(
+    state: dict[str, object],
+    context: ProfileContext,
+    weekly_summary: WeeklyResearchSummary,
+    cohort: FocusedCohort,
+    observation_recency: ObservationRecencySet | None,
+    monitor_origin: MonitorOrigin | None,
+) -> None:
     from src.company_research_notes_ui import render_company_notes_monitor
-    render_company_notes_monitor(st,profile_key=context.profile_key,monitor_origin=monitor_origin,
-        legacy_paths=_legacy_company_note_paths(context))
     from src.online_research_tools_ui import render_online_research_monitor
-    render_online_research_monitor(st, profile_key=context.profile_key, monitor_origin=monitor_origin)
-    if queue.has_saved_follow_up:
-        st.markdown("<h2 class='research-task-section-title'>Follow-up Queue</h2>", unsafe_allow_html=True)
+    from src.personal_terminal_monitor import EMPTY_FILING_REVIEWS_HTML
+    from src.sec_research_review_ui import render_review_monitor
+
+    discipline = load_dashboard_research_discipline_rows(
+        context,
+        cohort,
+        state.get("queue") or (),
+    )
+    profile_observation = observation_recency.profile_price_lane if observation_recency is not None else None
+    change_frame = research_monitor_frame(state.get("queue") or ())
+    queue = build_monitor_follow_up_queue(
+        weekly_summary,
+        discipline,
+        source_change_count=len(change_frame),
+        readiness_state=context.freshness_state,
+        readiness_message=context.freshness_message,
+        observation_state=(profile_observation.state if profile_observation else "unavailable"),
+        observation_message=(
+            _observation_recency_message(profile_observation)
+            if profile_observation is not None
+            else "Market observation is unavailable."
+        ),
+    )
+    process_state = "follow-up" if queue.has_saved_follow_up else "empty"
+    process_message = ("Saved process follow-ups are listed below." if queue.has_saved_follow_up
+                       else "No saved process follow-up is due.")
+    with st.container(key="personal-monitor-grid"):
+        follow_ups, saved_work = st.columns([5, 6], gap="small")
+        with follow_ups, st.container(key="monitor-follow-up-panel"):
+            st.markdown(
+                "<section class='research-monitor-task terminal-monitor-status' aria-label='Saved research status' "
+                "data-sr-region='primary-answer' "
+                f"data-monitor-process-state='{process_state}'>"
+                f"<strong>Cohort process queue</strong><p>{process_message}</p></section>"
+                "<p class='company-scope-note terminal-monitor-boundary' data-sr-region='stop-rule'>"
+                "Research-only · Saved evidence and process follow-ups. This is not a live market alert feed.</p>",
+                unsafe_allow_html=True,
+            )
+            if queue.has_freshness_attention:
+                notices = []
+                if queue.has_readiness_attention:
+                    notices.append("Saved model inputs need a freshness check.")
+                if queue.has_observation_attention:
+                    if profile_observation is None or profile_observation.state == "unavailable":
+                        notices.append("No usable saved price date is available.")
+                    elif profile_observation.state == "partial":
+                        notices.append(profile_observation.message)
+                    elif profile_observation.state == "stale_review_only" and profile_observation.through_date:
+                        notices.append(f"The latest saved price in this profile is from {profile_observation.through_date}. "
+                                       "Historical use only.")
+                    else:
+                        notices.append("Market observation dates need a freshness check.")
+                st.markdown("<p class='company-scope-note research-monitor-freshness'>" + html.escape(" ".join(notices))
+                            + " <a href='?mode=research&amp;page=data-health'>Review data dates</a></p>",
+                            unsafe_allow_html=True)
+            if queue.has_saved_follow_up:
+                st.markdown("<h2 class='research-task-section-title'>Follow-up Queue</h2>", unsafe_allow_html=True)
+                render_signal_cards(
+                    [asdict(panel) for panel in queue.panels],
+                    show_commands=False,
+                    variant="evidence-monitor",
+                )
+            if queue.primary_rows:
+                st.markdown(
+                    research_discipline_table_html(queue.primary_rows),
+                    unsafe_allow_html=True,
+                )
+        with saved_work, st.container(key="monitor-saved-work-panel"):
+            st.markdown("<h2 class='research-task-section-title'>Saved research</h2>", unsafe_allow_html=True)
+            with st.container(key="monitor-file-reviews"):
+                render_review_monitor(st, profile_key=context.profile_key, monitor_origin=monitor_origin)
+                st.html(EMPTY_FILING_REVIEWS_HTML)
+            with st.container(key="monitor-saved-snapshots"):
+                render_online_research_monitor(st, profile_key=context.profile_key, monitor_origin=monitor_origin)
+            with st.container(key="monitor-saved-notes"):
+                render_company_notes_monitor(st, profile_key=context.profile_key, monitor_origin=monitor_origin,
+                    legacy_paths=_legacy_company_note_paths(context))
+            from src.verified_workbench_evidence import render_saved_company_comparison
+
+            render_saved_company_comparison(st, profile_key=context.profile_key, project_root=BASE_DIR)
     discipline_frame = pd.DataFrame(research_discipline_rows(discipline))
-    if queue.has_saved_follow_up:
-        render_signal_cards(
-            [asdict(panel) for panel in queue.panels],
-            show_commands=False,
-            variant="evidence-monitor",
-        )
-    if queue.primary_rows:
-        st.markdown(
-            research_discipline_table_html(queue.primary_rows),
-            unsafe_allow_html=True,
-        )
 
     st.markdown(research_advanced_detail_marker_html(), unsafe_allow_html=True)
     with st.expander("Advanced: Monitor evidence", expanded=False):
@@ -38364,18 +38617,68 @@ def _render_company_saved_section(
                            mime=download.mime,key=f"company-workbench-html:{context.profile_key}:{ticker}",on_click="ignore")
 
 
+def _render_saved_workbench_route(ticker: str, profile_key: str) -> None:
+    """Render the selected historical evidence or hold the whole requested replay."""
+    from src.company_workbench_ui import render_saved_company_replay
+    from src.online_research_context_store import load_research_context
+
+    try:
+        snapshot = load_research_context(
+            st.query_params.get("research_snapshot"), profile_key=profile_key,
+            ticker=ticker, sec_cik=st.query_params.get("research_cik"),
+        )
+        notes_cik = st.query_params.get("notes_cik")
+        if notes_cik and notes_cik != snapshot["sec_cik"]:
+            raise ValueError("saved issuer scope mismatch")
+        baseline_id = st.query_params.get("research_baseline")
+        baseline = load_research_context(
+            baseline_id, profile_key=profile_key, ticker=ticker, sec_cik=snapshot["sec_cik"],
+        ) if baseline_id else None
+    except (OSError, ValueError, TypeError, UnicodeError):
+        st.markdown(
+            research_workspace_header_html(
+                "Company Workbench", ticker=ticker, profile_label=profile_display_label(profile_key),
+                freshness="Check saved readiness",
+                primary_action="Choose an explicit company in Discover", compact=True, include_boundary=False,
+            ),
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            empty_state_html(
+                title=f"Saved online research is unavailable for {ticker}" if ticker else "Saved online research is unavailable",
+                absence="The requested snapshot and any selected baseline must both verify for this issuer and profile.",
+                not_proven="whether another saved observation is available for this issuer",
+                action=SafeRouteAction(label="Open Discover", href="?mode=research&page=discover"),
+            ).value,
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            stop_rule_html("Research-only. Select verified saved evidence to reopen a historical view.").value,
+            unsafe_allow_html=True,
+        )
+        return
+    st.query_params.pop("online", None)
+    st.query_params.pop("notes_cik", None)
+    render_saved_company_replay(st, snapshot, baseline=baseline)
+
+
 def render_company_workbench(
     provider,
     context: ProfileContext,
     state: dict[str, object],
     coverage: FocusedCohortCoverage,
     observation_recency: ObservationRecencySet | None = None,
+    *,
+    workspace_rail=None,
 ) -> None:
     from src.workspace_authorization import require_workspace_access, protected_workspace_mode
     require_workspace_access(context.profile_key)
     if protected_workspace_mode():
         provider = None
     ticker = str(st.query_params.get("ticker") or "").strip().upper()
+    if "research_snapshot" in st.query_params or "research_baseline" in st.query_params:
+        _render_saved_workbench_route(ticker, context.profile_key)
+        return
     registered_tickers = {
         str(value or "").strip().upper()
         for value in (
@@ -38393,36 +38696,10 @@ def render_company_workbench(
     has_legacy_notes=bool(legacy_note_paths is not None and not has_registered_company and not online_requested
         and legacy_notes_available(ticker,note_profile,legacy_note_paths))
     requested_notes_cik=st.query_params.get("notes_cik")
-    requested_research_cik=st.query_params.get('research_cik')
-    research_replay = research_baseline = None
-    invalid_research_replay=False
-    if st.query_params.get('research_snapshot'):
-        from src.online_research_context_store import load_research_context
-        try:
-            research_replay=load_research_context(st.query_params['research_snapshot'],
-                profile_key=note_profile,ticker=ticker,sec_cik=requested_research_cik)
-            if st.query_params.get('research_baseline'):
-                research_baseline = load_research_context(st.query_params['research_baseline'], profile_key=note_profile,
-                    ticker=ticker, sec_cik=research_replay['sec_cik'])
-        except (OSError,ValueError,TypeError,UnicodeError):
-            invalid_research_replay=True
-    elif st.query_params.get('research_baseline'):
-        invalid_research_replay=True
-    if research_replay is not None and not invalid_research_replay:
-        # Exact historical replay is scoped by its saved issuer and needs no live lookup.
-        if requested_notes_cik and requested_notes_cik != research_replay['sec_cik']:
-            invalid_research_replay = True
-        else:
-            from src.company_workbench_ui import render_saved_company_replay
-
-            st.query_params.pop('online', None)
-            st.query_params.pop('notes_cik', None)
-            render_saved_company_replay(st, research_replay, baseline=research_baseline)
-            return
     offline_notes=(saved_company_notes_scope(ticker,note_profile,sec_cik=requested_notes_cik)
                    if not online_requested and (requested_notes_cik or not (has_registered_company or has_legacy_notes)) else None)
     invalid_saved_notes=bool(requested_notes_cik and (online_requested or offline_notes is None))
-    if offline_notes is not None and not requested_notes_cik and research_replay is None:
+    if offline_notes is not None and not requested_notes_cik:
         st.query_params['notes_cik']=offline_notes.sec_cik
     from src.sec_research_review_ui import saved_review_route_available
     saved_receipt_only = bool(not has_registered_company and not online_requested
@@ -38436,7 +38713,7 @@ def render_company_workbench(
         if online_requested
         else None
     )
-    if online_requested and online_candidate is None and not invalid_research_replay:
+    if online_requested and online_candidate is None:
         cached_search = session_state.get(ONLINE_COMPANY_SESSION_KEY)
         attempted_this_ticker = (
             isinstance(cached_search, Mapping)
@@ -38449,12 +38726,10 @@ def render_company_workbench(
             )
             session_state[ONLINE_COMPANY_SESSION_KEY] = online_result
             online_candidate = online_company_candidate_for_route(ticker, session_state)
-    if invalid_research_replay or invalid_saved_notes or online_candidate is None and (online_requested or not (has_registered_company or saved_receipt_only or has_legacy_notes)):
+    if invalid_saved_notes or online_candidate is None and (online_requested or not (has_registered_company or saved_receipt_only or has_legacy_notes)):
         render_research_workspace_header("Company Workbench",context,ticker=ticker,
             primary_action="Choose an explicit company in Discover",compact=True,include_boundary=False)
         title = (
-            f"Saved online research is unavailable for {ticker}"
-            if invalid_research_replay else
             f"Saved issuer notes are unavailable for {ticker}"
             if invalid_saved_notes else
             f"Online SEC identity is unavailable for {ticker}"
@@ -38467,8 +38742,6 @@ def render_company_workbench(
             empty_state_html(
                 title=title,
                 absence=(
-                    "The exact saved research snapshot could not be verified in this profile and issuer scope. No other company was substituted."
-                    if invalid_research_replay else
                     "The selected saved note identity could not be verified in this research profile. No other issuer or saved ticker was substituted."
                     if invalid_saved_notes else
                     "The online SEC association could not be verified for this ticker. "
@@ -38583,8 +38856,27 @@ def render_company_workbench(
         saved_available=has_registered_company,online_candidate=online_candidate,
         render_saved=saved_section,render_sources=sources,render_notes=notes,
         enable_online_tools=True,
+        **({"workspace_rail": workspace_rail} if workspace_rail is not None else {}),
         **({'saved_notes_cik':offline_notes.sec_cik} if offline_notes else {}),
         **({'saved_receipt_only':True} if saved_receipt_only else {}))
+
+
+def render_discover_cohort_details(context, ticker, review_date, cohort, coverage):
+    observation_recency = load_observation_recency(
+        context.data_dir / "prices.csv", selected_ticker=ticker, as_of=review_date,
+        saved_universe=getattr(context, "profile_key", "") == "local",
+    )
+    if observation_recency is not None:
+        st.markdown(observation_recency_summary_html(observation_recency, include_selected=False),
+                    unsafe_allow_html=True)
+        st.markdown(observation_recency_evidence_html(observation_recency), unsafe_allow_html=True)
+    render_daily_research_queue_details(load_dashboard_daily_research_queue(context, as_of=review_date))
+    render_signal_cards(focused_cohort_cards(cohort), show_commands=False, variant="queue")
+    render_signal_cards(focused_cohort_coverage_cards(coverage), show_commands=False, variant="queue")
+    st.caption(
+        "Cohort membership and lane coverage remain evidence context only; "
+        "they do not rank expected return or create a recommendation."
+    )
 
 
 def render_personal_research_route(
@@ -38594,101 +38886,198 @@ def render_personal_research_route(
     context: ProfileContext,
     state: dict[str, object],
     cohort: FocusedCohort,
-    coverage: FocusedCohortCoverage,
+    coverage: FocusedCohortCoverage | None,
     weekly_summary: WeeklyResearchSummary,
     ticker: str,
     review_date,
     return_ticker: str = "",
     monitor_origin: MonitorOrigin | None = None,
+    workspace_rail=None,
 ) -> bool:
     """Load one local observation result and render one primary research route."""
     if selected_page not in RESEARCH_PATH_PAGE_TITLES:
         return False
 
-    observation_recency = load_observation_recency(
-        context.data_dir / "prices.csv",
-        selected_ticker=ticker,
-        as_of=review_date,
-    )
+    observation_recency = None
+    if selected_page in {"Research Desk", "Company Workbench"}:
+        observation_recency = load_observation_recency(
+            context.data_dir / "prices.csv", selected_ticker=ticker, as_of=review_date,
+            saved_universe=getattr(context, "profile_key", "") == "local",
+        )
     if selected_page == "Research Desk":
         registered = (tuple(provider.list_local_tickers())
                       if provider is not None and hasattr(provider, "list_local_tickers") else ())
         render_research_desk(state, context, cohort, coverage, weekly_summary, observation_recency,
                              registered_tickers=registered)
     elif selected_page == "Discover":
-        render_research_workspace_header(
-            "Discover",
-            context,
-            primary_action="Search SEC online or inspect saved evidence",
-            compact=True,
-            include_boundary=False,
+        from src.personal_terminal_discover import (
+            DISCOVER_FILING_CASE_HTML, DISCOVER_STYLE, discover_workspace_details_html,
         )
-        daily_queue = load_dashboard_daily_research_queue(context, as_of=review_date)
-        registered = (tuple(provider.list_local_tickers())
-                      if provider is not None and hasattr(provider, "list_local_tickers") else ())
-        online_tab, saved_tab = st.tabs(("Find company online", "Saved companies"))
-        with online_tab:
-            render_online_company_search(saved_tickers=registered)
-        with saved_tab:
-            render_stock_selector(
-                {},
-                public_mode=True,
-                target_mode=RESEARCH_MODE,
-                target_page="company-workbench",
-                allowed_tickers=tuple(member.ticker for member in cohort.members),
-                research_boundary=QUEUE_BOUNDARY,
-                strict_eligible_count=len(daily_queue.result.eligible),
-                field_study=load_dashboard_bounded_field_study(context),
-                registered_tickers=registered,
-                include_online_search=False,
-            )
-        render_online_coverage_study()
-        st.markdown(research_advanced_detail_marker_html(), unsafe_allow_html=True)
-        with st.expander("Advanced: cohort readiness context", expanded=False):
-            if observation_recency is not None:
-                st.markdown(
-                    observation_recency_summary_html(
-                        observation_recency,
-                        include_selected=False,
-                    ),
-                    unsafe_allow_html=True,
-                )
-                st.markdown(
-                    observation_recency_evidence_html(observation_recency),
-                    unsafe_allow_html=True,
-                )
-            render_daily_research_queue_details(daily_queue)
-            render_signal_cards(focused_cohort_cards(cohort), show_commands=False, variant="queue")
-            render_signal_cards(
-                focused_cohort_coverage_cards(coverage),
-                show_commands=False,
-                variant="queue",
-            )
-            st.caption(
-                "Cohort membership and lane coverage remain evidence context only; "
-                "they do not rank expected return or create a recommendation."
-            )
+        from src.personal_research_list_ui import render_personal_research_list
+
+        with st.container(key="personal-discover"):
+            st.markdown(DISCOVER_STYLE, unsafe_allow_html=True)
+            with st.container(key="discover-lookup"):
+                search_column, filing_case_column = st.columns((1.7, 1), gap="large")
+                results = st.empty()
+                with search_column:
+                    render_online_company_search(
+                        saved_tickers=getattr(provider, "list_local_tickers", tuple),
+                        discover_results=results,
+                    )
+                with filing_case_column:
+                    st.markdown(DISCOVER_FILING_CASE_HTML, unsafe_allow_html=True)
+            with st.container(key="discover-evidence-tools"):
+                st.markdown(research_advanced_detail_marker_html(), unsafe_allow_html=True)
+                render_personal_research_list(st, getattr(context, "profile_key", ""), project_root=BASE_DIR)
+                with st.expander("Saved companies", key="discover-saved-companies", on_change="rerun") as saved:
+                    if saved.open:
+                        render_stock_selector(
+                            {},
+                            public_mode=True,
+                            target_mode=RESEARCH_MODE,
+                            target_page="company-workbench",
+                            allowed_tickers=tuple(member.ticker for member in cohort.members),
+                            research_boundary=QUEUE_BOUNDARY,
+                            field_study=load_dashboard_bounded_field_study(context),
+                            include_online_search=False,
+                        )
+                render_online_coverage_study()
+                diagnostics = st.expander("Advanced: cohort readiness context", key="discover-cohort-diagnostics", on_change="rerun")
+                if diagnostics.open:
+                    with diagnostics:
+                        render_discover_cohort_details(context, ticker, review_date, cohort, coverage)
+                st.markdown(discover_workspace_details_html(
+                    context.profile_label, saved_readiness_display_label(context.freshness_state),
+                ), unsafe_allow_html=True)
     elif selected_page == "Company Workbench":
-        render_company_workbench(provider, context, state, coverage, observation_recency)
+        render_company_workbench(
+            provider, context, state, coverage, observation_recency,
+            **({"workspace_rail": workspace_rail} if workspace_rail is not None else {}),
+        )
     else:
-        if return_ticker:
-            render_research_monitor(
-                state,
-                context,
-                weekly_summary,
-                cohort,
-                observation_recency,
-                return_ticker=return_ticker,
-                **({"monitor_origin": monitor_origin} if monitor_origin is not None else {}),
-            )
-        else:
-            render_research_monitor(state, context, weekly_summary, cohort, observation_recency)
+        render_research_monitor(
+            state, context, weekly_summary, cohort, review_date=review_date,
+            return_ticker=return_ticker, monitor_origin=monitor_origin,
+        )
     return True
+
+
+def _render_personal_research_shell(selected_page, ticker, profile_key, monitor_origin=None):
+    navigation_context = {}
+    if selected_page == "Company Workbench" and ticker and profile_key:
+        navigation_context["monitor_profile_key"] = profile_key
+    if monitor_origin is not None:
+        navigation_context["monitor_origin"] = monitor_origin
+    if selected_page in RESEARCH_PATH_PAGE_TITLES:
+        navigation_context["paired_layout"] = True
+    layout = render_research_workflow_navigation(selected_page, ticker=ticker, **navigation_context)
+    rail, content = layout if layout is not None else (None, None)
+    with (content if content is not None else nullcontext()):
+        render_public_workflow_skip_target()
+    render_research_workspace_styles()
+    return rail, content
+
+
+def _resolve_monitor_return(data_profile: DataProfile) -> tuple[str, MonitorOrigin | None]:
+    profile_key = data_profile.name
+    monitor_return_ticker = ""
+    monitor_origin = None
+    requested_return = str(st.query_params.get("return_ticker") or "").strip().upper()
+    session_state = getattr(st, "session_state", {})
+    saved_return = any(key in st.query_params for key in (
+        'return_research_snapshot', 'return_research_cik', 'return_research_baseline', 'return_section',
+    ))
+    if not saved_return:
+        monitor_origin = research_monitor_origin(session_state, profile_key, requested_return)
+    saved_return_cik = st.query_params.get('return_notes_cik')
+    if saved_return:
+        monitor_origin = resolve_saved_monitor_origin(st.query_params, profile_key, requested_return,
+            previous=session_state.get('research_monitor_origin'))
+        if monitor_origin is not None:
+            monitor_return_ticker = requested_return
+            session_state['research_monitor_origin'] = monitor_origin
+            st.query_params.pop('return_online', None)
+            st.query_params.pop('return_notes_cik', None)
+    elif saved_return_cik:
+        from src.company_research_notes import saved_company_notes_scope
+
+        checked_notes = saved_company_notes_scope(requested_return, profile_key, sec_cik=saved_return_cik)
+        if checked_notes is not None and st.query_params.get('return_online') is None:
+            monitor_return_ticker = requested_return
+            if monitor_origin is None or monitor_origin.notes_cik != checked_notes.sec_cik:
+                monitor_origin = MonitorOrigin(profile_key, requested_return, 'notes', None, notes_cik=checked_notes.sec_cik)
+                session_state['research_monitor_origin'] = monitor_origin
+        else:
+            monitor_origin = None
+    elif research_monitor_requires_online(session_state, st.query_params, requested_return):
+        if (st.query_params.get("return_online") == "1" and monitor_origin is not None
+                and monitor_origin.online_cik is not None):
+            monitor_return_ticker = monitor_origin.ticker
+        else:
+            monitor_origin = None
+    elif requested_return:
+        provider = get_local_provider()
+        registered_tickers = (
+            provider.list_local_tickers()
+            if hasattr(provider, "list_local_tickers")
+            else ()
+        )
+        monitor_return_ticker = validated_research_return_ticker(requested_return, registered_tickers)
+        if not monitor_return_ticker:
+            from src.sec_research_review_ui import saved_review_route_available
+            from src.company_research_notes import legacy_notes_available
+
+            legacy_paths = _legacy_company_note_paths(data_profile)
+            if (saved_review_route_available(requested_return, profile_key)
+                    or legacy_notes_available(requested_return, profile_key, legacy_paths)):
+                monitor_return_ticker = requested_return
+            else:
+                monitor_origin = None
+    if not monitor_return_ticker:
+        for return_key in ("return_ticker", "return_online", "return_notes_cik",'return_research_cik',
+                           'return_research_snapshot','return_research_baseline','return_section'):
+            if return_key in st.query_params:
+                del st.query_params[return_key]
+    return monitor_return_ticker, monitor_origin
+
+
+def _render_personal_monitor(data_profile: DataProfile) -> None:
+    global ACTIVE_RESEARCH_CHANGE_STATE
+    from src.research_task_layout import task_page_header_html
+
+    return_ticker, monitor_origin = _resolve_monitor_return(data_profile)
+    _, content = _render_personal_research_shell("Monitor", return_ticker, data_profile.name, monitor_origin)
+    with (content if content is not None else nullcontext()):
+        header = st.empty()
+        header.markdown(task_page_header_html(
+            "Monitor", profile_label=profile_display_label(data_profile.name), freshness="Checking saved readiness",
+        ), unsafe_allow_html=True)
+        _render_monitor_filing_actions(data_profile.name, return_ticker, monitor_origin)
+
+        review_time = pd.Timestamp.now(tz="UTC")
+        price_source_date, observation_recency = load_monitor_price_evidence(
+            data_profile.data_dir / "prices.csv", as_of=review_time.date(),
+            saved_universe=data_profile.name == "local",
+        )
+        context = build_profile_context(
+            project_root=BASE_DIR, profile=data_profile.name, now=review_time, price_source_date=price_source_date,
+        )
+        header.markdown(task_page_header_html(
+            "Monitor", profile_label=context.profile_label, freshness=saved_readiness_display_label(context.freshness_state),
+        ), unsafe_allow_html=True)
+        state = load_dashboard_research_change_state(context)
+        ACTIVE_RESEARCH_CHANGE_STATE = state
+        cohort = load_dashboard_focused_cohort(context)
+        weekly_summary = load_dashboard_weekly_summary(context, cohort, state.get("queue") or ())
+        _render_monitor_review(state, context, weekly_summary, cohort, observation_recency, monitor_origin)
 
 
 def main() -> None:
     global ACTIVE_RESEARCH_CHANGE_STATE
     st.set_page_config(page_title="Stock Research Command Center", layout="wide")
+    if not st.query_params and os.getenv("STOCK_RESEARCH_ACCESS_MODE") == "local":
+        st.query_params.update({"mode": RESEARCH_MODE, "page": "discover"})
     page_query_value = st.query_params.get("page")
     mode_query_value = st.query_params.get("mode")
     route_resolution = resolve_workspace_route(
@@ -38711,7 +39100,7 @@ def main() -> None:
     operator_mode = mode == OPERATOR_DEMO_MODE
     apply_dashboard_theme()
     render_semantic_main_bridge()
-    from src.workspace_authorization import protected_workspace_mode
+    from src.workspace_authorization import protected_workspace_mode, require_workspace_access
     if protected_workspace_mode():
         from src.workspace_authorization_ui import render_workspace_route
         render_workspace_route(st, page=initial_page, mode=initial_mode)
@@ -38724,7 +39113,28 @@ def main() -> None:
             st_api=st,
         )
     data_profile = resolve_data_profile(project_root=BASE_DIR)
-    profile_context = build_profile_context(project_root=BASE_DIR)
+    if research_mode and initial_page == "Company Workbench" and (
+        "research_snapshot" in st.query_params or "research_baseline" in st.query_params
+    ):
+        # Historical evidence is validated against its own files, independent of the current model.
+        require_workspace_access(data_profile.name)
+        ticker = str(st.query_params.get("ticker") or "").strip().upper()
+        _, workspace_content = _render_personal_research_shell(initial_page, ticker, data_profile.name)
+        with (workspace_content if workspace_content is not None else nullcontext()):
+            _render_saved_workbench_route(ticker, data_profile.name)
+        return
+    if research_mode and initial_page == "Monitor":
+        _render_personal_monitor(data_profile)
+        return
+    price_recency = None
+    if research_mode and initial_page == "Data Health" and data_profile.name == "local":
+        review_time = pd.Timestamp.now(tz="UTC")
+        source_date, price_recency = data_health_price_evidence(data_profile, review_time.date(), st.session_state)
+        profile_context = build_profile_context(
+            project_root=BASE_DIR, profile=data_profile.name, now=review_time, price_source_date=source_date,
+        )
+    else:
+        profile_context = build_profile_context(project_root=BASE_DIR)
     research_change_state = load_dashboard_research_change_state(profile_context)
     ACTIVE_RESEARCH_CHANGE_STATE = research_change_state
     focused_cohort = load_dashboard_focused_cohort(profile_context)
@@ -38737,60 +39147,6 @@ def main() -> None:
     catalog = LocalDataCatalog(BASE_DIR, data_dir=DATA_DIR, outputs_dir=OUTPUTS_DIR)
     provider = get_local_provider()
     profile_key = getattr(profile_context, "profile_key", "")
-    monitor_return_ticker = ""
-    monitor_origin = None
-    if research_mode and initial_page == "Monitor":
-        requested_return = str(st.query_params.get("return_ticker") or "").strip().upper()
-        session_state = getattr(st, "session_state", {})
-        saved_return = any(key in st.query_params for key in (
-            'return_research_snapshot', 'return_research_cik', 'return_research_baseline', 'return_section',
-        ))
-        if not saved_return:
-            monitor_origin = research_monitor_origin(session_state, profile_key, requested_return)
-        saved_return_cik=st.query_params.get('return_notes_cik')
-        if saved_return:
-            monitor_origin = resolve_saved_monitor_origin(st.query_params, profile_key, requested_return,
-                previous=session_state.get('research_monitor_origin'))
-            if monitor_origin is not None:
-                monitor_return_ticker = requested_return
-                session_state['research_monitor_origin'] = monitor_origin
-                st.query_params.pop('return_online', None)
-                st.query_params.pop('return_notes_cik', None)
-        elif saved_return_cik:
-            from src.company_research_notes import saved_company_notes_scope
-            checked_notes=saved_company_notes_scope(requested_return,profile_key,sec_cik=saved_return_cik)
-            if checked_notes is not None and st.query_params.get('return_online') is None:
-                monitor_return_ticker=requested_return
-                if monitor_origin is None or monitor_origin.notes_cik!=checked_notes.sec_cik:
-                    monitor_origin=MonitorOrigin(profile_key,requested_return,'notes',None,notes_cik=checked_notes.sec_cik)
-                    session_state['research_monitor_origin']=monitor_origin
-            else:monitor_origin=None
-        elif research_monitor_requires_online(session_state, st.query_params, requested_return):
-            if (st.query_params.get("return_online") == "1" and monitor_origin is not None
-                    and monitor_origin.online_cik is not None):
-                monitor_return_ticker = monitor_origin.ticker
-            else:
-                monitor_origin = None
-        else:
-            registered_tickers = (
-                provider.list_local_tickers()
-                if hasattr(provider, "list_local_tickers")
-                else ()
-            )
-            monitor_return_ticker = validated_research_return_ticker(requested_return, registered_tickers)
-            if requested_return and not monitor_return_ticker:
-                from src.sec_research_review_ui import saved_review_route_available
-                from src.company_research_notes import legacy_notes_available
-                legacy_paths=_legacy_company_note_paths(profile_context)
-                if saved_review_route_available(requested_return, profile_key) or legacy_notes_available(requested_return,profile_key,legacy_paths):
-                    monitor_return_ticker = requested_return
-                else:
-                    monitor_origin = None
-        if not monitor_return_ticker:
-            for return_key in ("return_ticker", "return_online", "return_notes_cik",'return_research_cik',
-                               'return_research_snapshot','return_research_baseline','return_section'):
-                if return_key in st.query_params:
-                    del st.query_params[return_key]
     bootstrap_placeholder = (
         render_public_route_bootstrap(initial_page, initial_mode)
         if initial_mode == PUBLIC_DEMO_MODE
@@ -38939,7 +39295,12 @@ def main() -> None:
 
     content_page = workspace_content_page(selected_page, mode)
     ticker = str(st.query_params.get("ticker") or "").strip().upper()
-    output_frames = dashboard_output_frames_for_page(content_page)
+    if research_mode and selected_page in RESEARCH_PATH_PAGE_TITLES:
+        output_frames = {}
+    else:
+        output_frames = dashboard_output_frames_for_page(content_page)
+    workspace_rail = None
+    workspace_content = None
     if public_demo_mode:
         if bootstrap_placeholder is not None and selected_page != "Single-Stock Report":
             bootstrap_placeholder.empty()
@@ -38950,15 +39311,9 @@ def main() -> None:
         render_public_workflow_skip_target()
     else:
         if research_mode:
-            navigation_ticker = monitor_return_ticker if selected_page == "Monitor" else ticker
-            navigation_context = {}
-            if selected_page == "Company Workbench" and navigation_ticker and profile_key:
-                navigation_context["monitor_profile_key"] = profile_key
-            if monitor_origin is not None:
-                navigation_context["monitor_origin"] = monitor_origin
-            render_research_workflow_navigation(selected_page, ticker=navigation_ticker, **navigation_context)
-            render_public_workflow_skip_target()
-            render_research_workspace_styles()
+            workspace_rail, workspace_content = _render_personal_research_shell(
+                selected_page, ticker, profile_key,
+            )
         else:
             render_app_header(
                 catalog,
@@ -38982,26 +39337,26 @@ def main() -> None:
             ticker=str(st.query_params.get("ticker") or ""),
         )
 
-    project_status_payload = load_saved_project_status_payload(BASE_DIR)
+    with (workspace_content if workspace_content is not None else nullcontext()):
+        if research_mode and render_personal_research_route(
+            selected_page=selected_page,
+            provider=provider,
+            context=profile_context,
+            state=research_change_state,
+            cohort=focused_cohort,
+            coverage=focused_cohort_coverage,
+            weekly_summary=weekly_research_summary,
+            ticker=ticker,
+            review_date=pd.Timestamp.now(tz="UTC").date(),
+            **({"workspace_rail": workspace_rail} if workspace_rail is not None else {}),
+        ):
+            return
 
+    project_status_payload = load_saved_project_status_payload(BASE_DIR)
     universe_summary = None
     if content_page in {"Overview", "Universe Manager"}:
         universe_summary = summarize_universe_manager(BASE_DIR)
 
-    if research_mode and render_personal_research_route(
-        selected_page=selected_page,
-        provider=provider,
-        context=profile_context,
-        state=research_change_state,
-        cohort=focused_cohort,
-        coverage=focused_cohort_coverage,
-        weekly_summary=weekly_research_summary,
-        ticker=ticker,
-        review_date=pd.Timestamp.now(tz="UTC").date(),
-        return_ticker=monitor_return_ticker,
-        **({"monitor_origin": monitor_origin} if monitor_origin is not None else {}),
-    ):
-        return
     if content_page == "Home":
         render_home_page(
             catalog,
@@ -39044,6 +39399,7 @@ def main() -> None:
             public_mode=not operator_mode,
             show_public_evidence_return=public_demo_mode,
             workspace_mode=mode,
+            price_recency=price_recency,
         )
     elif content_page == PROOF_HISTORY_PATH_TITLE:
         registered_tickers = provider.list_local_tickers() if hasattr(provider, "list_local_tickers") else []

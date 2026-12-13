@@ -14,10 +14,12 @@ import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from typing import Any, Callable, Mapping
 from urllib.request import Request, urlopen
 
 from src.sec_association_receipt import _json_object, _rows
+from src.source_request_status import source_request_status
 
 
 SEC_COMPANY_DIRECTORY_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
@@ -162,8 +164,12 @@ def search_sec_company_candidates(
 
     try:
         response = (fetcher or _fetch_raw)(SEC_COMPANY_DIRECTORY_URL, agent)
-    except (OSError, RuntimeError, TimeoutError, ValueError):
-        return _unavailable(cleaned_query, "sec_fetch_unavailable")
+    except (OSError, HTTPException, RuntimeError, ValueError) as exc:
+        unavailable = _unavailable(cleaned_query, "sec_fetch_unavailable")
+        transport = source_request_status(exc)
+        if transport:
+            unavailable["transport_status"] = transport
+        return unavailable
     observed = observed_at or datetime.now(timezone.utc)
     observed_iso = _utc_iso(observed)
     if (

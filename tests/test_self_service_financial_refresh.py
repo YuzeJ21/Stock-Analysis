@@ -2,6 +2,8 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from tests.test_sec_annual_history import _payload
 
 
@@ -11,7 +13,7 @@ PROFILE = 'https://data.sec.gov/submissions/CIK0000001234.json'
 
 def _profile():
     return {'cik': '0000001234', 'name': 'Fictional Company', 'sic': '3674',
-            'entityType': 'operating', 'fiscalYearEnd': '1231', 'tickers': ['FICT'],
+            'entityType': 'operating', 'fiscalYearEnd': '1231', 'tickers': ['FICT'], 'exchanges': ['Nasdaq'],
             'filings': {'recent': {
                 'accessionNumber': ['0000001234-26-000001'], 'form': ['10-K'],
                 'reportDate': ['2025-12-31'], 'filingDate': ['2026-03-01'],
@@ -60,6 +62,42 @@ def test_profile_outage_keeps_observed_financial_history_but_withholds_current_c
     assert view['annual_history']['periods'][-1]['revenue'] == 150
     assert view['filing_inventory']['status'] == 'withheld'
     assert view['filing_coverage']['current']['annual']['status'] == 'withheld'
+
+
+@pytest.mark.parametrize('profile_failure', [False, True])
+def test_combined_workbench_refresh_uses_the_same_submissions_observation(monkeypatch, profile_failure):
+    from src import online_company_identity, online_company_prices, sec_annual_history
+    from src.company_workbench_ui import load_workbench_observations
+    from tests.test_online_company_identity import _inputs
+
+    _, price, _ = _inputs()
+    price['observed_at'] = NOW.strftime('%Y-%m-%dT%H:%M:%SZ')
+    calls, source_fetcher = _fetcher(profile_failure=profile_failure)
+    refresh = sec_annual_history.fetch_sec_online_research_view
+    monkeypatch.setattr(sec_annual_history, 'fetch_sec_online_research_view',
+        lambda ticker, **kwargs: refresh(ticker, source_fetcher=source_fetcher, observed_at=NOW, **kwargs))
+    monkeypatch.setattr(online_company_prices, 'fetch_online_company_prices', lambda *_a, **_k: price)
+    monkeypatch.setattr(online_company_identity, 'fetch_sec_company_profile',
+        lambda *_a, **_k: pytest.fail('Do not request the same submissions resource twice'))
+
+    state = {}
+    result = load_workbench_observations('FICT', state, refresh_financials=True, refresh_prices=True,
+                                         user_agent='Synthetic contact')
+    assert calls.count(PROFILE) == 1
+    assert result['prices']['status'] == 'inspection_only'
+    financial = result['financial']
+    if profile_failure:
+        assert financial['filing_inventory']['status'] == 'withheld'
+        assert result['association']['reason'] == 'sec_profile_required'
+    else:
+        assert result['association']['status'] == 'matched_listing_association'
+        assert (result['association']['source_receipts'][2]['payload_sha256']
+                == financial['filing_inventory']['source_receipt']['payload_sha256'])
+        assert 'payload' not in financial['sec_listing_profile']
+
+    repeated = load_workbench_observations('FICT', state)
+    assert repeated['association'] == result['association']
+    assert calls.count(PROFILE) == 1
 
 
 def test_companyfacts_outage_still_detects_independent_latest_filing():

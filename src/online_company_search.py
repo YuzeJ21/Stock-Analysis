@@ -7,6 +7,8 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Mapping
 
+from src.source_request_status import source_request_message
+
 
 ONLINE_COMPANY_SESSION_KEY = "online_company_search_v1"
 SEC_ASSOCIATION_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
@@ -79,6 +81,24 @@ def online_company_candidate_for_route(
     }
 
 
+def online_company_result_routes(result):
+    """Bind each visible action to one verified ticker and CIK from this search."""
+    trusted = _trusted_result(result)
+    if trusted is None:
+        return {}
+    routes = {}
+    session = {ONLINE_COMPANY_SESSION_KEY: trusted}
+    for candidate in trusted['candidates']:
+        ticker = candidate.get('ticker') if isinstance(candidate, Mapping) else None
+        if not isinstance(ticker, str) or _TICKER.fullmatch(ticker) is None:
+            continue
+        match = online_company_candidate_for_route(ticker, session)
+        if match:
+            cik = match['cik']
+            routes[ticker, cik] = f"open-sec-match-{cik}-{ticker.encode('ascii').hex()}"
+    return routes
+
+
 def online_company_results_html(
     result: Mapping[str, Any] | None, *, saved_tickers: set[str] | tuple[str, ...]
 ) -> str:
@@ -91,11 +111,13 @@ def online_company_results_html(
     if not isinstance(result, Mapping) or result.get("status") != "ready":
         reason = str(result.get("reason") or "source_unavailable") if isinstance(result, Mapping) else "source_unavailable"
         messages = {
-            "sec_user_agent_required": "Set SEC_USER_AGENT to an identifying name and contact before searching SEC online.",
+            "sec_user_agent_required": "Enter your name and contact in SEC access, then search again.",
             "invalid_query": "Enter a ticker or company name to search SEC online.",
             "source_unavailable": "SEC online company search is unavailable. No local row has been substituted for a live result.",
         }
         message = messages.get(reason, messages["source_unavailable"])
+        if isinstance(result, Mapping) and reason == "sec_fetch_unavailable":
+            message = source_request_message("SEC company search", result.get("transport_status")) or message
         return f"<section class='selector-result-table online-company-results' role='status'><p>{html.escape(message)}</p></section>"
     trusted = _trusted_result(result)
     if trusted is None:
@@ -104,6 +126,7 @@ def online_company_results_html(
             "<p>SEC online response could not be verified. No company result is shown.</p></section>"
         )
     saved = {str(value).strip().upper() for value in saved_tickers}
+    routes = online_company_result_routes(trusted)
     rows: list[str] = []
     for candidate in trusted["candidates"]:
         if not isinstance(candidate, Mapping):
@@ -121,20 +144,21 @@ def online_company_results_html(
             "Local ticker row exists; research evidence unverified"
             if ticker in saved else "No local ticker row"
         )
-        ambiguous = candidate.get("ambiguous") is True
+        route_key = routes.get((ticker, cik))
         identity = (
             f"<strong>{html.escape(ticker)}</strong> · {html.escape(title[:140])}"
             f"<span> SEC CIK {html.escape(cik)}"
             + (f" · {html.escape(str(candidate.get('exchange') or '')[:50])}" if candidate.get("exchange") else "")
             + "</span>"
         )
-        if ambiguous:
+        if not route_key:
             action = "<span>Ambiguous SEC association — review identity before opening.</span>"
         else:
             href = html.escape(
                 f"?mode=research&page=company-workbench&ticker={ticker}&online=1", quote=True
             )
-            action = f"<a class='selector-action-link' href='{href}' target='_self'>Open company evidence</a>"
+            action = (f"<a class='selector-action-link' href='{href}' target='_self' "
+                      f"data-research-company-result='{route_key}'>Open company evidence</a>")
         rows.append(
             "<div class='selector-result-row online-company-result'>"
             f"<div class='selector-result-identity'>{identity}</div>"

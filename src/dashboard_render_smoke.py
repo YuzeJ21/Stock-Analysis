@@ -94,7 +94,7 @@ RESEARCH_RENDER_ROUTES: tuple[DashboardRenderRoute, ...] = (
             "Research Desk",
             "Find a company",
             "Search company",
-            "Saved SEC research",
+            "Resume research",
             "Workspace details",
             "Research-only",
         ),
@@ -112,13 +112,13 @@ RESEARCH_RENDER_ROUTES: tuple[DashboardRenderRoute, ...] = (
         query_params=(("mode", "research"), ("page", "discover")),
         required_markers=(
             "Discover",
-            "Focused cohort",
             "Find a company",
             "Search company",
-            "strict-screen eligible",
-            "Browse saved companies",
+            "Read the AMD filing case",
+            "Saved companies",
             "Research-only",
         ),
+        required_regions=("workflow-nav", "context", "page-title", "primary-answer", "stop-rule", "advanced-detail"),
     ),
     DashboardRenderRoute(
         name="Company Workbench",
@@ -210,7 +210,7 @@ def _rendered_blocks(app: AppTest) -> tuple[str, ...]:
     for radio in app.radio:
         if radio.label=="Company research sections":
             values.extend(str(option) for option in radio.options)
-    for item in app.button:
+    for item in (*app.button, *app.tabs, *app.expander):
         label = getattr(item, "label", "")
         if label:
             values.append(str(label))

@@ -19,6 +19,7 @@ import pandas as pd
 
 from src.company_analysis_scope import COMPANY_DCF_EXCLUDED_ASSET_TYPES
 from src.reviewed_batch_proof import ReviewedBatchProof, load_reviewed_batch_proofs
+from src.saved_peer_readiness import guard_saved_peer_frame
 
 
 SUPPORTING_OUTCOMES = frozenset({"supported", "auto_supported", "human_reviewed_supported"})
@@ -761,7 +762,7 @@ def load_proof_readiness_reconciliation(
         proofs=load_reviewed_batch_proofs(data / "reviewed_batch_proofs.csv"),
         ticker_readiness=_read_csv(data / "reports" / "ticker_readiness_report.csv"),
         dcf_readiness=_read_csv(data / "reports" / "dcf_readiness_report.csv"),
-        peer_readiness=_read_csv(data / "reports" / "peer_readiness_report.csv"),
+        peer_readiness=guard_saved_peer_frame(_read_csv(data / "reports" / "peer_readiness_report.csv"), root=resolved),
         fundamentals=_read_csv(data / "fundamentals.csv"),
     )
 

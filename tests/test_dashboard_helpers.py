@@ -2269,9 +2269,9 @@ def test_discover_saved_company_browse_frame_fails_closed_without_saved_readines
     ).empty
 
 
-def test_discover_primary_answer_separates_saved_access_from_strict_eligibility():
+def test_discover_primary_answer_labels_the_cohort_without_a_screen_count():
     rendered = dashboard.discover_primary_answer_html(
-        8, 0, research_boundary=dashboard.QUEUE_BOUNDARY
+        8, research_boundary=dashboard.QUEUE_BOUNDARY
     )
 
     assert "class='research-discover-scope'" in rendered
@@ -2280,8 +2280,8 @@ def test_discover_primary_answer_separates_saved_access_from_strict_eligibility(
     assert "class='sr-stop-rule research-workspace-boundary'" in rendered
     assert "Research-only" in rendered
     assert dashboard.QUEUE_BOUNDARY in rendered
-    assert "8 saved companies" in rendered
-    assert "0 strict-screen eligible" in rendered
+    assert "8 companies in research cohort" in rendered
+    assert "strict-screen eligible" not in rendered
     assert "Scope and limits" in rendered
     assert "not a ranking" in rendered.lower()
 
@@ -24158,6 +24158,7 @@ def test_peer_mapping_studio_filters_dcf_ready_peer_blockers_and_keeps_commands_
                 "peer_ready": True,
                 "peer_blocker_type": "",
                 "mapping_status": "mapped",
+                "peer_valuation_comparison_ready": True,
                 "peer_trend_comparison_ready": True,
                 "peer_count": 2,
                 "ready_peer_count": 2,
@@ -24298,7 +24299,7 @@ def test_first_peer_mapping_unlock_frame_prioritizes_source_backed_mapping_workf
     assert frame.iloc[1]["Trusted Input"] == "data/imports/peers.csv"
     assert "sector or industry fallback is not trusted peer data" in rendered
     assert "schema guide for data/imports/peers.csv: ticker, peer_ticker, peer_group, sector, industry, peer_role, relationship_rationale, comparability_basis, valuation_anchor_eligible, source, as_of_date" in rendered
-    assert "make imports-validate import_tickers=<ticker-or-reviewed-batch> && make imports-preview import_tickers=<ticker-or-reviewed-batch> && make imports-apply import_tickers=<ticker-or-reviewed-batch>" in rendered
+    assert frame.iloc[2]["Copy Command"] == "make imports-validate IMPORT_TICKERS=META IMPORT_FILES=peers.csv && make imports-preview IMPORT_TICKERS=META IMPORT_FILES=peers.csv"
     assert "make reviewed-batch-compare profile=default lane=peers batch_id=<reviewed_batch_id> review_date=<yyyy-mm-dd> && make peer-mapping-queue top_n=25" in rendered
     assert "peer readiness should improve only after mapped rows pass validation" in rendered
     assert "buy" not in rendered
@@ -24311,7 +24312,7 @@ def test_first_peer_mapping_unlock_cards_keep_peer_valuation_gated():
 
     assert cards[0]["command"] == "make focus-peers TICKER=COHR"
     assert cards[1]["command"] == "make templates"
-    assert cards[2]["command"] == "make readiness-snapshot PROFILE=default && make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE=default LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
+    assert cards[2]["command"] == "make imports-validate IMPORT_TICKERS=COHR IMPORT_FILES=peers.csv && make imports-preview IMPORT_TICKERS=COHR IMPORT_FILES=peers.csv"
     assert "no guessed peers" in rendered
     assert "fallback is not input" in rendered
     assert "do not show peer-relative valuation until source-backed mappings" in rendered
@@ -25253,14 +25254,14 @@ def test_data_health_peer_unlock_cards_summarize_next_row_before_table():
     assert "validation proof: add source-backed peer rows, validate and preview them, apply only reviewed rows" in rendered
     assert "make imports-validate" in rendered
     assert "make imports-preview" in rendered
-    assert "make imports-apply" in rendered
+    assert "make imports-apply" not in rendered
     assert "make readiness" in rendered
     assert "make peer-mapping-queue top_n=25" in rendered
     assert "readiness proof: run `make readiness` and `make peer-mapping-queue top_n=25`" in rendered
     assert "before reading peer-relative valuation" in rendered
     assert "data/imports/peers.csv with source-backed peer mappings" in rendered
     assert "make focus-peers ticker=a" in rendered
-    assert cards[2]["command"] == "make readiness-snapshot PROFILE=default && make templates && make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE=default LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
+    assert cards[2]["command"] == "make imports-validate IMPORT_TICKERS=A IMPORT_FILES=peers.csv && make imports-preview IMPORT_TICKERS=A IMPORT_FILES=peers.csv"
     assert "fallback valuation" in rendered
     assert "broker" not in rendered
     assert "order" not in rendered
@@ -25319,6 +25320,65 @@ def _mark_peer_readiness_declared_stale(root: Path) -> None:
     )
 
 
+def test_peer_checklist_uses_every_preview_including_rows_after_the_visible_ten(tmp_path):
+    from dataclasses import replace
+
+    packet = dashboard.build_peer_mapping_source_review_packet(
+        _peer_source_review_root(tmp_path), tickers="AAA,BBB,CCC,DDD,EEE,FFF",
+    )
+    rows = tuple(
+        replace(row, proposed_peer_ticker=f"PEER{index}", peer_group="Software", peer_role="core_peer",
+                source="https://example.com/filing", as_of_date="2026-06-12",
+                relationship_rationale="Both companies sell enterprise software.",
+                comparability_basis="Customer and subscription revenue mix.",
+                valuation_anchor_eligible="yes", reviewer="Fixture reviewer", review_date="2026-06-15",
+                source_proof_status="reviewed", import_row_ready="yes")
+        for index, row in enumerate(packet.rows)
+    )
+    assert len(rows) == 12
+    for last, expected in ((rows[-1], "ready_for_validate_preview"), (packet.rows[-1], "needs_field_fills")):
+        reviewed = replace(packet, rows=(*rows[:-1], last))
+        loop = dashboard.data_health_peer_proof_loop_outcome_frame(reviewed, pd.DataFrame())
+        checklist = dashboard.data_health_peer_proof_completion_checklist_frame(reviewed, pd.DataFrame())
+        assert loop.iloc[0]["Status"] == checklist.iloc[1]["Status"] == expected
+        assert ("proposed_peer_ticker" in checklist.iloc[1]["Need Before Proceeding"]) == (last == packet.rows[-1])
+        assert loop.iloc[2]["Status"] == "copy_only_gate"
+        assert "imports-apply" not in loop.iloc[2]["Next Safe Action"]
+
+
+def test_peer_actions_stop_at_profile_scoped_preview_across_all_review_views(tmp_path, monkeypatch):
+    root = _peer_source_review_root(tmp_path)
+    data = root / "data"
+    (data / "local").mkdir()
+    for child in list(data.iterdir()):
+        if child.name != "local":
+            child.rename(data / "local" / child.name)
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "local")
+    packet = dashboard.build_peer_mapping_source_review_packet(root, tickers="META")
+    checks = dashboard.data_health_peer_proof_completion_checklist_frame(packet, pd.DataFrame())
+    proof = dashboard.data_health_peer_proof_loop_outcome_frame(packet, pd.DataFrame())
+    planner = dashboard.data_health_peer_proof_batch_planner_frame(packet, pd.DataFrame())
+    cards = dashboard.data_health_peer_source_review_cards(packet)
+    first_cards = dashboard.first_peer_mapping_unlock_cards(next_ticker="META")
+    expected = " && ".join(
+        f"STOCK_RESEARCH_DATA_PROFILE=local make imports-{action} IMPORT_TICKERS=META IMPORT_FILES=peers.csv"
+        for action in ("validate", "preview")
+    )
+    actions = [
+        cards[2]["command"], cards[4]["command"], first_cards[2]["command"],
+        checks.iloc[3]["Next Safest Action"], proof.iloc[2]["Next Safe Action"], planner.iloc[4]["Copy-Ready Action"],
+    ]
+    for action in actions:
+        assert action == expected
+    assert "STOCK_RESEARCH_DATA_PROFILE=local make peer-mapping-writeback-guard" in cards[3]["command"]
+    assert "data/local/imports/peers.csv" in cards[0]["body"]
+    assert "data/imports/peers.csv" not in str(cards)
+    assert "imports-" not in str(dashboard.first_peer_mapping_unlock_cards(next_ticker="bad symbol"))
+    monkeypatch.setenv("STOCK_RESEARCH_DATA_PROFILE", "demo")
+    switched = dashboard.data_health_peer_source_review_cards(packet)
+    assert not switched[2]["command"] and not switched[4]["command"]
+
+
 def test_data_health_peer_source_review_cards_put_source_proof_before_import(tmp_path: Path):
     packet = dashboard.build_peer_mapping_source_review_packet(_peer_source_review_root(tmp_path), top_n=1)
     cards = dashboard.data_health_peer_source_review_cards(packet)
@@ -25340,9 +25400,9 @@ def test_data_health_peer_source_review_cards_put_source_proof_before_import(tmp
     assert "candidate context separated" in cards[0]["badges"]
     assert cards[1]["command"] == "make focus-peers TICKER=META"
     assert "candidate context for this slot" in cards[1]["body"]
-    assert cards[2]["command"] == "make imports-validate IMPORT_TICKERS=<ticker> && make imports-preview IMPORT_TICKERS=<ticker>"
+    assert cards[2]["command"] == "make imports-validate IMPORT_TICKERS=META IMPORT_FILES=peers.csv && make imports-preview IMPORT_TICKERS=META IMPORT_FILES=peers.csv"
     assert cards[3]["command"].startswith("make peer-mapping-writeback-guard")
-    assert cards[4]["command"] == "make readiness-snapshot PROFILE=default && make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE=default LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25"
+    assert cards[4]["command"] == cards[2]["command"]
     assert frame.iloc[0]["Review Gate"] == "source proof required"
     assert frame.iloc[0]["Completion Status"] == "needs field fills"
     assert frame.iloc[0]["Import Preview Status"] == "needs field fills"
@@ -25414,7 +25474,7 @@ def test_peer_proof_batch_planner_summarizes_packet_guard_and_stop_rule(tmp_path
     assert "peer valuation remains locked" in planner.iloc[2]["Review Boundary"]
     assert planner.iloc[3]["Copy-Ready Action"].startswith("make peer-mapping-writeback-guard")
     assert "placeholders, stale readiness, self-peers" in rendered
-    assert "make imports-validate import_tickers=<ticker-or-reviewed-batch> && make imports-preview import_tickers=<ticker-or-reviewed-batch>" in rendered
+    assert "make imports-validate import_tickers=meta import_files=peers.csv && make imports-preview import_tickers=meta import_files=peers.csv" in rendered
     assert planner.iloc[5]["Status"] == "blocked_by_guard"
     assert "latest ledger outcome: still_blocked" in rendered
     assert "source does not name the peer relationship" in rendered

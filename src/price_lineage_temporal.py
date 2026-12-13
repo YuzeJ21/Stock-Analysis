@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+
+
 @dataclass(frozen=True)
 class PriceTemporalReview:
     status: str
@@ -44,6 +46,20 @@ def _aware_timestamp(value: object, *, label: str) -> tuple[datetime | None, str
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None, f"{label}_timezone_required"
     return parsed.astimezone(timezone.utc), None
+
+
+def observation_blockers(observation_date: date, *, today: date, review_cutoff: str | None) -> tuple[str, ...]:
+    """Check the daily observation even if the export lacks a retrieval timestamp."""
+    reasons = []
+    if observation_date > today:
+        reasons.append("future_observation_date")
+    if review_cutoff is not None:
+        cutoff, error = _aware_timestamp(review_cutoff, label="review_cutoff")
+        if error:
+            reasons.append(error)
+        elif observation_date >= cutoff.date():
+            reasons.append("observation_unavailable_at_review_cutoff")
+    return tuple(reasons)
 
 
 def review_daily_price_retrieval(

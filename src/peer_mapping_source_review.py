@@ -6,25 +6,31 @@ apply CSV changes, connect to brokers, or provide investment advice.
 
 from __future__ import annotations
 
-from src.reviewed_batch_proof import resolve_readiness_proof_profile
-
 import argparse
 import csv
+import hashlib
+import json
+import os
+import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
+from functools import lru_cache
 from io import StringIO
 from pathlib import Path
 from typing import Iterable
 
+from src.paths import DATA_PROFILE_ENV, resolve_data_profile, resolve_project_root
 from src.peer_evidence_quality import ALLOWED_PEER_ROLES, VALUATION_ANCHOR_ROLES
 from src.reviewed_batch import FreshnessStatus, readiness_freshness_status
+from src.reviewed_batch_proof import resolve_readiness_proof_profile
+from src.saved_peer_readiness import guard_saved_peer_rows
 
 
 DEFAULT_MD_OUTPUT = Path("outputs/peer_mapping_source_review.md")
 DEFAULT_CSV_OUTPUT = Path("outputs/peer_mapping_source_review.csv")
 PROJECT_STATUS_TOP_ACTIONS_PATH = Path("outputs/project_status_top_actions.csv")
 PEER_READINESS_PATH = Path("data/reports/peer_readiness_report.csv")
-CANONICAL_PEERS_PATH = Path("data/peers.csv")
 IMPORT_PEERS_PATH = Path("data/imports/peers.csv")
 DEFAULT_MIN_PEERS = 2
 SOURCE_REVIEW_COLUMNS = (
@@ -53,6 +59,7 @@ SOURCE_REVIEW_COLUMNS = (
     "candidate_context_count",
     "candidate_context_peers",
     "candidate_context_note",
+    "existing_pair_sha256",
 )
 REQUIRED_REVIEW_FIELDS = (
     "proposed_peer_ticker",
@@ -110,6 +117,7 @@ class PeerMappingReviewRow:
     candidate_context_count: str = "0"
     candidate_context_peers: str = ""
     candidate_context_note: str = "Candidate context was not loaded for this source-review row."
+    existing_pair_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -167,11 +175,87 @@ class PeerMappingPacketDecision:
     boundary: str
 
 
-def _read_csv(path: Path) -> list[dict[str, str]]:
+def peer_import_target() -> str:
+    """Return the project-relative import path used by the active profile."""
+    root = resolve_project_root()
+    data = resolve_data_profile(project_root=root).data_dir.relative_to(root)
+    return (data / "imports" / "peers.csv").as_posix()
+
+
+# Profile validation resolves filesystem paths. Cache just the validated name,
+# keyed by the environment choice, never the paths, evidence or command rows.
+@lru_cache(maxsize=3)
+def _validated_profile(name: str) -> str:
+    return resolve_readiness_proof_profile(name)
+
+
+def _command_profile() -> str:
+    return _validated_profile(os.environ.get(DATA_PROFILE_ENV, "default"))
+
+
+def _make_prefix(profile: str) -> str:
+    return "make" if profile == "default" else f"{DATA_PROFILE_ENV}={profile} make"
+
+
+def peer_make_prefix() -> str:
+    return _make_prefix(_command_profile())
+
+
+def peer_command_symbol(value: object) -> str:
+    ticker = value.strip().upper() if isinstance(value, str) else ""
+    if ticker in {"NAN", "NONE", "NULL"}:
+        return ""
+    return ticker if re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,19}", ticker) else ""
+
+
+def _peer_import_steps(ticker: str, profile: str) -> tuple[str, ...]:
+    symbol = peer_command_symbol(ticker)
+    if not symbol:
+        return ()
+    make = _make_prefix(profile)
+    return tuple(
+        f"{make} imports-{action} IMPORT_TICKERS={symbol} IMPORT_FILES=peers.csv"
+        for action in ("validate", "preview", "apply")
+    )
+
+
+def peer_preview_command(ticker: str) -> str:
+    """Copyable commands end at preview so the owner can inspect the exact changes."""
+    return " && ".join(_peer_import_steps(ticker, _command_profile())[:2])
+
+
+def peer_validation_sequence(ticker: str) -> str:
+    """Manual sequence. Apply is a separate decision after inspecting the preview."""
+    profile = _command_profile()
+    return _validation_sequence(_peer_import_steps(ticker, profile), profile)
+
+
+def _validation_sequence(steps: tuple[str, ...], profile: str) -> str:
+    if not steps:
+        return ""
+    make = _make_prefix(profile)
+    return " -> ".join((
+        *steps[:2], "review changed rows and rejected rows before applying", steps[2],
+        f"{make} reviewed-batch-compare PROFILE={profile} LANE=peers "
+        "BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd>",
+        f"{make} peer-mapping-queue TOP_N=25",
+    ))
+
+
+def _read_csv(path: Path, *, require_pair_keys: bool = False) -> list[dict[str, str]]:
     if not path.exists():
         return []
-    with path.open(newline="", encoding="utf-8") as handle:
-        return [dict(row) for row in csv.DictReader(handle)]
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle, strict=require_pair_keys)
+        if require_pair_keys:
+            headers = [name.strip().lower() for name in reader.fieldnames or ()]
+            if not {"ticker", "peer_ticker"}.issubset(headers) or len(set(headers)) != len(headers):
+                raise csv.Error("The peer file needs unambiguous ticker and peer_ticker columns.")
+            reader.fieldnames = headers
+        rows = list(reader)
+        if require_pair_keys and any(None in row or None in row.values() for row in rows):
+            raise csv.Error("A peer record does not match its column header.")
+        return rows
 
 
 def _split_tickers(value: str | Iterable[str] | None) -> tuple[str, ...]:
@@ -190,14 +274,14 @@ def _missing_mapping(row: dict[str, str]) -> bool:
 
 def _is_placeholder(value: object) -> bool:
     text = str(value or "").strip()
-    return not text or (text.startswith("<") and text.endswith(">"))
+    return text.lower() in {"", "none", "null", "nan"} or (text.startswith("<") and text.endswith(">"))
 
 
 def _csv_row(values: Iterable[object]) -> str:
     buffer = StringIO()
-    writer = csv.writer(buffer, lineterminator="")
+    writer = csv.writer(buffer, lineterminator="\r\n")
     writer.writerow([str(value or "").strip() for value in values])
-    return buffer.getvalue()
+    return buffer.getvalue().removesuffix("\r\n")
 
 
 def _shell_assignment(name: str, value: object) -> str:
@@ -210,6 +294,15 @@ def peer_mapping_import_csv_header() -> str:
 
 def peer_mapping_source_review_missing_fields(row: PeerMappingReviewRow) -> tuple[str, ...]:
     missing = [field for field in REQUIRED_REVIEW_FIELDS if _is_placeholder(getattr(row, field))]
+    if "proposed_peer_ticker" not in missing and not peer_command_symbol(row.proposed_peer_ticker):
+        missing.append("proposed_peer_ticker_invalid")
+    if row.existing_pair_sha256:
+        for field in ("as_of_date", "review_date"):
+            if field not in missing:
+                try:
+                    date.fromisoformat(str(getattr(row, field)).strip())
+                except ValueError:
+                    missing.append(f"{field}_invalid")
     peer_role = str(row.peer_role or "").strip().lower()
     anchor_decision = str(row.valuation_anchor_eligible or "").strip().lower()
     if not _is_placeholder(row.peer_role) and peer_role not in ALLOWED_PEER_ROLES:
@@ -231,6 +324,12 @@ def peer_mapping_import_row_scaffold(row: PeerMappingReviewRow) -> str:
     missing = peer_mapping_source_review_missing_fields(row)
     if missing:
         return f"blocked until reviewed fields are filled: {', '.join(missing)}"
+    if row.existing_pair_sha256:
+        return "blocked until the write-back guard verifies the original relationship and staged rows"
+    return _import_csv_row(row)
+
+
+def _import_csv_row(row: PeerMappingReviewRow) -> str:
     return _csv_row(
         (
             row.ticker,
@@ -249,7 +348,21 @@ def peer_mapping_import_row_scaffold(row: PeerMappingReviewRow) -> str:
 
 
 def peer_mapping_source_review_completion(row: PeerMappingReviewRow, freshness: FreshnessStatus) -> PeerMappingReviewCompletion:
-    if freshness.status in {"missing", "stale"}:
+    if not peer_command_symbol(row.ticker):
+        return PeerMappingReviewCompletion(
+            status="blocked_by_ticker",
+            missing_fields=("ticker_invalid",),
+            next_safe_action="Select one valid company ticker for peer review.",
+            import_row_scaffold="blocked until a valid company is selected",
+        )
+    if row.target_file != peer_import_target():
+        return PeerMappingReviewCompletion(
+            status="blocked_by_profile",
+            missing_fields=("profile_target_mismatch",),
+            next_safe_action="Reopen the review in its original profile or build a new packet for this profile.",
+            import_row_scaffold="blocked because the peer import target belongs to a different profile",
+        )
+    if freshness.status in {"missing", "stale"} or (row.existing_pair_sha256 and freshness.status != "current"):
         return PeerMappingReviewCompletion(
             status="blocked_by_freshness",
             missing_fields=("freshness",),
@@ -262,6 +375,13 @@ def peer_mapping_source_review_completion(row: PeerMappingReviewRow, freshness: 
             status="needs_field_fills",
             missing_fields=missing,
             next_safe_action=f"Fill {', '.join(missing)} for {row.ticker} / {row.mapping_slot}; keep peer valuation locked.",
+            import_row_scaffold=peer_mapping_import_row_scaffold(row),
+        )
+    if row.existing_pair_sha256:
+        return PeerMappingReviewCompletion(
+            status="needs_writeback_guard",
+            missing_fields=(),
+            next_safe_action="Run the write-back guard with the saved pair fingerprint before replacing any staged row.",
             import_row_scaffold=peer_mapping_import_row_scaffold(row),
         )
     return PeerMappingReviewCompletion(
@@ -278,11 +398,15 @@ def peer_mapping_import_preview(row: PeerMappingReviewRow, freshness: FreshnessS
     ready = completion.status == "ready_for_import_row_scaffold"
     csv_row = completion.import_row_scaffold if ready else ""
     status = "ready_for_validate_preview" if ready else completion.status
-    validation_command = "make imports-validate IMPORT_TICKERS=<ticker> && make imports-preview IMPORT_TICKERS=<ticker>"
+    make = _make_prefix(selected_profile)
+    steps = ()
+    if not row.existing_pair_sha256 and completion.status != "blocked_by_profile":
+        steps = _peer_import_steps(row.ticker, selected_profile)
+    validation_command = " && ".join(steps[:2])
     apply_boundary = (
-        "Run make imports-apply IMPORT_TICKERS=<ticker> only after imports-preview and rejected-row reports are reviewed."
+        f"Run {steps[2]} only after imports-preview and rejected-row reports are reviewed."
         if ready
-        else "Do not edit or apply data/imports/peers.csv until the source-review row is completion-ready."
+        else f"Do not edit or apply {row.target_file} until the source-review row is completion-ready."
     )
     return PeerMappingImportPreview(
         status=status,
@@ -291,7 +415,10 @@ def peer_mapping_import_preview(row: PeerMappingReviewRow, freshness: FreshnessS
         target_file=row.target_file,
         validation_command=validation_command,
         apply_boundary=apply_boundary,
-        post_apply_proof=f"make readiness-snapshot PROFILE={selected_profile} && make imports-validate IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-preview IMPORT_TICKERS=<ticker-or-reviewed-batch> && make imports-apply IMPORT_TICKERS=<ticker-or-reviewed-batch> && make reviewed-batch-compare PROFILE={selected_profile} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> && make peer-mapping-queue TOP_N=25",
+        post_apply_proof=(
+            f"{make} readiness-snapshot PROFILE={selected_profile} -> {_validation_sequence(steps, selected_profile)}"
+            if validation_command else ""
+        ),
     )
 
 
@@ -317,6 +444,15 @@ def peer_mapping_packet_decision(packet: PeerMappingSourceReviewPacket) -> PeerM
 
     for row in packet.rows:
         completion = peer_mapping_source_review_completion(row, packet.freshness)
+        if completion.status == "needs_writeback_guard":
+            return PeerMappingPacketDecision(
+                status=completion.status,
+                answer=f"Check the saved {row.ticker} / {row.proposed_peer_ticker} pair before staging this revision.",
+                next_safe_action=completion.next_safe_action,
+                candidate_context_state=row.candidate_context_state,
+                trusted_peer_proof_state="locked",
+                boundary="Review fields alone cannot establish peer valuation readiness.",
+            )
         if completion.status == "ready_for_import_row_scaffold":
             return PeerMappingPacketDecision(
                 status="ready_for_validate_preview",
@@ -355,19 +491,57 @@ def peer_mapping_packet_decision(packet: PeerMappingSourceReviewPacket) -> PeerM
     )
 
 
-def _peer_pair_exists(root: Path, ticker: str, peer_ticker: str) -> tuple[str, ...]:
-    matches: list[str] = []
-    ticker_key = str(ticker or "").strip().upper()
-    peer_key = str(peer_ticker or "").strip().upper()
-    for relative_path in (CANONICAL_PEERS_PATH, IMPORT_PEERS_PATH):
-        path = root / relative_path
-        for row in _read_csv(path):
-            existing_ticker = str(row.get("ticker") or "").strip().upper()
-            existing_peer = str(row.get("peer_ticker") or "").strip().upper()
-            if existing_ticker == ticker_key and existing_peer == peer_key:
-                matches.append(str(relative_path))
-                break
-    return tuple(matches)
+def _held_issuers(root: Path, data_dir: Path, tickers: tuple[str, ...]) -> set[str]:
+    # Use the same policy as Data Health, including pre-review reports that
+    # originally counted trend-ready companies as valuation-ready.
+    rows = [
+        row for row in _read_csv(data_dir / "reports" / PEER_READINESS_PATH.name)
+        if peer_command_symbol(row.get("ticker")) in tickers
+    ]
+    return {
+        peer_command_symbol(row["ticker"]) for row in guard_saved_peer_rows(rows, root=root)
+        if row.get("peer_blocker_type") == "peer_comparability_unreviewed"
+        and row.get("mapping_status") != "excluded"
+    }
+
+
+def _pair_digest(profile: str, record: dict[str, str]) -> str:
+    """Bind the review to a particular profile, pair and prior evidence."""
+    fields = {key: value.strip() for key, value in record.items() if value and value.strip()}
+    payload = json.dumps([profile, fields], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _pair_check(root: Path, row: PeerMappingReviewRow) -> tuple[tuple[str, ...], str]:
+    profile = resolve_data_profile(project_root=root)
+    ticker = peer_command_symbol(row.ticker)
+    peer = peer_command_symbol(row.proposed_peer_ticker)
+    paths = (profile.data_dir / "peers.csv", profile.data_dir / "imports/peers.csv")
+    matches = []
+    for path in paths:
+        try:
+            records = _read_csv(path, require_pair_keys=bool(row.existing_pair_sha256))
+        except (OSError, UnicodeError, csv.Error):
+            return (), "peer_file_unreadable"
+        matches.append([
+            item for item in records
+            if peer_command_symbol(item.get("ticker")) == ticker
+            and peer_command_symbol(item.get("peer_ticker")) == peer
+        ])
+    duplicates = tuple(str(path.relative_to(resolve_project_root(root))) for path, hits in zip(paths, matches) if hits)
+    if not row.existing_pair_sha256 or any(len(hits) > 1 for hits in matches):
+        return duplicates, "duplicate_peer_pair" if duplicates else ""
+
+    canonical, staged = matches
+    if (
+        not ticker or not peer or not canonical
+        or _pair_digest(profile.name, canonical[0]) != row.existing_pair_sha256
+        or ticker not in _held_issuers(root, profile.data_dir, (ticker,))
+    ):
+        return (), "existing_peer_changed"
+    if staged and _pair_digest(profile.name, staged[0]) != row.existing_pair_sha256:
+        return (), "staged_peer_conflict"
+    return (), ""
 
 
 def peer_mapping_proof_record_missing_fields(guard_status: str) -> tuple[str, ...]:
@@ -390,12 +564,12 @@ def peer_mapping_proof_record_command(row: PeerMappingReviewRow, guard_status: s
     review_date = str(row.review_date or "").strip()
     batch_date = review_date.replace("-", "") if review_date and not _is_placeholder(review_date) else "YYYYMMDD"
     batch_id = f"RB-PEER-{ticker}-{peer_ticker}-{batch_date}" if ticker and peer_ticker else "RB-PEER-<ticker>-<peer>-<yyyymmdd>"
-    source_files = f"{IMPORT_PEERS_PATH}; {row.source}" if row.source and not _is_placeholder(row.source) else str(IMPORT_PEERS_PATH)
-    command_run = (
-        "make peer-mapping-writeback-guard ... && make imports-validate IMPORT_TICKERS=<ticker> && make imports-preview IMPORT_TICKERS=<ticker>"
-        if guard_status == "ready_for_validate_preview"
-        else "make peer-mapping-writeback-guard ..."
-    )
+    source_files = f"{row.target_file}; {row.source}" if row.source and not _is_placeholder(row.source) else row.target_file
+    profile = _command_profile()
+    make = _make_prefix(profile)
+    command_run = f"{make} peer-mapping-writeback-guard ..."
+    if guard_status == "ready_for_validate_preview":
+        command_run += " && " + " && ".join(_peer_import_steps(row.ticker, profile)[:2])
     values = {
         "BATCH_ID": batch_id,
         "LANE": "peers",
@@ -415,7 +589,7 @@ def peer_mapping_proof_record_command(row: PeerMappingReviewRow, guard_status: s
         "NOTES": "peer row remains research-only until validate, preview, apply decision, readiness, and proof review pass",
     }
     assignments = " ".join(_shell_assignment(name, value) for name, value in values.items())
-    return f"DRY_RUN=1 make reviewed-batch-proof-record {assignments}"
+    return f"DRY_RUN=1 {make} reviewed-batch-proof-record {assignments}"
 
 
 def build_peer_mapping_writeback_guard(root: Path | str, row: PeerMappingReviewRow) -> PeerMappingWriteBackGuard:
@@ -430,9 +604,20 @@ def build_peer_mapping_writeback_guard(root: Path | str, row: PeerMappingReviewR
     peer_ticker = str(row.proposed_peer_ticker or "").strip().upper()
     if ticker and peer_ticker and ticker == peer_ticker:
         blocking_reasons.append("self_peer")
-    duplicate_sources = _peer_pair_exists(root, ticker, peer_ticker)
-    if duplicate_sources:
-        blocking_reasons.append("duplicate_peer_pair")
+    duplicate_sources, pair_issue = _pair_check(root, row)
+    if pair_issue:
+        blocking_reasons.append(pair_issue)
+    if row.existing_pair_sha256 and not blocking_reasons and preview.status == "needs_writeback_guard":
+        preview = replace(
+            preview,
+            csv_row=_import_csv_row(row),
+            validation_command=peer_preview_command(ticker),
+            apply_boundary=(
+                "Align the staged columns to the CSV header above, preserving values by name. "
+                "If this pair is already staged, replace the matching row instead of appending a duplicate. "
+                "Inspect all staged peers for this ticker in the preview. Valuation remains locked."
+            ),
+        )
     status = "ready_for_validate_preview" if not blocking_reasons else "blocked"
     csv_row = preview.csv_row if status == "ready_for_validate_preview" else ""
     apply_boundary = (
@@ -494,13 +679,15 @@ def _candidate_tickers_with_source(root: Path, top_n: int, tickers: tuple[str, .
     if tickers:
         return tickers[: max(top_n, 0)], "explicit_tickers"
     candidates: list[str] = []
-    top_actions = _read_csv(root / PROJECT_STATUS_TOP_ACTIONS_PATH)
+    profile = resolve_data_profile(project_root=root)
+    top_actions = _read_csv(profile.outputs_dir / PROJECT_STATUS_TOP_ACTIONS_PATH.name)
+    targets = {str(IMPORT_PEERS_PATH), peer_import_target()}
     selection_source = ""
     for row in top_actions:
         dataset = str(row.get("dataset") or "").strip().lower()
         target_file = str(row.get("target_file") or "").strip()
         ticker = str(row.get("ticker") or "").strip().upper()
-        if dataset == "peers" and target_file == "data/imports/peers.csv" and ticker and ticker not in candidates:
+        if dataset == "peers" and target_file in targets and ticker and ticker not in candidates:
             candidates.append(ticker)
             selection_source = "project_status_top_actions"
         if len(candidates) >= top_n:
@@ -526,7 +713,7 @@ def _candidate_tickers_with_source(root: Path, top_n: int, tickers: tuple[str, .
                 selection_source = "peer_mapping_queue"
         if len(candidates) >= top_n:
             return tuple(candidates), selection_source or "peer_mapping_queue"
-    rows = _read_csv(root / PEER_READINESS_PATH)
+    rows = _read_csv(profile.data_dir / "reports" / PEER_READINESS_PATH.name)
     for row in rows:
         ticker = str(row.get("ticker") or "").strip().upper()
         if ticker and ticker not in candidates and _missing_mapping(row):
@@ -593,9 +780,53 @@ def build_peer_mapping_source_review_packet(
     selected_tickers = _split_tickers(tickers)
     freshness = readiness_freshness_status(root)
     candidates, selection_source = _candidate_tickers_with_source(root, top_n, selected_tickers)
-    candidate_context = _candidate_context_by_ticker(root)
     review_rows: list[PeerMappingReviewRow] = []
+    profile = _command_profile()
+    data_dir = resolve_data_profile(profile, project_root=root).data_dir
+    held = _held_issuers(root, data_dir, candidates) if selected_tickers else set()
+    try:
+        canonical = _read_csv(data_dir / "peers.csv", require_pair_keys=True) if held else []
+    except (OSError, UnicodeError, csv.Error):
+        canonical = []
+    candidate_context = _candidate_context_by_ticker(root) if set(candidates) - held else {}
+    make = _make_prefix(profile)
+    target = peer_import_target()
     for ticker in candidates:
+        steps = _peer_import_steps(ticker, profile)
+        if not steps:
+            continue
+        if ticker in held:
+            pairs: dict[str, list[dict[str, str]]] = {}
+            for record in canonical:
+                peer = peer_command_symbol(record.get("peer_ticker"))
+                if peer_command_symbol(record.get("ticker")) == ticker and peer and peer != ticker:
+                    pairs.setdefault(peer, []).append(record)
+            for peer, records in pairs.items():
+                if len(records) != 1:
+                    continue
+                original = records[0]
+                review_rows.append(PeerMappingReviewRow(
+                    ticker=ticker,
+                    mapping_slot=f"existing_{peer}",
+                    proposed_peer_ticker=peer,
+                    peer_group=original.get("peer_group") or "<reviewed peer group>",
+                    sector=original.get("sector") or "",
+                    industry=original.get("industry") or "",
+                    source=original.get("source") or "<durable URL or local document reference>",
+                    as_of_date=original.get("as_of_date") or "<YYYY-MM-DD>",
+                    relationship_rationale="<why this source supports the peer relationship>",
+                    reviewer="<reviewer>",
+                    review_date="<YYYY-MM-DD>",
+                    source_proof_status="needs_review",
+                    import_row_ready="no",
+                    target_file=target,
+                    focus_command=f"{make} focus-peers TICKER={ticker}",
+                    existing_pair_sha256=_pair_digest(profile, original),
+                    validation_sequence="Review the saved source and comparability. Check the original pair with the write-back guard before staging.",
+                    do_not_proceed_if="The saved source does not support this pair, the original pair changed or a staged row conflicts.",
+                ))
+            continue
+        sequence = f"{make} templates -> fill reviewed peer rows -> " + _validation_sequence(steps, profile)
         context = candidate_context.get(
             ticker,
             {
@@ -625,15 +856,9 @@ def build_peer_mapping_source_review_packet(
                     review_date="<YYYY-MM-DD>",
                     source_proof_status="needs_review",
                     import_row_ready="no",
-                    target_file="data/imports/peers.csv",
-                    focus_command=f"make focus-peers TICKER={ticker}",
-                    validation_sequence=(
-                        "make templates -> fill reviewed peer rows -> "
-                        f"make imports-validate IMPORT_TICKERS={ticker} -> "
-                        f"make imports-preview IMPORT_TICKERS={ticker} -> "
-                        f"make imports-apply IMPORT_TICKERS={ticker} -> "
-                        f"make reviewed-batch-compare PROFILE={resolve_readiness_proof_profile()} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> -> make peer-mapping-queue TOP_N=25"
-                    ),
+                    target_file=target,
+                    focus_command=f"{make} focus-peers TICKER={ticker}",
+                    validation_sequence=sequence,
                     do_not_proceed_if=(
                         "source does not name the peer relationship or comparable business context; "
                         "source is only sector/theme similarity; URL/document reference is missing; "
@@ -688,7 +913,7 @@ def render_peer_mapping_source_review_markdown(packet: PeerMappingSourceReviewPa
         "- Accepted proof: a durable URL or local document that names the peer relationship or supports comparable business context.",
         "- Rejected shortcuts: memory, popularity, sector/theme similarity alone, row-count convenience, or placeholders.",
         "- Candidate context: local classification leads may help source review, but remain `candidate_context_only` and never count as trusted peer proof.",
-        "- Validation path: `make imports-validate IMPORT_TICKERS=<ticker> -> make imports-preview IMPORT_TICKERS=<ticker> -> make imports-apply IMPORT_TICKERS=<ticker>` only after source review.",
+        "- Use the validation steps for each reviewed company below. Check the preview and any rejected rows before applying changes to peers.csv.",
         f"- Post-run proof: `make readiness-snapshot PROFILE={selected_profile} -> reviewed validate/preview/apply -> make reviewed-batch-compare PROFILE={selected_profile} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> -> make peer-mapping-queue TOP_N=25`.",
         "- Import row scaffold appears only after source proof status and required review fields are filled.",
         "",
@@ -723,6 +948,8 @@ def render_peer_mapping_source_review_markdown(packet: PeerMappingSourceReviewPa
                 f"- Peer group: `{row.peer_group}`",
                 f"- Peer role: `{row.peer_role}`",
                 f"- Source: `{row.source}`",
+                f"- Source as-of date: `{row.as_of_date}`",
+                f"- Existing pair SHA-256: `{row.existing_pair_sha256 or '-'}`",
                 f"- Relationship rationale: `{row.relationship_rationale}`",
                 f"- Comparability basis: `{row.comparability_basis}`",
                 f"- Valuation anchor eligible: `{row.valuation_anchor_eligible}`",
@@ -757,7 +984,7 @@ def render_peer_mapping_source_review_preview(packet: PeerMappingSourceReviewPac
     lines = [
         "Peer mapping source review preview",
         "Research-only: review peer mapping source proof before editing import rows; no broker integration, no auto-trading, and no direct buy/sell instructions.",
-        f"status: preview",
+        "status: preview",
         f"packet_status: {status}",
         f"freshness_status: {packet.freshness.status}",
         f"first_answer_status: {decision.status}",
@@ -770,6 +997,15 @@ def render_peer_mapping_source_review_preview(packet: PeerMappingSourceReviewPac
         f"tickers: {','.join(packet.tickers) if packet.tickers else '-'}",
         "message: Previewed peer mapping source-review packet; no Markdown or CSV artifacts were written.",
     ]
+    existing = [r for r in packet.rows if r.existing_pair_sha256]
+    if existing:
+        lines.append("Existing relationships for source review. Valuation remains locked.")
+        for pair in existing:
+            lines.append(
+                f"- {pair.ticker} / {pair.proposed_peer_ticker} | {pair.peer_group} | "
+                f"{pair.source} | {pair.as_of_date} | EXISTING_PAIR_SHA256={pair.existing_pair_sha256}"
+            )
+        lines.append("Review role, rationale, comparability and eligibility. Supply the matching EXISTING_PAIR_SHA256 to the write-back guard.")
     if packet.rows:
         row = packet.rows[0]
         completion = peer_mapping_source_review_completion(row, packet.freshness)
@@ -800,9 +1036,12 @@ def render_peer_mapping_source_review_preview(packet: PeerMappingSourceReviewPac
 def write_peer_mapping_source_review_packet(
     packet: PeerMappingSourceReviewPacket,
     *,
-    md_output: Path = DEFAULT_MD_OUTPUT,
-    csv_output: Path = DEFAULT_CSV_OUTPUT,
+    md_output: Path | None = None,
+    csv_output: Path | None = None,
 ) -> None:
+    outputs = resolve_data_profile().outputs_dir
+    md_output = md_output or outputs / DEFAULT_MD_OUTPUT.name
+    csv_output = csv_output or outputs / DEFAULT_CSV_OUTPUT.name
     md_output.parent.mkdir(parents=True, exist_ok=True)
     md_output.write_text(render_peer_mapping_source_review_markdown(packet), encoding="utf-8")
     csv_output.parent.mkdir(parents=True, exist_ok=True)
@@ -818,11 +1057,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--root", default=".", help="Project root.")
     parser.add_argument("--top-n", type=int, default=10)
     parser.add_argument("--tickers", default="", help="Optional comma-separated ticker scope.")
-    parser.add_argument("--md-output", default=str(DEFAULT_MD_OUTPUT))
-    parser.add_argument("--csv-output", default=str(DEFAULT_CSV_OUTPUT))
-    parser.add_argument("--dry-run", action="store_true", help="Preview without writing Markdown or CSV artifacts.")
+    parser.add_argument("--md-output", type=Path)
+    parser.add_argument("--csv-output", type=Path)
+    parser.add_argument("--dry-run", "--preview", action="store_true", help="Preview without writing Markdown or CSV artifacts.")
     parser.add_argument("--print", action="store_true", help="Print packet Markdown after writing outputs, or during dry run.")
     parser.add_argument("--guard-writeback", action="store_true", help="Preview one reviewed peer import row and block unsafe write-back.")
+    parser.add_argument("--existing-pair-sha256", default="", help="For revisions only, the original pair fingerprint from the selected profile's review packet.")
     parser.add_argument("--ticker", default="<ticker>")
     parser.add_argument("--peer-ticker", default="<source-backed peer ticker>")
     parser.add_argument("--peer-group", default="<reviewed peer group>")
@@ -838,7 +1078,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--review-date", default="<YYYY-MM-DD>")
     parser.add_argument("--source-proof-status", default="needs_review")
     parser.add_argument("--import-row-ready", default="no")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.existing_pair_sha256 and not args.guard_writeback:
+        parser.error("--existing-pair-sha256 requires --guard-writeback")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -848,6 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
             ticker=str(args.ticker).strip().upper(),
             mapping_slot="peer_1",
             proposed_peer_ticker=str(args.peer_ticker).strip().upper(),
+            existing_pair_sha256=args.existing_pair_sha256.strip(),
             peer_group=args.peer_group,
             sector=args.sector,
             industry=args.industry,
@@ -861,14 +1105,10 @@ def main(argv: list[str] | None = None) -> int:
             review_date=args.review_date,
             source_proof_status=args.source_proof_status,
             import_row_ready=args.import_row_ready,
-            target_file=str(IMPORT_PEERS_PATH),
-            focus_command=f"make focus-peers TICKER={str(args.ticker).strip().upper()}",
-            validation_sequence=(
-                f"make imports-validate IMPORT_TICKERS={str(args.ticker).strip().upper()} -> "
-                f"make imports-preview IMPORT_TICKERS={str(args.ticker).strip().upper()} -> "
-                f"make imports-apply IMPORT_TICKERS={str(args.ticker).strip().upper()} -> "
-                f"make reviewed-batch-compare PROFILE={resolve_readiness_proof_profile()} LANE=peers BATCH_ID=<reviewed_batch_id> REVIEW_DATE=<yyyy-mm-dd> -> make peer-mapping-queue TOP_N=25"
-            ),
+            target_file=peer_import_target(),
+            focus_command=(f"{peer_make_prefix()} focus-peers TICKER={peer_command_symbol(args.ticker)}"
+                           if peer_command_symbol(args.ticker) else ""),
+            validation_sequence=peer_validation_sequence(str(args.ticker).strip().upper()),
             do_not_proceed_if=(
                 "source does not name the peer relationship or comparable business context; "
                 "source is only sector/theme similarity; duplicate or self-peer row is detected; "
@@ -886,12 +1126,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print(render_peer_mapping_source_review_markdown(packet) if args.print else render_peer_mapping_source_review_preview(packet))
         return 0
-    write_peer_mapping_source_review_packet(packet, md_output=Path(args.md_output), csv_output=Path(args.csv_output))
+    outputs = resolve_data_profile(project_root=args.root).outputs_dir
+    md_output = args.md_output or outputs / DEFAULT_MD_OUTPUT.name
+    csv_output = args.csv_output or outputs / DEFAULT_CSV_OUTPUT.name
+    write_peer_mapping_source_review_packet(packet, md_output=md_output, csv_output=csv_output)
     if args.print:
         print(render_peer_mapping_source_review_markdown(packet))
     else:
-        print(f"Wrote {args.md_output}")
-        print(f"Wrote {args.csv_output}")
+        print(f"Wrote {md_output}")
+        print(f"Wrote {csv_output}")
         print(f"Freshness status: {packet.freshness.status} - {packet.freshness.message}")
         print(f"Review rows: {len(packet.rows)}")
     return 0

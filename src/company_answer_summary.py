@@ -13,6 +13,7 @@ from src.online_peer_valuation_ui import _link, _multiple, _number, _reason
 from src.online_research_history_view import validated_online_price_history
 from src.sec_native_quarter_comparisons import BASES, quarter_changes
 from src.sec_quarterly_history import validated_quarterly_history
+from src.source_request_status import source_request_message
 
 
 COMPANY_ANSWERS_STYLE = """
@@ -76,7 +77,10 @@ def _price_answer(ticker, prices, association):
         if source.get('status') in {None, 'not_requested'}:
             return _card('price', 'Close not requested', 'Refresh financials and prices to load an observation.',
                          ('The result shows a completed daily close and its trading date.',))
-        reason = _PRICE_GAPS.get(source.get('reason'))
+        reason = (
+            source_request_message('Yahoo daily prices', source.get('transport_status'))
+            or _PRICE_GAPS.get(source.get('reason'))
+        )
         links = (('Yahoo daily price request', price_source_url(ticker.replace('.', '-'))),) if reason and source.get('ticker') == ticker else ()
         reason = reason or 'The closing price source is unverified'
         return _card('price', _GAP_VALUES['price'], reason, (reason,), links)

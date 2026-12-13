@@ -1,6 +1,5 @@
 """Run the local dashboard under one fixed, synthetic profile per server."""
 
-from dataclasses import replace
 from functools import lru_cache
 import socket
 
@@ -17,11 +16,11 @@ def _configure(store, profile, unexpected_requests):
         online_company_prices,
         online_research_context_store,
         online_research_tools_ui,
+        paths,
         sec_annual_history,
         sec_research_review_ui,
     )
 
-    build_profile = dashboard.build_profile_context
     read_peers = company_workbench_ui.get_online_peer_valuation
 
     def reject(*args, **kwargs):
@@ -45,10 +44,14 @@ def _configure(store, profile, unexpected_requests):
     # Streamlit script runs after a top-level navigation.
     patch = MonkeyPatch()
     for module in (company_research_notes, online_research_context_store,
-                   online_research_tools_ui, sec_research_review_ui):
+                   online_research_tools_ui,
+        paths, sec_research_review_ui):
         patch.setattr(module, "PROJECT_ROOT", store)
-    patch.setattr(dashboard, "build_profile_context",
-                  lambda *args, **kwargs: replace(build_profile(*args, **kwargs), profile_key=profile))
+    # Monitor and exact replay resolve the profile before building the full model context.
+    # Keep the shared demo inputs while binding all saved evidence to the synthetic profile.
+    patch.setitem(paths._DATA_PROFILE_PATHS, profile, paths._DATA_PROFILE_PATHS["demo"])
+    patch.setitem(paths.PROFILE_LABELS, profile, paths.PROFILE_LABELS["demo"])
+    patch.setenv(paths.DATA_PROFILE_ENV, profile)
     patch.setattr(socket.socket, "connect", loopback_only(socket.socket.connect))
     patch.setattr(socket.socket, "connect_ex", loopback_only(socket.socket.connect_ex))
     patch.setattr(dashboard, "search_sec_company_candidates", reject)

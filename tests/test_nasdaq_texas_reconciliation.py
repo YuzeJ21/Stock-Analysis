@@ -1,3 +1,5 @@
+import pytest
+
 from src.nasdaq_texas_reconciliation import (
     EQUITY_COVERS,
     FUND_COHORTS,
@@ -85,14 +87,23 @@ def test_public_directory_presence_does_not_establish_nasdaq_texas_roster_member
     assert 'archiveheadlines' in detail
 
 
-def test_discover_places_dated_nasdaq_texas_evidence_inside_us_listings(monkeypatch):
+@pytest.mark.parametrize('refresh', ['idle', 'failed', 'loaded'])
+def test_discover_places_dated_nasdaq_texas_evidence_inside_us_listings(monkeypatch, refresh):
     from src import dashboard
     from src import online_peer_coverage_ui, self_service_research_coverage_ui
+    from src.online_coverage_checkpoint import SESSION_RECEIPT_KEY
+    from src.online_research_tools_ui import SEC_AGENT_KEY
 
     stack = []
     rendered = []
+    actions = []
+    old_receipt = {'checkpoint_digest': 'a' * 64}
+    new_receipt = {'checkpoint_digest': 'b' * 64}
+    identification = 'Owner research owner@example.test'
 
     class Scope:
+        open = True
+
         def __init__(self, label):
             self.label = label
 
@@ -104,7 +115,7 @@ def test_discover_places_dated_nasdaq_texas_evidence_inside_us_listings(monkeypa
             stack.pop()
 
     class StreamlitStub:
-        session_state = {}
+        session_state = {SESSION_RECEIPT_KEY: old_receipt, SEC_AGENT_KEY: identification}
 
         def expander(self, label, **_):
             return Scope(label)
@@ -119,7 +130,7 @@ def test_discover_places_dated_nasdaq_texas_evidence_inside_us_listings(monkeypa
             return Scope(label)
 
         def button(self, *_args, **_kwargs):
-            return False
+            return refresh != 'idle' and _kwargs.get('key') == 'online-us-universe-load'
 
         def checkbox(self, label, **_):
             rendered.append((tuple(stack), label))
@@ -131,17 +142,44 @@ def test_discover_places_dated_nasdaq_texas_evidence_inside_us_listings(monkeypa
         caption = markdown
         subheader = markdown
 
+    def handle_checkpoint(state, *, new_run_requested=False, **_):
+        if not new_run_requested:
+            return {'status': 'idle'}
+        actions.append('capture')
+        assert state is not StreamlitStub.session_state
+        state[SESSION_RECEIPT_KEY] = new_receipt
+        return {'status': 'run_prepared'}
+
+    def load_universe(state, *, user_agent, load_requested):
+        assert user_agent == identification
+        if not load_requested:
+            return {'status': 'unavailable'}
+        actions.append('load')
+        assert state[SESSION_RECEIPT_KEY] == old_receipt
+        result = {'status': 'inspection_only', 'inventory': {}, 'coverage': {}}
+        if refresh == 'failed':
+            result['inventory_refresh_error'] = 'listing_source_unavailable'
+        return result
+
+    def coverage_tool(*, user_agent, **_):
+        assert user_agent == identification
+        return {'status': 'unavailable'}
+
+    monkeypatch.delenv('SEC_USER_AGENT', raising=False)
     monkeypatch.setattr(dashboard, 'st', StreamlitStub())
     monkeypatch.setattr(online_peer_coverage_ui, 'render_peer_coverage', lambda *_a, **_k: None)
     monkeypatch.setattr(self_service_research_coverage_ui, 'render_self_service_coverage', lambda *_a: None)
-    monkeypatch.setattr(dashboard, 'handle_coverage_checkpoint_action', lambda *_a, **_k: {'status': 'idle'})
-    monkeypatch.setattr(dashboard, 'get_online_us_universe', lambda *_a, **_k: {'status': 'unavailable'})
+    monkeypatch.setattr(dashboard, 'handle_coverage_checkpoint_action', handle_checkpoint)
+    monkeypatch.setattr(dashboard, 'get_online_us_universe', load_universe)
     monkeypatch.setattr(dashboard, 'universe_coverage_html', lambda *_a: '')
-    monkeypatch.setattr(dashboard, 'get_listing_classification', lambda *_a, **_k: {'status': 'unavailable'})
-    monkeypatch.setattr(dashboard, 'get_online_coverage_study', lambda *_a, **_k: {'status': 'unavailable'})
+    monkeypatch.setattr(dashboard, 'get_listing_classification', lambda _state, **kwargs: coverage_tool(**kwargs))
+    monkeypatch.setattr(dashboard, 'get_online_coverage_study', lambda _state, **kwargs: coverage_tool(**kwargs))
     monkeypatch.setattr(dashboard, 'coverage_study_html', lambda *_a: '')
 
     dashboard.render_online_coverage_study()
+
+    assert actions == ([] if refresh == 'idle' else ['capture', 'load'])
+    assert StreamlitStub.session_state[SESSION_RECEIPT_KEY] == (new_receipt if refresh == 'loaded' else old_receipt)
 
     path = ('Coverage studies', 'U.S. listings', 'Nasdaq Texas (NTX) listing check')
     assert (path, 'Show Nasdaq Texas security evidence') in rendered

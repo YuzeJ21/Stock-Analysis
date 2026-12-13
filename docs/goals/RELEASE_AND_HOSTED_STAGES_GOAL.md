@@ -1,7 +1,7 @@
 # Execution goals: release and hosted stages
 
-Updated December 2, 2026. External participant feedback remains deferred.
-The public static demo is available; the protected hosted workspace has no
+Updated December 5, 2026. External participant feedback remains deferred.
+The public static demo is available, and the protected hosted workspace has no
 verified deployment. These stages retain that distinction.
 
 ## Stage 1 — release preparation
@@ -23,17 +23,17 @@ files implicated by confirmed regressions. Reuse the existing workflows in
 The prior release merged through [PR #129](https://github.com/YuzeJ21/Stock-Analysis/pull/129)
 at `5a729ee90db1f93082194a6d5cbd4d852a87fea0`; its tree matches the fully
 verified `42cbae2745d58993f743258d6e2a33925ce8ca77` release. The retained-evidence
-follow-up is [draft PR #130](https://github.com/YuzeJ21/Stock-Analysis/pull/130),
-targeting `main`. At `f9e18b06433e739196409341e7352791cc0fc27a`, its focused
-workflow passed 672 checks with zero skips. These results do not establish
-complete release verification for a later candidate.
+follow-up merged at `caa1b790`. Its verified candidate `c7b685c4` passed 10,870
+full-suite tests, three optional skips, six mandatory desktop and phone
+journeys, and all six research route renders.
+[PR #130](https://github.com/YuzeJ21/Stock-Analysis/pull/130)
 
-The complete 1,237-file candidate was restored from existing Git objects and
-hash-verified retained files. Its tree is
-`4ad5edf001a199c24b0b8a959061ca9600bfa8f7`. The original local checkout and its
-private outputs were preserved. Local network and loopback restrictions prevent
-dashboard startup/browser verification here; the existing GitHub runners execute
-those checks against the synchronized candidate.
+The storage probe is a separate draft targeting `main`. Its checks measure
+filesystem capabilities on the volume where they run.
+[PR #131](https://github.com/YuzeJ21/Stock-Analysis/pull/131)
+
+The Mac app has a separate local checkpoint. Attribute any Mac verification to
+that exact revision and environment. [Mac goals](LOCAL_RESEARCH_WORKFLOW_GOAL.md#owner-only-stabilization)
 
 Acceptance: every required job completes successfully on the candidate. Record
 the resulting CI evidence in the PR and roadmap without attributing older
@@ -44,7 +44,7 @@ case, three skips and four warnings in 3,213 seconds. The preview rejected an
 empty Reviewer after the helper filled multiple rerendering widgets without
 settling each one. The helper now blurs, settles and checks every field, then
 rechecks the complete draft before preview. It retains all authorization, audit,
-save and isolation assertions. The corrected candidate requires fresh verification.
+save and isolation assertions. The corrected candidate passed before integration.
 
 ## Stage 2 — owner-only hosted trial
 

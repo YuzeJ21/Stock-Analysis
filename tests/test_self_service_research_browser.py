@@ -108,8 +108,9 @@ def self_service_server(tmp_path):
         'run_self_service_fixture(Path(__file__).parent)\n', encoding='utf-8')
     url = f'http://127.0.0.1:{_free_port()}'
     environment = {**os.environ, 'PYTHONPATH': str(project), 'PYTHONDONTWRITEBYTECODE': '1',
-        'STOCK_RESEARCH_DATA_PROFILE': 'demo', 'SEC_USER_AGENT': 'Synthetic research contact@example.com'}
+        'STOCK_RESEARCH_DATA_PROFILE': 'demo'}
     environment.pop('COMMERCIAL_RESEARCH_MODE', None)
+    environment.pop('SEC_USER_AGENT', None)
     with (tmp_path / 'streamlit.log').open('w', encoding='utf-8') as log:
         process = subprocess.Popen([sys.executable, '-m', 'streamlit', 'run', str(app),
             '--server.address', '127.0.0.1', '--server.port', str(urlsplit(url).port),
@@ -200,6 +201,11 @@ def test_online_only_company_reaches_trend_scenario_notes_snapshot_and_monitor(
             query = page.get_by_role('textbox', name='Company name or ticker', exact=True)
             playwright.expect(query).to_be_visible()
             assert calls() == []
+            contact = page.get_by_role('textbox', name='SEC request identification (name and contact)', exact=True)
+            playwright.expect(contact).to_be_visible()
+            contact.fill('Synthetic research contact@example.com')
+            contact.press('Tab')
+            settle()
             query.fill('FICT')
             page.get_by_role('button', name='Search company', exact=True).click()
             results = page.get_by_role('region', name='SEC online company results', exact=True)
@@ -207,9 +213,7 @@ def test_online_only_company_reaches_trend_scenario_notes_snapshot_and_monitor(
             results.get_by_role('link', name='Open company evidence', exact=True).click()
             research = page.get_by_role('button', name='Research company', exact=True)
             playwright.expect(research).to_be_visible()
-            # The result link can open a fresh app session, which verifies the
-            # directory identity again before any company observations exist.
-            assert calls() in (['search'], ['search', 'search'])
+            assert calls() == ['search']
             research.click()
             playwright.expect(page.locator('[data-online-filing-status="1"]')).to_contain_text('Annual 2025-12-31: corroborated')
             # Source failures are independent: current SEC revenue is still useful.
@@ -217,7 +221,7 @@ def test_online_only_company_reaches_trend_scenario_notes_snapshot_and_monitor(
             original_calls = calls()
             assert original_calls.count('financial-refresh') == 1
             assert sum(call.startswith('sec:') for call in original_calls) == 3
-            assert original_calls.count('peer-refresh-held') == 1
+            assert 'peer-refresh-held' not in original_calls
             assert original_calls.count('prices-unavailable') == 1
             assert 'unexpected-external-request' not in original_calls
             surface('researched')
@@ -230,6 +234,11 @@ def test_online_only_company_reaches_trend_scenario_notes_snapshot_and_monitor(
             surface('trend')
 
             section('Valuation & Peers')
+            assert calls() == original_calls
+            page.get_by_role('button', name='Refresh peer valuation', exact=True).click()
+            playwright.expect(page.get_by_role('region', name='Online peer valuation', exact=True)).to_be_visible()
+            assert calls() == original_calls + ['peer-refresh-held']
+            original_calls = calls()
             scenario = expander('Scenario Lab · explicit assumptions')
             run = scenario.get_by_role('button', name='Calculate hypothetical enterprise value', exact=True)
             run.click()

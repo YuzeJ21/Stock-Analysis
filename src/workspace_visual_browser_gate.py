@@ -1139,6 +1139,7 @@ def evaluate_discover_focus_sequence(
     search_index = search_indexes[0] if len(search_indexes) == 1 else -1
     result_index = result_indexes[0] if len(result_indexes) == 1 else -1
     leading_roles = focused_roles[1:search_index] if search_index > 0 else ()
+    hero_roles = tuple(role for role in leading_roles if role not in {"navigation", "sec-access"})
     result_label = focused_labels[result_index] if 0 <= result_index < len(focused_labels) else ""
     bound_result = bool(re.fullmatch(r"Open [A-Z0-9][A-Z0-9./-]* Company Brief", result_label))
     passed = (
@@ -1147,7 +1148,8 @@ def evaluate_discover_focus_sequence(
         and bool(focused_roles)
         and focused_roles[0] == "skip"
         and bool(leading_roles)
-        and all(role == "navigation" for role in leading_roles)
+        and leading_roles[0] == "navigation"
+        and hero_roles == ("company-query", "primary-action", "filing-case", "saved-disclosure")
         and search_index > 0
         and focused_labels[search_index] == "Search saved companies"
         and result_index > search_index
@@ -2438,7 +2440,8 @@ def _discover_evidence_access_observation(page: Any) -> dict[str, object]:
   const byRegion = (name) => [...document.querySelectorAll(
     `[data-sr-region='${name}'], [data-saved-detail-region='${name}']`
   )].filter(visible);
-  const primaryAnswers = byRegion("primary-answer");
+  const savedScope = document.querySelector(".research-discover-scope");
+  const primaryAnswers = byRegion("primary-answer").filter((node) => node === savedScope);
   const quickLinks = document.querySelectorAll(".discover-quick-company-links a[href]");
   const nativeSearches = [...document.querySelectorAll(
     "[data-testid='stTextInput'] input"
@@ -2448,7 +2451,7 @@ def _discover_evidence_access_observation(page: Any) -> dict[str, object]:
       wrapper && wrapper.innerText.includes("Search saved companies")
     );
   });
-  const stopRules = byRegion("stop-rule");
+  const stopRules = byRegion("stop-rule").filter((node) => savedScope?.contains(node));
   const supportingEvidence = [...document.querySelectorAll(
     "[data-sr-region='supporting-evidence'], [data-saved-detail-region='supporting-evidence']"
   )];
@@ -2561,6 +2564,9 @@ def _focus_sequence_observation(page: Any) -> dict[str, object]:
   else if (element.matches("summary") && element.textContent.trim() === "Workspace details") role = "workspace-details";
   else if (element.matches("input[aria-label='Company name or ticker']")) role = "company-query";
   else if (element.matches(".st-key-research-company-search [data-testid='stFormSubmitButton'] button")) role = "primary-action";
+  else if (element.matches("summary") && element.textContent.trim() === "SEC access") role = "sec-access";
+  else if (element.matches(".discover-filing-case a[href]")) role = "filing-case";
+  else if (element.matches("summary") && element.textContent.trim() === "Saved companies") role = "saved-disclosure";
   else if (element.matches("[data-sr-region='primary-action']")) role = "primary-action";
   else if (element.matches(".research-discover-result .selector-result-row a.selector-action-link[href]")) role = "result-link";
   else if (selectorSearch) role = window.location.search.includes("page=discover")
@@ -3634,10 +3640,15 @@ def _run_matrix_cell(
                                 timeout=int(max(5.0, timeout_seconds) * 1000),
                             )
 
-                        def open_saved_companies() -> None:
-                            if route.slug == "discover":
-                                page.get_by_role("tab", name="Saved companies", exact=True).click()
-                                page.get_by_role("textbox", name="Search saved companies", exact=True).wait_for()
+                        def set_saved_companies_open(opened: bool) -> None:
+                            if route.slug != "discover":
+                                return
+                            search = page.get_by_role("textbox", name="Search saved companies", exact=True)
+                            if search.is_visible() != opened:
+                                page.locator("summary").filter(
+                                    has_text=re.compile(r"^\s*Saved companies\s*$"),
+                                ).click()
+                            search.wait_for(state="visible" if opened else "hidden")
 
                         page.emulate_media(
                             reduced_motion="no-preference",
@@ -3647,11 +3658,11 @@ def _run_matrix_cell(
                         _reset_initial_scroll(page)
                         observation = _browser_observation(page)
                         if route.slug == "discover":
-                            open_saved_companies()
+                            set_saved_companies_open(True)
                             observation["discover_evidence_access"] = (
                                 _discover_evidence_access_observation(page)
                             )
-                            page.get_by_role("tab", name="Find company online", exact=True).click()
+                            set_saved_companies_open(False)
                             _reset_initial_scroll(page)
                         screenshot_bytes = page.screenshot(
                             path=output_dir / screenshot_name,
@@ -3677,7 +3688,7 @@ def _run_matrix_cell(
                             "personal-proof-history",
                         }
                         if route.slug in focus_route_slugs:
-                            open_saved_companies()
+                            set_saved_companies_open(True)
                             focus_sequences["normal"] = _focus_sequence_observation(page)
                             load_route()
                             _reset_initial_scroll(page)
@@ -3698,7 +3709,7 @@ def _run_matrix_cell(
                         forced_colors = _forced_colors_observation(page)
                         if route.slug in focus_route_slugs:
                             load_route()
-                            open_saved_companies()
+                            set_saved_companies_open(True)
                             focus_sequences["forced-colors"] = _focus_sequence_observation(page)
                         observation = apply_final_runtime_observation(
                             observation,

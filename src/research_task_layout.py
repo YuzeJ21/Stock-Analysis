@@ -9,36 +9,49 @@ from html import escape
 from urllib.parse import quote
 
 from src.dashboard_visual_system import context_bar_html, page_title_html
-from src.sec_research_review import _ticker, _validate
+from src.sec_research_review import _ticker, _utc_timestamp, _validate
 from src.sec_research_review_ui import STATUS
 
 
 _PURPOSE = {
-    "Research Desk": "Find a company, continue research, and review evidence changes.",
-    "Discover": "Find a company online or browse saved research.",
+    "Research Desk": "Find a company or resume a saved filing review.",
+    "Discover": "Find a company in the SEC directory or browse the local research cohort.",
     "Monitor": "Review saved SEC evidence and research follow-ups.",
 }
 
 _HEADER_STYLE = """<style>
-.research-task-header{margin:0 0 1rem;padding:0 0 .65rem;border-bottom:1px solid #dce5df}
-.research-task-header .sr-page-title{margin-bottom:.15rem}
-.research-task-header h1{font-size:2rem!important;line-height:1.2!important;margin:0 0 .4rem!important;padding:0!important}
-.research-task-header .sr-page-purpose,.research-task-header p{margin:.3rem 0;line-height:1.4}
-.research-task-section-title,.st-key-research-company-search h2{font-size:1.35rem!important;line-height:1.3!important;margin:.4rem 0 .5rem!important;padding:0!important}
-.research-task-details{margin:.2rem 0 0;color:#43564a;font-size:.88rem}
-.research-task-details summary{cursor:pointer;min-height:44px;display:list-item;align-content:center;width:max-content;max-width:100%}
+.research-task-header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.5rem 1.5rem;align-items:start;margin:0 0 .95rem;padding:clamp(1rem,2.5vw,1.8rem);border:1px solid #d7e5de;border-radius:16px;background:#eaf2ed}
+.research-task-header .sr-page-title{margin:0}
+.research-task-header h1{color:#17362b!important;font-size:clamp(1.85rem,3.3vw,2.8rem)!important;line-height:1.08!important;font-weight:725;letter-spacing:-.04em;margin:0 0 .5rem!important;padding:0!important}
+.research-task-header .sr-page-purpose,.research-task-header p{margin:0;color:#415b4f;line-height:1.45}
+.research-task-section-title,.st-key-research-company-search h2{color:#172f26!important;font-size:1.3rem!important;line-height:1.25!important;margin:.15rem 0 .45rem!important;padding:0!important}
+.research-task-details{color:#43564a;font-size:.88rem;max-width:min(27rem,50vw)}
+.research-task-details summary{cursor:pointer;min-height:44px;display:list-item;align-content:center;width:max-content;max-width:100%;font-weight:650}
 .research-task-details summary:focus-visible,.research-task-details a:focus-visible{outline:3px solid #155e4b;outline-offset:3px}
 .research-task-details .sr-context-bar{margin:.35rem 0;max-width:100%}
 .research-task-details dt{font-size:.75rem;color:#52655a}.research-task-details dd{overflow-wrap:anywhere}
+@media(max-width:680px){.research-task-header{grid-template-columns:minmax(0,1fr);gap:.2rem}.research-task-details{max-width:100%}}
+</style>"""
+
+SEARCH_STYLE = """<style>
+.st-key-research-company-search{padding:clamp(.9rem,2vw,1.4rem);border:1px solid #cfddd5;border-radius:14px;background:#fff;box-shadow:0 2px 8px rgb(26 58 43 / 6%)}
+.st-key-research-company-search [data-testid="stForm"]{padding:0}
+.st-key-research-company-search [data-testid="stForm"] [data-testid="stVerticalBlock"]{display:grid;grid-template-columns:minmax(0,1fr) max-content;align-items:end;gap:.65rem}
+.st-key-research-company-search [data-testid="stTextInput"] input{min-height:46px;color:#17362b;background:#fff;font-size:1rem}
+.st-key-research-company-search [data-testid="stTextInput"] input::placeholder{color:#526a5e;opacity:1}
+.st-key-research-company-search [data-testid="stFormSubmitButton"] button{min-height:46px;padding-inline:1.05rem;white-space:nowrap}
+.st-key-research-company-search .company-scope-note{margin:0;color:#4a6257;font-size:.84rem;line-height:1.45}
+@media(max-width:560px){.st-key-research-company-search [data-testid="stForm"] [data-testid="stVerticalBlock"]{grid-template-columns:minmax(0,1fr)}.st-key-research-company-search [data-testid="stFormSubmitButton"] button{width:100%}}
 </style>"""
 
 _CARD_STYLE = """<style>
 .saved-sec-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.75rem;margin:.5rem 0 1rem}
 .saved-sec-card{min-width:0;padding:.85rem;border:1px solid #dce5df;border-radius:10px;background:#fff;overflow-wrap:anywhere}
 .saved-sec-card h3{font-size:1.05rem;margin:.1rem 0 .45rem}.saved-sec-card p{margin:.35rem 0;line-height:1.4}
-.saved-sec-card .saved-sec-kicker{font-size:.75rem;color:#52655a;text-transform:uppercase;letter-spacing:.02em}
 .saved-sec-card a{display:inline-flex;align-items:center;min-height:44px;color:#155e4b;text-decoration:underline}
 .saved-sec-card a:focus-visible{outline:3px solid #155e4b;outline-offset:3px}
+.saved-sec-empty{padding:.95rem 1rem;border:1px dashed #cddcd3;border-radius:10px;background:#f9fcfa;color:#476054}
+.saved-sec-empty p{margin:0}
 </style>"""
 
 
@@ -100,14 +113,19 @@ def saved_research_cards_html(queue: object, *, limit: int = 4) -> str:
         if error_count else ''
     )
     if not items:
-        return '<p>No saved SEC evidence receipts in this research profile.</p>' + storage_note
+        return (_CARD_STYLE + '<div class="saved-sec-empty">'
+                '<p>No saved SEC evidence receipts yet. Save a company’s filing review from Workbench to resume it here.</p>'
+                '</div>' + storage_note)
     safe_items = [display for item in items if (display := _displayable_item(item)) is not None]
     if not safe_items:
         return '<p role="status">Saved SEC evidence summary unavailable. Check the saved evidence folder.</p>' + storage_note
+    safe_items.sort(key=lambda item: item[0])
+    safe_items.sort(key=lambda item: (item[1] is not None,
+                    _utc_timestamp(item[1]["saved_at"]) if item[1] is not None else None), reverse=True)
     bounded = min(max(limit, 1), 4) if type(limit) is int else 4
     cards = []
     for ticker, latest, comparison, unreadable in safe_items[:bounded]:
-        heading = '<span class="saved-sec-kicker">Saved SEC evidence</span><h3>' + escape(ticker) + '</h3>'
+        heading = '<h3>' + escape(ticker) + '</h3>'
         if unreadable:
             body = '<p><strong>Saved files need verification</strong></p><p>Receipt details are unavailable. Check the saved evidence folder.</p>'
             error_class = ' saved-sec-card-error'
@@ -126,6 +144,5 @@ def saved_research_cards_html(queue: object, *, limit: int = 4) -> str:
     remainder = '<p>' + str(more) + ' more saved company record' + ('s' if more != 1 else '') + ' in the review queue.</p>' if more else ''
     return (
         _CARD_STYLE + '<section aria-label="Saved SEC evidence cards">'
-        '<p>Explicitly saved annual SEC observations in this research profile. Listing and investment eligibility require separate evidence.</p>'
         '<div class="saved-sec-cards">' + ''.join(cards) + '</div>' + remainder + storage_note + '</section>'
     )

@@ -328,14 +328,16 @@ def test_workbench_sections_and_source_failures_remain_english_without_refetch(
             refresh = page.get_by_role("button", name="Research company", exact=True)
             playwright.expect(refresh).to_be_visible()
             playwright.expect(page.get_by_role("region", name="Company research summary")).to_have_count(0)
-            playwright.expect(page.get_by_text("Refresh financials and prices to load company observations.", exact=True)).to_have_count(1)
+            playwright.expect(page.get_by_role("complementary", name="Evidence status")).to_contain_text(
+                "Observations not requested"
+            )
             assert_rendered_english(page.locator("body"))
             page.screenshot(path=str(tmp_path / f"english-initial-{width}.png"))
             refresh.click()
             page.get_by_text("Price history", exact=True).click()
             playwright.expect(page.get_by_role("region", name="Daily price history")).to_contain_text("USD 11")
             original_calls = (tmp_path / "provider-calls.txt").read_text().splitlines()
-            assert original_calls == ["search", "financial", "prices", "company-profile", "peer-valuation"]
+            assert original_calls == ["search", "financial", "prices", "company-profile"]
             for title in ("Overview", "Financial Trends", "Valuation & Peers", "Research Notes", "Data Sources"):
                 radio = page.get_by_role("radio", name=title, exact=True)
                 page.locator("label").filter(has=radio).click()
@@ -587,6 +589,9 @@ def test_online_research_round_trip_keeps_section_and_evidence(
             page.get_by_text("Price history", exact=True).click()
             prices = page.get_by_role("region", name="Daily price history", exact=True)
             playwright.expect(prices).to_contain_text("USD 11")
+            provider_calls = tmp_path / "provider-calls.txt"
+            expected_calls = ["search", "financial", "prices", "company-profile"]
+            assert provider_calls.read_text().splitlines() == expected_calls
             assert_rendered_english(brief)
             original_prices = prices.inner_text()
 
@@ -599,9 +604,10 @@ def test_online_research_round_trip_keeps_section_and_evidence(
                 if summary.locator('..').get_attribute('open') is None:
                     summary.click()
             if monitor_handoff == "navigation":
-                # Research company already requested the peer observation.
+                page.get_by_role("button", name="Refresh peer valuation", exact=True).click()
                 evidence = page.get_by_role("region", name="Online peer valuation", exact=True)
                 playwright.expect(evidence).to_contain_text("Annual P/E is 20.0% above the industry reference median")
+                expected_calls.append("peer-valuation")
                 handoff = navigation.get_by_role("link", name="Monitor", exact=True)
             else:
                 open_saved_sec_evidence()
@@ -618,9 +624,7 @@ def test_online_research_round_trip_keeps_section_and_evidence(
             original_receipts = {path: path.read_bytes() for path in tmp_path.rglob("*.json")}
             if monitor_handoff == "receipt":
                 assert original_receipts
-            provider_calls = tmp_path / "provider-calls.txt"
             before = provider_calls.read_text().splitlines()
-            expected_calls = ["search", "financial", "prices", "company-profile", "peer-valuation"]
             assert before == expected_calls
             assert len(documents) == len(streams) == 1
 

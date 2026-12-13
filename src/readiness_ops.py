@@ -18,6 +18,7 @@ from src.dcf_input_proof_queue import DcfInputProofRow, build_dcf_input_proof_qu
 from src.paths import resolve_data_dir, resolve_data_profile, resolve_outputs_dir, resolve_project_root
 from src.profile_context import READINESS_PREVIEW_COMMAND, READINESS_PREVIEW_NOTE, build_profile_context, render_profile_context_text
 from src.reviewed_batch_proof import ReviewedBatchProof, load_reviewed_batch_proofs, resolve_readiness_proof_profile
+from src.saved_peer_readiness import guard_saved_peer_rows
 from src.session_source_preflight import load_session_source_preflight
 
 
@@ -474,7 +475,7 @@ def build_peer_readiness_summary(
 ) -> PeerReadinessSummary:
     root = Path(root)
     data = resolve_data_dir(data_dir, root)
-    rows = _read_csv(data / "reports" / "peer_readiness_report.csv")
+    rows = guard_saved_peer_rows(_read_csv(data / "reports" / "peer_readiness_report.csv"), root=root)
     total = len(rows)
     if not rows:
         return PeerReadinessSummary(
@@ -504,7 +505,10 @@ def build_peer_readiness_summary(
         missing_peer_price=sum(1 for row in rows if str(row.get("peer_blocker_type") or "").strip() == "peer_price_missing"),
         missing_peer_momentum=sum(1 for row in rows if str(row.get("peer_blocker_type") or "").strip() == "peer_momentum_missing"),
         missing_peer_fundamentals=sum(1 for row in rows if str(row.get("peer_blocker_type") or "").strip() == "peer_fundamentals_missing"),
-        peer_valuation_blocked=sum(1 for row in rows if str(row.get("peer_blocker_type") or "").strip() == "peer_valuation_blocked"),
+        peer_valuation_blocked=sum(
+            1 for row in rows
+            if str(row.get("peer_blocker_type") or "").strip() in {"peer_valuation_blocked", "peer_comparability_unreviewed"}
+        ),
         source_context="data/reports/peer_readiness_report.csv; peer trend can be ready before peer valuation comparison is ready.",
     )
 
@@ -582,7 +586,7 @@ def build_readiness_ops_lanes(
         if peer_summary.total_count
         else peer_valuation_worklist_blocked or _count_contains(readiness_rows, "missing_data", "peer")
     )
-    peer_valuation_ready = peer_summary.peer_valuation_comparison_ready if peer_summary.total_count else peer_ready
+    peer_valuation_ready = peer_summary.peer_valuation_comparison_ready
     peer_valuation_partial = max(peer_summary.peer_mapping_ready - peer_valuation_ready - peer_valuation_blocked, 0)
     earnings_ready = _count_true(readiness_rows, "earnings_ready")
     analyst_ready = _count_true(readiness_rows, "analyst_estimates_ready")

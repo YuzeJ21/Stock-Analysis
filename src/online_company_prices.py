@@ -11,6 +11,7 @@ import math
 import re
 import unicodedata
 from datetime import datetime, timezone
+from http.client import HTTPException
 from typing import Any, Callable, Mapping, MutableMapping
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -18,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from src.commercial_source_rights import commercial_mode_enabled
 from src.sec_association_receipt import _json_object
+from src.source_request_status import source_request_status
 
 MAX_PRICE_BYTES = 2 * 1024 * 1024
 SESSION_KEY = "online_company_price_inspection_v1"
@@ -92,8 +94,12 @@ def fetch_online_company_prices(
     url = price_source_url(symbol, history_range)
     try:
         raw, response_url = (fetcher or _raw_fetch)(url)
-    except (OSError, RuntimeError, TimeoutError, ValueError, TypeError):
-        return _held(ticker, "price_source_unavailable")
+    except (OSError, HTTPException, RuntimeError, ValueError, TypeError) as exc:
+        unavailable = _held(ticker, "price_source_unavailable")
+        transport = source_request_status(exc)
+        if transport:
+            unavailable["transport_status"] = transport
+        return unavailable
     observed = (observed_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_PRICE_BYTES or response_url != url:
         return _held(ticker, "unverified_price_response")
@@ -101,7 +107,10 @@ def fetch_online_company_prices(
         parsed = _json_object(raw, "invalid_price_payload")
         chart = parsed["chart"]
         results = chart["result"]
-        if chart.get("error") is not None or not isinstance(results, list) or len(results) != 1:
+        error = chart.get("error")
+        if results is None and isinstance(error, Mapping) and error.get("code") == "Not Found":
+            return {**_held(ticker, "price_source_unavailable"), "transport_status": "resource_not_found"}
+        if error is not None or not isinstance(results, list) or len(results) != 1:
             return _held(ticker, "price_source_unavailable")
         result = results[0]; meta = result["meta"]
         if meta.get("symbol") != symbol or meta.get("instrumentType") != "EQUITY":
