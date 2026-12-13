@@ -10,6 +10,73 @@ from src.paths import DATA_PROFILE_ENV
 from src.providers.local_importer import apply_import_merge, preview_import_merge, validate_imports
 
 
+@pytest.fixture
+def private_peer_review(tmp_path):
+    folder = tmp_path / "data/local"
+    (folder / "imports").mkdir(parents=True)
+    header = ("ticker,peer_ticker,peer_group,source,as_of_date,peer_role,relationship_rationale,"
+              "comparability_basis,valuation_anchor_eligible\n")
+    (folder / "peers.csv").write_text(
+        header + "AAA,BBB,cloud,filing-a,2026-05-02,core_peer,Cloud sales,Same subscription base,yes\n"
+    )
+    return folder, header
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ("ticker,peer_ticker,source,as_of_date\nAAA,BBB,filing-b,2026-05-03\n", "missing_peer_role"),
+    ("ticker,peer_ticker,as_of_date,valuation_anchor_eligible\nAAA,BBB,2026-05-03,yes\n", "missing_source"),
+    ("ticker,peer_ticker,source,as_of_date\nAAA,BBB,filing-a,2026-04-30\n", "older_as_of_date"),
+    ("ticker,peer_ticker,source,as_of_date\nAAA,CCC,filing-x,2099-01-01\n", "future_as_of_date"),
+    ("ticker,peer_ticker,valuation_anchor_eligible\nAAA,CCC,yes\n", "missing_peer_role"),
+    ("ticker,peer_ticker\nAAA,AAA\n", "self_peer"),
+])
+def test_private_peer_review_cannot_be_inherited_by_different_evidence(private_peer_review, changes, reason):
+    data, _ = private_peer_review
+    (data / "imports/peers.csv").write_text(changes)
+    original = (data / "peers.csv").read_bytes()
+    result = preview_import_merge(data_dir=data)
+    item = result["preview"][0]
+    assert result["status"] == "invalid" and item["held_rows"] == 1
+    assert item["holds"][0]["ticker"] == "AAA"
+    assert reason in item["holds"][0]["reasons"]
+    assert item["holds"][0]["peer_ticker"] in item["warnings"][-1]
+    applied = apply_import_merge(data_dir=data)
+    assert applied["status"] == "refused_invalid_imports" and not applied["applied"]
+    assert not (data / "backups").exists() and (data / "peers.csv").read_bytes() == original
+
+
+def test_private_peer_review_replaces_all_review_fields_together(private_peer_review):
+    data, header = private_peer_review
+    (data / "imports/peers.csv").write_text(
+        header + "AAA,BBB,cloud,filing-b,2026-05-03,secondary_peer,Shared market,Different margins,no\n"
+    )
+    result = apply_import_merge(data_dir=data)
+    assert result["status"] == "applied" and result["applied"][0]["updated_rows"] == 1
+    row = pd.read_csv(data / "peers.csv").iloc[0]
+    assert (row.source, row.valuation_anchor_eligible, row.peer_role) == ("filing-b", "no", "secondary_peer")
+    assert preview_import_merge(data_dir=data)["preview"][0]["unchanged_rows"] == 1
+
+
+def test_private_peer_duplicate_or_candidate_rows_cannot_change_a_review(private_peer_review):
+    data, header = private_peer_review
+    stage = data / "imports/peers.csv"
+    row = "AAA,BBB,cloud,filing-b,2026-05-03,secondary_peer,Shared market,Different margins,yes"
+    original = (data / "peers.csv").read_bytes()
+    for content in [header + row + "\n" + row + "\n", header.rstrip() + ",candidate_state\n" + row + ",candidate\n"]:
+        stage.write_text(content)
+        assert apply_import_merge(data_dir=data)["status"] == "refused_invalid_imports"
+        assert (data / "peers.csv").read_bytes() == original and not (data / "backups").exists()
+
+
+@pytest.mark.parametrize("day", ["07/06/2026", "2026-06-01 12:30:00", "not-a-date"])
+def test_peer_dates_must_match_the_review_screen(private_peer_review, day):
+    data, header = private_peer_review
+    (data / "imports/peers.csv").write_text(
+        header + f"AAA,BBB,cloud,filing-b,{day},secondary_peer,Shared market,Different margins,no\n"
+    )
+    assert preview_import_merge(data_dir=data)["status"] == "invalid"
+
+
 @pytest.fixture(autouse=True)
 def _isolate_data_profile(monkeypatch):
     monkeypatch.delenv(DATA_PROFILE_ENV, raising=False)

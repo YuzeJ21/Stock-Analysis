@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Mapping
 
 
@@ -32,8 +33,11 @@ class PeerEvidenceQuality:
 
 
 def _text(value: object) -> str:
-    text = str(value or "").strip()
-    return "" if text.lower() in {"nan", "none", "null", "<na>"} else text
+    """Normalize review fields only. A literal NA can still be a valid ticker."""
+    text = str(value).strip() if value is not None else ""
+    if text.casefold() in {"na", "n/a", "nan", "nat", "none", "null", "-", "not reviewed", "not_run"}:
+        return ""
+    return "" if text.startswith("<") and text.endswith(">") else text
 
 
 def assess_peer_evidence(row: Mapping[str, object]) -> PeerEvidenceQuality:
@@ -109,3 +113,30 @@ def assess_peer_evidence(row: Mapping[str, object]) -> PeerEvidenceQuality:
 
 def is_valuation_anchor_eligible(row: Mapping[str, object]) -> bool:
     return assess_peer_evidence(row).valuation_anchor_state == "eligible"
+
+
+def peer_review_gaps(row: Mapping[str, object], today: date) -> tuple[str, ...]:
+    """Report fields to check, never a readiness decision."""
+    quality = assess_peer_evidence(row)
+    if quality.relationship_state == "candidate_context_only":
+        return ("candidate_state",)
+    gaps = []
+    if not _text(row.get("source")):
+        gaps.append("source")
+    stamp = _text(row.get("as_of_date"))
+    try:
+        day = date.fromisoformat(stamp)
+        if day.isoformat() != stamp or day > today:
+            gaps.append("as_of_date")
+    except ValueError:
+        gaps.append("as_of_date")
+    if quality.role_state != "reviewed_role":
+        gaps.append("peer_role")
+    for name in ("relationship_rationale", "comparability_basis"):
+        if not _text(row.get(name)):
+            gaps.append(name)
+    if any(reason in quality.blockers for reason in (
+        "valuation_anchor_decision_missing", "valuation_anchor_decision_invalid", "peer_role_not_anchor_eligible",
+    )):
+        gaps.append("valuation_anchor_eligible")
+    return tuple(gaps)

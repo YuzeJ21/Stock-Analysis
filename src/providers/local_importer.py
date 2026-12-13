@@ -8,6 +8,7 @@ import pandas as pd
 
 from src.csv_publication import atomic_write_frame, backup_csv
 from src.paths import resolve_data_dir, resolve_data_profile
+from src.peer_evidence_quality import peer_review_gaps
 from src.providers.local_schemas import LOCAL_DATASET_SCHEMAS, normalize_columns, validate_local_dataframe
 
 
@@ -67,7 +68,9 @@ def _read_import_csv(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
 
 
-def _validate_staged_dataset(dataset_name: str, staged_path: Path, tickers: set[str] | None):
+def _validate_staged_dataset(
+    dataset_name: str, staged_path: Path, tickers: set[str] | None, *, private: bool = False,
+):
     raw_frame = _read_import_csv(staged_path)
     raw_frame.columns = normalize_columns(list(raw_frame.columns))
     # Null markers in source fields must never replace real evidence. Keep
@@ -79,6 +82,17 @@ def _validate_staged_dataset(dataset_name: str, staged_path: Path, tickers: set[
     if tickers is not None and "ticker" in raw_frame.columns:
         ticker_series = raw_frame["ticker"].astype("string").str.upper().str.strip()
         raw_frame = raw_frame.loc[ticker_series.isin(tickers)].copy()
+    if private and dataset_name == "peers" and "as_of_date" in raw_frame:
+        # Check the original spelling before pandas can resolve ambiguous dates.
+        dates = raw_frame["as_of_date"].astype("string").str.strip()
+        valid = dates.str.fullmatch(r"\d{4}-\d{2}-\d{2}", na=False)
+        parsed = pd.to_datetime(dates.where(valid), format="%Y-%m-%d", errors="coerce")
+        if (dates.notna() & parsed.isna()).any():
+            raw_frame["as_of_date"] = parsed
+            result, frame = validate_local_dataframe(dataset_name, staged_path, raw_frame)
+            result.status = "invalid"
+            result.warnings.append("Use valid YYYY-MM-DD source dates for staged peer relationships.")
+            return result, frame
     return validate_local_dataframe(dataset_name, staged_path, raw_frame)
 
 
@@ -223,17 +237,51 @@ def _fundamentals_hold(staged: pd.Series, saved: pd.Series | None, today: date) 
     }
 
 
+def _peer_hold(staged: pd.Series, saved: pd.Series | None, today: date) -> dict[str, Any] | None:
+    """A changed pair cannot reuse an earlier source's review or valuation decision."""
+    previous = {} if saved is None else saved
+    reasons = []
+    if staged["ticker"] == staged["peer_ticker"]:
+        reasons.append("self_peer")
+    review_fields = ("peer_role", "relationship_rationale", "comparability_basis", "valuation_anchor_eligible")
+    reviewed = any(_has_import_value(row.get(name)) for name in review_fields for row in (previous, staged))
+    gaps = peer_review_gaps(staged, today)
+    old_date, new_date = previous.get("as_of_date"), staged.get("as_of_date")
+    new_day = pd.Timestamp(new_date).date() if _has_import_value(new_date) else None
+    if new_day and new_day > today:
+        reasons.append("future_as_of_date")
+    elif new_day and _has_import_value(old_date) and new_day < pd.Timestamp(old_date).date():
+        reasons.append("older_as_of_date")
+    for field in gaps:
+        if field == "as_of_date" and "future_as_of_date" in reasons:
+            continue
+        if reviewed or _has_import_value(previous.get(field)):
+            reasons.append(("invalid_" if _has_import_value(staged.get(field)) else "missing_") + field)
+    if not reasons:
+        return None
+    return {
+        "ticker": str(staged["ticker"]), "peer_ticker": str(staged["peer_ticker"]),
+        "reasons": reasons, "saved_as_of": old_date if _has_import_value(old_date) else None,
+        "staged_as_of": new_date if _has_import_value(new_date) else None,
+    }
+
+
 def _hold_summary(holds: list[dict[str, Any]]) -> str:
     examples = []
     for hold in holds[:3]:
         reason = ", ".join(r.replace("_", " ") for r in hold["reasons"])
         if "mixed_evidence" in hold["reasons"]:
             reason += " for " + ", ".join(hold["retained_fields"])
-        examples.append(f"{hold['ticker']} ({reason})")
+        pair = f"{hold['ticker']}/{hold['peer_ticker']}" if "peer_ticker" in hold else hold["ticker"]
+        examples.append(f"{pair} ({reason})")
     return (
         f"{len(holds)} held. Check the reporting dates and source for " + ", ".join(examples)
         + ". Preview a narrower selection or correct the staged evidence before applying."
     )
+
+
+def _personal_data(path: Path, root: Path | None) -> bool:
+    return path.parts[-2:] == ("data", "local") or path == resolve_data_profile("local", project_root=root).data_dir
 
 
 def _validated_staging(
@@ -270,8 +318,11 @@ def _validated_staging(
     frames: dict[str, pd.DataFrame] = {}
     seen: set[str] = set()
     overall_status = "valid"
+    private = _personal_data(data_path, base_dir)
     for entry in entries:
-        validation, frame = _validate_staged_dataset(entry["dataset_name"], entry["staged_path"], ticker_filter)
+        validation, frame = _validate_staged_dataset(
+            entry["dataset_name"], entry["staged_path"], ticker_filter, private=private,
+        )
         frames[entry["file_name"]] = frame
         symbols = set(frame["ticker"].dropna()) if "ticker" in frame else set()
         seen.update(symbols)
@@ -339,14 +390,12 @@ def _prepare_merge(
     preview_rows: list[dict[str, Any]] = []
     overall_status = validation_summary["status"]
     today = datetime.now(timezone.utc).date()
-    private_data = resolve_data_profile("local", project_root=base_dir).data_dir
     for item in validation_summary["files"]:
         dataset_name = item["dataset_name"]
         merge_keys = item["merge_keys"]
         canonical_path = Path(item["canonical_path"])
-        check_evidence = dataset_name == "fundamentals" and (
-            canonical_path.parent == private_data or canonical_path.parent.parts[-2:] == ("data", "local")
-        )
+        private = _personal_data(canonical_path.parent, base_dir)
+        check_evidence = private and dataset_name in {"fundamentals", "peers"}
         staged_validation = item["validation"]
 
         preview = {
@@ -378,7 +427,15 @@ def _prepare_merge(
         preview["skipped_rows"] = skipped_rows
         if check_evidence and skipped_rows:
             overall_status = preview["status"] = "invalid"
-            preview["warnings"].append("Fix missing or duplicate staged ticker keys before merging fundamentals.")
+            preview["warnings"].append(f"Fix missing or duplicate staged ticker keys before merging {dataset_name}.")
+            preview_rows.append(preview)
+            continue
+        if (
+            private and dataset_name == "peers" and "candidate_state" in staged_frame
+            and staged_frame["candidate_state"].map(_has_import_value).any()
+        ):
+            overall_status = preview["status"] = "invalid"
+            preview["warnings"].append("Keep peer candidates in peer_candidates.csv until each relationship is reviewed.")
             preview_rows.append(preview)
             continue
 
@@ -432,7 +489,8 @@ def _prepare_merge(
                 preview["unchanged_rows"] += 1
                 continue
             if check_evidence:
-                hold = _fundamentals_hold(staged_row, saved, today)
+                assess = _peer_hold if dataset_name == "peers" else _fundamentals_hold
+                hold = assess(staged_row, saved, today)
                 if hold is not None:
                     preview["holds"].append(hold)
                     continue

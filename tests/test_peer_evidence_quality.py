@@ -1,4 +1,8 @@
-from src.peer_evidence_quality import assess_peer_evidence, is_valuation_anchor_eligible
+from datetime import date
+
+import pytest
+
+from src.peer_evidence_quality import assess_peer_evidence, is_valuation_anchor_eligible, peer_review_gaps
 
 
 def _eligible_row(**overrides: object) -> dict[str, object]:
@@ -102,3 +106,25 @@ def test_candidate_context_never_enters_trusted_or_anchor_state():
     assert quality.relationship_state == "candidate_context_only"
     assert quality.valuation_anchor_state == "withheld"
     assert quality.blockers == ("candidate_context_not_trusted",)
+
+
+@pytest.mark.parametrize("value", [
+    None, float("nan"), " NA ", "N/A", "NULL", "NaN", "<NA>", "None", "<business reason>", "-", "not reviewed", "not_run",
+])
+def test_missing_peer_review_details_cannot_claim_comparability(value):
+    row = _eligible_row(source=value, relationship_rationale=value, comparability_basis=value)
+    assert peer_review_gaps(row, date(2026, 6, 30)) == ("source", "relationship_rationale", "comparability_basis")
+    assert not is_valuation_anchor_eligible(row)
+
+
+@pytest.mark.parametrize("stamp", ["2026-06-31", "2026-07-01", "06/30/2026", "20260630", ""])
+def test_review_requires_a_real_source_date_within_the_review_cutoff(stamp):
+    assert peer_review_gaps(_eligible_row(as_of_date=stamp), date(2026, 6, 30)) == ("as_of_date",)
+
+
+def test_complete_context_only_review_and_literal_na_symbol_are_not_missing_fields():
+    day = date(2026, 6, 30)
+    row = _eligible_row(ticker="NA", peer_role="negative_peer", valuation_anchor_eligible="no")
+    assert peer_review_gaps(row, day) == ()
+    assert not is_valuation_anchor_eligible(row)
+    assert peer_review_gaps(_eligible_row(candidate_state="suggested"), day) == ("candidate_state",)
