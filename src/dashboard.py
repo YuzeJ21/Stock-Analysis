@@ -112,6 +112,7 @@ from src.data_health_peer_readiness import (
 from src.data_health_peer_mapping_studio import peer_mapping_studio_summary_cards
 from src.peer_review_ui import render_saved_peer_reviews
 from src.price_export_review_ui import render_price_export_review
+from src.fundamentals_review_ui import render_fundamentals_review
 from src.data_health_peer_analysis import peer_analysis_boundary_cards, peer_function_quality_frame
 from src.data_health_peer_operator_summary import peer_operator_summary_cards, peer_operator_summary_frame
 from src.data_health_peer_unlock import peer_unlock_operator_cards
@@ -34715,6 +34716,8 @@ def render_data_health(
                 st, BASE_DIR, workspace_mode=workspace_mode, focus=public_focus_ticker,
                 expanded=selected_lane_requested,
             )
+        if personal_research_mode and (not selected_lane_requested or selected_lane_key == "fundamentals"):
+            render_fundamentals_review(st, BASE_DIR, focus=public_focus_ticker, workspace_mode=workspace_mode)
         if personal_research_mode and (not selected_lane_requested or selected_lane_key == "peers"):
             render_saved_peer_reviews(st, BASE_DIR, peer_readiness_frame, focus=public_focus_ticker, operator=False)
         render_signal_cards([nowcast_data_health_card(None, ticker=public_focus_ticker or "Selected ticker")], show_commands=False, variant="queue")
