@@ -1,5 +1,6 @@
 """Private watchlist, research calendar and journal summaries. No provider calls."""
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html import escape
 from urllib.parse import urlencode
@@ -27,7 +28,7 @@ _STYLE = """
 .sr-brief a {color:var(--accent)!important;text-decoration:underline;text-underline-offset:3px}
 .sr-brief a:focus-visible {outline:3px solid currentColor;outline-offset:3px}
 .sr-brief .sr-mobile-label {display:none}
-.sr-brief footer {padding:.55rem 1rem;border-top:1px solid var(--line)}
+.sr-brief .sr-hint {padding:.55rem 1rem;border-top:1px solid var(--line)}
 @media(max-width:900px){
  .sr-brief .sr-line {grid-template-columns:repeat(6,minmax(0,1fr));gap:.45rem;padding:.8rem}
  .sr-brief .sr-labels {display:none}
@@ -43,6 +44,19 @@ _STYLE = """
 
 def _link(query, text):
     return f'<a target="_self" href="?{escape(urlencode(query))}">{escape(text)}</a>'
+
+
+def _check_state(checked):
+    if not checked:
+        return "not yet checked"
+    sources = {checked["filing_status"], checked["price_status"]}
+    if "unavailable" in sources:
+        return "with source issues"
+    if "not_attempted" in sources:
+        return "deferred"
+    if "stale" in sources:
+        return "with older closes"
+    return "checked"
 
 
 def _priority(evidence, follow, update, checked, today):
@@ -68,17 +82,27 @@ def _priority(evidence, follow, update, checked, today):
 def watchlist_html(rows, updates, checks, *, today):
     """Render only already scoped observations. Do not join by ticker alone."""
     lines = []
-    filed = due = failures = 0
+    coverage = Counter()
+    filed = due = missing = 0
+    has_prices = False
     for issuer, evidence, follow in rows:
         if issuer != evidence.issuer:
             continue
         key = issuer.ticker, issuer.sec_cik
-        update = updates.get(key, FilingUpdates())
         checked = checks.get(key)
+        coverage[_check_state(checked)] += 1
+        inventory = evidence.saved_inventory.inventory
+        # A standalone annual review does not establish a submissions cutoff.
+        has_baseline = (inventory is not None and not evidence.saved_inventory.unavailable
+                        and (inventory.get("ticker"), inventory.get("sec_cik")) == key)
+        missing += int(not has_baseline)
+        update = FilingUpdates()
+        if has_baseline and checked and checked["filing_status"] == "checked":
+            update = updates.get(key, update)
         quote = price_review(issuer, checked, today)
+        has_prices |= bool(quote.source)
         filed += int(bool(update.periodic or update.current_reports))
         due += int(bool(follow.journal_due and follow.journal_due <= today.isoformat()))
-        failures += int(bool(checked and (checked["price_status"] != "checked" or checked["filing_status"] != "checked")))
         label, query = _priority(evidence, follow, update, checked, today)
         action = _link(query, issuer.ticker) if query else escape(issuer.ticker)
         title = issuer.title if issuer.title != issuer.ticker else f"CIK {issuer.sec_cik}"
@@ -101,16 +125,30 @@ def watchlist_html(rows, updates, checks, *, today):
         lines.append(f'<div class="sr-line"><div class="sr-company"><b>{action}</b><small>{escape(title)}</small></div>'
                      f'<div class="sr-figure sr-close">{amount}<small>{escape(quote.date_label)}</small></div>'
                      f'{moves}<div class="sr-status">{status}</div></div>')
-    counts = f'{len(lines)} tracked · {filed} with new filings · {due} reviews due · {failures} with source issues'
-    hint = ("* Yahoo USD price changes over 1, 5 and 21 observed closes. Adjustment basis unverified. "
-            "Dashes indicate a missing or historical comparison."
-            if checks else "Open Latest filings and prices to check your list. No automatic requests.")
+    counts = [f"{len(lines)} tracked"]
+    for state in ("checked", "not yet checked", "deferred", "with source issues", "with older closes"):
+        if coverage[state]:
+            counts.append(f"{coverage[state]} {state}")
+    if filed:
+        counts.append(f"{filed} with new filings")
+    if due:
+        counts.append(f"{due} review{'s' if due != 1 else ''} due")
+    hints = []
+    if missing:
+        hints.append(f"{missing} without a verified filing baseline. Save a Workbench snapshot with SEC filings "
+                     "to compare future changes.")
+    if coverage["not yet checked"] or coverage["deferred"] or coverage["with source issues"]:
+        hints.append("Open Latest filings and prices to check your list. No automatic requests.")
+    if has_prices:
+        hints.append("* Yahoo USD price changes over 1, 5 and 21 observed closes. Adjustment basis unverified. "
+                     "Dashes indicate a missing or historical comparison.")
+    hint = f'<small class="sr-hint">{" ".join(hints)}</small>' if hints else ""
     return (_STYLE + '<section class="sr-brief" aria-label="My watchlist">'
-            f'<header><strong>My watchlist</strong><span>{counts}</span></header>'
+            f'<header><strong>My watchlist</strong><span>{" · ".join(counts)}</span></header>'
             '<div class="sr-line sr-labels"><span>Company</span><span class="sr-figure">Close · USD</span>'
             '<span class="sr-figure">1 day*</span><span class="sr-figure">1 week*</span>'
             '<span class="sr-figure">1 month*</span><span class="sr-status">Research</span></div>'
-            + "".join(lines) + f'<footer><small>{hint}</small></footer></section>')
+            + "".join(lines) + hint + '</section>')
 
 
 def _render_events(st, events):

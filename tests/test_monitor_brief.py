@@ -141,6 +141,61 @@ def test_summary_escapes_company_and_requires_exact_matching_cik():
     html = watchlist_html(rows, {}, {("FICT", "0000000345"): {"close": 9999}}, today=date(2026, 12, 15))
     assert "&lt;i&gt;name&lt;/i&gt;" in html and "<i>" not in html and "9999" not in html
     assert "Save a baseline" in html
+    assert "1 not yet checked" in html and "Open Latest filings and prices" in html
+    assert "with new filings" not in html and "source issues" not in html
+
+
+def test_successful_checks_do_not_establish_a_saved_filing_baseline():
+    from datetime import date
+    from src.monitor_brief_ui import watchlist_html
+    from src.personal_research_list import (
+        FilingFollowUps, FilingInboxRow, FilingUpdates, SavedFilingInventory, TrackedIssuer,
+    )
+
+    issuer = TrackedIssuer("FICT", "0000000123", "Company", "saved_research")
+    key = issuer.ticker, issuer.sec_cik
+    checks = {key: dict(filing_status="checked", price_status="checked")}
+    for evidence in (
+        FilingInboxRow(issuer, "no_saved_filing"),
+        FilingInboxRow(issuer, "one_saved_filing"),  # Annual review alone has no SEC submissions cutoff.
+        FilingInboxRow(issuer, "unavailable", saved_inventory=SavedFilingInventory(unavailable=True)),
+    ):
+        html = watchlist_html([(issuer, evidence, FilingFollowUps())], {key: FilingUpdates()}, checks,
+                              today=date(2026, 12, 15))
+        assert "1 checked" in html and "1 without a verified filing baseline" in html
+        assert "Workbench snapshot" in html and "with new filings" not in html
+        assert "not yet checked" not in html and "source issues" not in html
+
+
+def test_partial_watchlist_keeps_verified_changes_and_distinguishes_deferred_checks():
+    from datetime import date
+    from src.monitor_brief_ui import watchlist_html
+    from src.personal_research_list import (
+        FilingFollowUps, FilingInboxRow, FilingSource, FilingUpdates, SavedFilingInventory, TrackedIssuer,
+    )
+
+    rows, checks = [], {}
+    for i, states in enumerate((("checked", "checked"), ("checked", "stale"), ("unavailable", "not_attempted"),
+                                ("not_attempted", "not_attempted"), None)):
+        issuer = TrackedIssuer(f"TEST{i}", f"{i+1:010d}", "Company", "saved_research")
+        saved = SavedFilingInventory(dict(ticker=issuer.ticker, sec_cik=issuer.sec_cik)) if i == 0 else SavedFilingInventory()
+        evidence = FilingInboxRow(issuer, "one_saved_filing" if i == 0 else "no_saved_filing", saved_inventory=saved)
+        rows.append((issuer, evidence, FilingFollowUps(journal_due="2026-12-15" if i == 4 else "")))
+        if states:
+            checks[issuer.ticker, issuer.sec_cik] = dict(filing_status=states[0], price_status=states[1])
+    filing = FilingSource("id", "10-Q", "2026-09-30", "2026-12-09", "2026-12-15T01:20:10Z", "https://www.sec.gov/")
+    updates = {("TEST0", "0000000001"): FilingUpdates(periodic=filing)}
+    html = watchlist_html(rows, updates, checks, today=date(2026, 12, 15))
+    assert "5 tracked" in html and "1 checked" in html and "1 not yet checked" in html
+    assert "1 deferred" in html and "1 with source issues" in html and "1 with older closes" in html
+    assert "4 without a verified filing baseline" in html and "1 with new filings" in html
+    assert "1 review due" in html and "Open Latest filings and prices" in html
+
+    issuer, evidence, follow = rows[0]
+    other = SavedFilingInventory(dict(ticker=issuer.ticker, sec_cik="0000000999"))
+    for row, status in ((replace(evidence, saved_inventory=other), checks), (evidence, {})):
+        html = watchlist_html([(issuer, row, follow)], updates, status, today=date(2026, 12, 15))
+        assert "with new filings" not in html and "New filing" not in html
 
 
 def test_period_and_journal_navigation_do_not_contact_providers(tmp_path, monkeypatch):
