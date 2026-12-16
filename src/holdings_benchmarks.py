@@ -208,10 +208,20 @@ def _series(records):
 
 def load_benchmarks(*, profile_key, project_root, today):
     """Return whole chronological series only. Reading makes no requests or writes."""
+    return benchmark_review(profile_key=profile_key, project_root=project_root, today=today)[0]
+
+
+def benchmark_review(*, profile_key, project_root, today):
+    """Keep the source of each history attached to the same read used for calculations."""
     try:
-        return _series(_selected(profile_key, project_root, today))
+        records = _selected(profile_key, project_root, today)
     except _ERRORS:
-        return {}
+        return {}, ()
+    sources = []
+    for ticker, row in records.items():
+        label = "Yahoo" if row["source"] == "yahoo" else "Stock Analysis external import"
+        sources.append(f"{ticker} · {label} · {row['closes'][0][0]} to {row['closes'][-1][0]} · {row['source_url']}")
+    return _series(records), tuple(sources)
 
 
 def _render_import(st, scope):

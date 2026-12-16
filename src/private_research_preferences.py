@@ -7,7 +7,7 @@ from src.sec_association_receipt import _json_object
 
 
 def read_private_preferences(project_root, filename):
-    if filename not in {'operating_metrics.json', 'initial_companies.json'}:
+    if filename not in {'operating_metrics.json', 'initial_companies.json', 'holding_disclosures.json'}:
         raise ValueError('Unknown private preference')
     flags = os.O_RDONLY | os.O_NOFOLLOW
     parent = os.open(Path(project_root).resolve(), flags | os.O_DIRECTORY)

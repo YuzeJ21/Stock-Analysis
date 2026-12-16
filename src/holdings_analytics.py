@@ -13,7 +13,7 @@ from src.holdings_profile import Position
 from src.monitor_brief import price_review
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.personal_research_list import MAX_TRACKED_ISSUERS
-from src.review_metrics import benchmark_relative_return, rolling_volatility
+from src.review_metrics import benchmark_relative_return, max_drawdown, rolling_volatility
 from src.risk import allowed_position_percent, concentration_risk
 
 
@@ -71,7 +71,7 @@ def _position(position, prices, reason, shock):
     row = dict(ticker=position.ticker, sec_cik=position.sec_cik, shares=shares, cost_basis=basis,
                close=None, date=None, value=None, cost=cost, pnl=None, pnl_pct=None,
                weight_pct=None, concentrated=None, returns_pct={str(n): None for n in _WINDOWS},
-               volatility_pct=None, shock_pnl=None, impact_pct=None, reason=reason)
+               volatility_pct=None, drawdown_pct=None, shock_pnl=None, impact_pct=None, reason=reason)
     if prices is not None:
         close = float(prices.iloc[-1])
         value = shares * close
@@ -114,7 +114,8 @@ def _pairs(columns):
 
 
 def _benchmark(prices, basket, values, reason):
-    empty = dict(return_pct=None, gap_pct=None, gap_usd=None, contributions=[])
+    empty = dict(return_pct=None, gap_pct=None, gap_usd=None, contributions=[],
+                 volatility_pct=None, drawdown_pct=None)
     if reason or prices is None:
         return dict(empty, reason=reason or "No verified benchmark closes for this period.")
     # Compare the same interval even if the benchmark has a longer history.
@@ -129,6 +130,8 @@ def _benchmark(prices, basket, values, reason):
         gap_usd = float(series.iloc[-1] - series.iloc[0] * (1 + rate))
         contributions.append(dict(ticker=ticker, gap_usd=gap_usd, gap_pct=gap_usd / start * 100))
     return dict(return_pct=rate * 100, gap_pct=float(gap * 100), gap_usd=float(gap * start),
+                volatility_pct=rolling_volatility(window) * 100 if len(window) == 22 else None,
+                drawdown_pct=max_drawdown(window) * 100 if len(window) == 22 else None,
                 contributions=contributions, reason=None)
 
 
@@ -186,7 +189,7 @@ def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20
         reason = "Every holding needs a verified current USD close before basket totals are available."
     elif len({row["date"] for row in rows}) != 1:
         reason = "The holdings have different closing dates. Refresh them together."
-    totals = dict(value=None, cost=None, pnl=None, pnl_pct=None, volatility_pct=None,
+    totals = dict(value=None, cost=None, pnl=None, pnl_pct=None, volatility_pct=None, drawdown_pct=None,
                   shock_pnl=None, shock_pct=shock_pct)
     if not reason:
         as_of = rows[0]["date"]
@@ -210,9 +213,11 @@ def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20
                 row["returns_pct"][str(steps)] = _returns(sample) * 100
                 if steps == 21:
                     row["volatility_pct"] = rolling_volatility(sample) * 100
+                    row["drawdown_pct"] = max_drawdown(sample) * 100
         horizons[str(steps)], basket = _horizon(rows, windows, references, reason)
         if steps == 21 and basket is not None:
             totals["volatility_pct"] = rolling_volatility(basket) * 100
+            totals["drawdown_pct"] = max_drawdown(basket) * 100
             correlations = _pairs(windows)
     return dict(as_of=as_of, reason=reason, concentration_pct=min(limit, threshold) * 100, positions=rows,
                 totals=totals, horizons=horizons, correlations=correlations)

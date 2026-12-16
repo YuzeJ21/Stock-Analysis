@@ -1,0 +1,67 @@
+"""Exercise the same portfolio measures and source labels in Monitor and the offline review."""
+import pytest
+
+from src import holdings_review as view
+from src.holdings_analytics import analyze_holdings
+from src.holdings_profile import Position, PositionProfile
+from src.holdings_review_ui import _inventories, printable_review
+from test_holdings_analytics import A, B, DAYS, TODAY, _check, _prices, _review
+
+
+def _basket(ends, reference):
+    positions = [Position(symbol, str(i).zfill(10), 1, 100)
+                 for i, symbol in enumerate(("AAA", "BBB", "CCC", "DDD"), 1)]
+    flat = [(d, 100) for d in DAYS[:-1]]
+    checks = {p.identity: _check(p, flat + [(DAYS[-1], price)]) for p, price in zip(positions, ends)}
+    return analyze_holdings(positions, checks, today=TODAY,
+                            benchmarks={"QQQ": flat + [(DAYS[-1], reference)]})
+
+
+def test_relative_shortfall_does_not_imply_an_absolute_loss():
+    result = _basket([101, 103, 104, 104], 105)
+    html = view.attribution(result["horizons"]["21"], "QQQ")
+    assert "AAA and BBB" in html and "75.0% of the net shortfall vs QQQ" in html
+    assert "losses" not in html and "net decline" not in html
+    result = _basket([80, 90, 101, 102], 85)
+    html = view.attribution(result["horizons"]["21"], "QQQ")
+    assert "more than the net decline" in html and "net shortfall" not in html
+
+
+def test_group_move_holds_other_prices_flat():
+    result = _basket([100, 100, 100, 100], 100)
+    html = view.stress(result, ["AAA", "BBB", "BBB"])
+    assert "AAA + BBB" in html and "−$40.00" in html and "−10.00%" in html and "−$80.00" in html
+    assert "AAA + BBB" not in view.stress(result, ["AAA", "BBB", "CCC", "DDD"])
+
+
+def test_drawdown_is_measured_from_prior_high_even_after_recovery():
+    bars = [(d, 100) for d in DAYS[:-3]] + list(zip(DAYS[-3:], (120, 90, 130)))
+    checks = {p.identity: _check(p, bars) for p in (A, B)}
+    result = _review(checks, benchmarks={"SPY": bars, "QQQ": bars[1:]})
+    refs = result["horizons"]["21"]["benchmarks"]
+    for row in (result["totals"], *result["positions"], refs["SPY"]):
+        assert row["drawdown_pct"] == pytest.approx(-25)
+        assert row["volatility_pct"] == pytest.approx(result["totals"]["volatility_pct"])
+    assert refs["QQQ"]["drawdown_pct"] is refs["QQQ"]["volatility_pct"] is None
+    assert view.performance(result).count("−25.00%") == 4
+
+
+def test_review_is_self_contained_and_escapes_external_labels():
+    result = _review(_prices())
+    profile = PositionProfile((A, B), DAYS[0], False, (), "private-revision-id")
+    html = printable_review(result, {}, profile, provenance=("Source <script>alert(0)</script>",)).decode()
+    assert html.startswith("<!doctype html>") and html.endswith("</html>")
+    assert "default-src 'none'" in html and "<script>" not in html and "Source &lt;script&gt;" in html
+    assert "private-revision-id" not in html and "unconfirmed positions" in html
+    assert "$525.00" in html and "+$25.00" in html and "−$105.00" in html
+    assert "Max drawdown" in html and "Check benchmark prices" in html and DAYS[-1] in html
+
+
+def test_latest_issuer_check_wins_over_older_replay():
+    earlier = dict(observed_at="2026-04-09T12:00:00Z")
+    later = dict(observed_at="2026-05-12T12:00:00Z")
+    for current, replay in ((earlier, later), (later, earlier)):
+        state = {"personal-sec-filings:local": (None, [dict(status="checked", _filing_inventory=current,
+                                                           ticker=A.ticker, sec_cik=A.sec_cik)])}
+        snapshot = dict(context=dict(filing_inventory=replay))
+        assert _inventories(state, [A], {A.identity: snapshot, B.identity: snapshot}) == {A.identity: later}

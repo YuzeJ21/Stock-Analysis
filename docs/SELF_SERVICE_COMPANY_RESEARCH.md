@@ -17,6 +17,17 @@ The supported local application workflow is **search → Research company → tr
 
 The public GitHub Pages pages remain static, labelled examples. Running the full app locally does not require a coding session, but does require a running app server. No hosting or background polling service is introduced.
 
+## Portfolio review
+
+Open **Monitor → Portfolio review** in Local Research. Track companies first. In **Setup**, enter the shares held and the optional USD cost per share. Check the effective date and confirm the positions. A removed or reassigned issuer requires review before it can enter the calculations again.
+
+- **Overview** shows market value, weights and unrealized changes. Download a private HTML copy with price attribution, a 20% downside test and available dated company disclosures. Treat the download as sensitive. It excludes journal text and unsaved scenarios.
+- **Performance** compares 1, 5 and 21 observed sessions against SPY and QQQ on matching dates. Choose the window and fund for attribution. Use **Latest filings and prices** for company closes and **Setup** for the two benchmark histories. Each comparison assumes constant shares and excludes cash, trades, dividends, fees, taxes and currency effects. It cannot reproduce a brokerage account return.
+- **Stress test** changes one holding, a selected group or all holdings by the same percentage. Review concentration, drawdown and co-movement alongside the hypothetical change.
+- **Financials** can refresh one or all held issuers and optionally check peers. Each company is checked independently. Existing snapshots remain historical. Private, transcribed releases appear separately with dates and links. Four-quarter earnings excluding identified items require four signed after-tax EPS effects. A new or amended filing can withhold a historical multiple. Transcriptions never qualify as verified statements or scenario inputs.
+- **Valuation** compares supported annual multiples and runs explicitly entered cases for one company at a time. The filing-based cash flow calculation requires eligible annual revenue. The EPS multiple calculator works independently.
+- **Thesis** opens each issuer's private notes, shows review dates and highlights new filings. Research prompts are separate from entries you actually save.
+
 ## Daily research
 
 In **Monitor → Latest filings and prices → Recent refresh attempts**, **Daily checks** uses the first check per company on each of the latest ten dates with activity in Eastern time. Same-day retries appear in the full history and cannot erase a first failure. The read-only command `python -m src.refresh_tracked` shows the same totals without company names.

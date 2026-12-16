@@ -199,6 +199,8 @@ def _render_journal(st, issuer, follow):
 def render_brief(st, rows, updates, checks, *, profile_key, project_root):
     today = datetime.now(timezone.utc).date()
     st.html(watchlist_html(rows, updates, checks, today=today))
+    from src.holdings_review_ui import render_holdings
+    render_holdings(st, rows, updates, checks, profile_key=profile_key, project_root=project_root)
     with st.expander("Research brief and upcoming events", key="monitor-brief:" + profile_key,
                      on_change="rerun") as panel:
         if not panel.open:

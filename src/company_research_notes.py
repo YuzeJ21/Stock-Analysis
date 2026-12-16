@@ -166,22 +166,38 @@ def notes_query(scope):
                 section='notes', notes_cik=scope.sec_cik)
 
 
-def saved_company_notes_scope(ticker,profile_key,*,sec_cik=None,project_root=None):
-    """Resolve saved note or SEC-receipt identity, never a current listing claim."""
-    if not _ticker(ticker) or sec_cik is not None and not valid_notes_cik(sec_cik):return None
+def saved_company_notes_scope(ticker, profile_key, *, sec_cik=None, project_root=None):
+    """Resolve a saved identity for notes only, never a current listing claim."""
+    if not _ticker(ticker) or sec_cik is not None and not valid_notes_cik(sec_cik):
+        return None
     try:
         if sec_cik is not None:
-            existing=saved_notes_scope(ticker,profile_key,sec_cik=sec_cik,project_root=project_root)
-            if existing:return existing
+            existing = saved_notes_scope(ticker, profile_key, sec_cik=sec_cik, project_root=project_root)
+            if existing:
+                return existing
         from src.sec_research_review import list_reviews
-        packets=list_reviews(PROJECT_ROOT if project_root is None else project_root,profile_key,ticker)
-        ciks={packet['sec_cik'] for packet in packets if sec_cik is None or packet['sec_cik']==sec_cik}
+        packets = list_reviews(PROJECT_ROOT if project_root is None else project_root, profile_key, ticker)
+        ciks = {packet['sec_cik'] for packet in packets if sec_cik is None or packet['sec_cik'] == sec_cik}
+        if not ciks and sec_cik is not None and profile_key == "local":
+            # A first journal entry can start from an exact private Monitor link.
+            # Never infer a CIK from a ticker, or accept an unreadable journal.
+            from src.holdings_profile import positions_enabled
+            from src.personal_research_list import load_research_list
+            if positions_enabled(profile_key):
+                root = PROJECT_ROOT if project_root is None else project_root
+                tracked = load_research_list(profile_key, project_root=root)
+                if any((row.ticker, row.sec_cik) == (ticker, sec_cik) for row in tracked):
+                    scope = CompanyNotesScope(profile_key, ticker, sec_cik)
+                    load_company_notes(scope, project_root=root)
+                    return scope
         if sec_cik is None:
-            index=notes_index(profile_key,project_root=project_root)
-            if index.errors:return None
-            ciks.update(scope.sec_cik for scope in index.scopes if scope.ticker==ticker)
-        return CompanyNotesScope(profile_key,ticker,next(iter(ciks))) if len(ciks)==1 else None
-    except (ValueError,OSError):return None
+            index = notes_index(profile_key, project_root=project_root)
+            if index.errors:
+                return None
+            ciks.update(scope.sec_cik for scope in index.scopes if scope.ticker == ticker)
+        return CompanyNotesScope(profile_key, ticker, next(iter(ciks))) if len(ciks) == 1 else None
+    except (ValueError, OSError):
+        return None
 
 
 def legacy_note_tickers(paths, profile_key):
@@ -202,7 +218,10 @@ def legacy_note_tickers(paths, profile_key):
                          if row.profile_key==profile_key and _ticker(row.ticker.upper())}))
 
 
-def legacy_notes_available(ticker,profile_key,paths):
-    if not _ticker(ticker):return False
-    try:return ticker in legacy_note_tickers(paths,profile_key)
-    except (ValueError,OSError):return False
+def legacy_notes_available(ticker, profile_key, paths):
+    if not _ticker(ticker):
+        return False
+    try:
+        return ticker in legacy_note_tickers(paths, profile_key)
+    except (ValueError, OSError):
+        return False
