@@ -8,6 +8,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from scripts import launch_personal_dashboard as launcher
+from test_personal_research_list import add_reviewed
 
 
 CHECKOUT = Path(launcher.__file__).resolve().parents[1]
@@ -15,7 +16,27 @@ SOURCE_FINGERPRINT = "a" * 64
 
 
 @pytest.fixture
-def private_runtime(tmp_path, monkeypatch):
+def launch_checkout(tmp_path, monkeypatch):
+    # main() resolves the personal list relative to the launcher, independently of its runtime files.
+    checkout = tmp_path.resolve() / "checkout"
+    script = checkout / "scripts" / "launch_personal_dashboard.py"
+    script.parent.mkdir(parents=True)
+    monkeypatch.setattr(launcher, "__file__", str(script))
+    monkeypatch.setenv("STOCK_RESEARCH_ACCESS_MODE", "local")
+    monkeypatch.delenv("STOCK_RESEARCH_WORKSPACE_CONFIG", raising=False)
+    monkeypatch.delenv("STOCK_RESEARCH_WORKSPACE_ID", raising=False)
+    return checkout
+
+
+@pytest.fixture(params=["discover", "monitor"])
+def start_page(launch_checkout, request):
+    if request.param == "monitor":
+        add_reviewed(launch_checkout, "NEM")
+    return request.param
+
+
+@pytest.fixture
+def private_runtime(tmp_path, monkeypatch, launch_checkout):
     monkeypatch.setattr(launcher, "_runtime_dir", Mock(return_value=tmp_path))
     monkeypatch.setattr(launcher, "_acquire", Mock())
     monkeypatch.setattr(launcher, "_source_fingerprint", Mock(return_value=SOURCE_FINGERPRINT))
@@ -24,18 +45,20 @@ def private_runtime(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("port", [8509, 8510])
 def test_cold_launch_opens_discover_only_after_its_loopback_child_is_verified(
-    port, private_runtime, monkeypatch
+    port, launch_checkout, private_runtime, monkeypatch
 ):
     child = Mock(pid=4213)
     child.poll.return_value = None
     probe = Mock(return_value=True)
     popen = Mock(return_value=child)
     open_url = f"http://127.0.0.1:{port}/?mode=research&page=discover"
+    # The parent launches from hosted mode, which cannot use the local list for routing.
+    add_reviewed(launch_checkout, "NEM")
 
     def run_command(args, **kwargs):
         if args[0] == "/usr/bin/open":
             log = Path(popen.call_args.kwargs["stdout"].name)
-            probe.assert_called_once_with(CHECKOUT, port, pid=child.pid, log=log)
+            probe.assert_called_once_with(launch_checkout, port, pid=child.pid, log=log)
             assert json.loads((private_runtime / "listener.json").read_text()) == {
                 "port": port, "pid": child.pid, "log": log.name, "source_fingerprint": SOURCE_FINGERPRINT,
             }
@@ -60,7 +83,7 @@ def test_cold_launch_opens_discover_only_after_its_loopback_child_is_verified(
     assert args[:6] == [launcher.sys.executable, "-B", "-m", "streamlit", "run", "src/dashboard.py"]
     assert args[args.index("--server.address") + 1] == "127.0.0.1"
     assert args[args.index("--server.port") + 1] == str(port)
-    assert options["cwd"] == CHECKOUT
+    assert options["cwd"] == launch_checkout
     assert options["stdin"] == subprocess.DEVNULL
     assert options["stderr"] == subprocess.STDOUT
     assert options["start_new_session"] is True
@@ -68,20 +91,22 @@ def test_cold_launch_opens_discover_only_after_its_loopback_child_is_verified(
     assert options["env"]["STOCK_RESEARCH_ACCESS_MODE"] == "local"
     assert options["env"]["STOCK_RESEARCH_DATA_PROFILE"] == "local"
     assert options["env"]["STOCK_RESEARCH_LAUNCH_FINGERPRINT"] == SOURCE_FINGERPRINT
-    assert options["env"]["PYTHONPATH"] == str(CHECKOUT)
+    assert options["env"]["PYTHONPATH"] == str(launch_checkout)
     assert "STOCK_RESEARCH_WORKSPACE_CONFIG" not in options["env"]
     assert "STOCK_RESEARCH_WORKSPACE_ID" not in options["env"]
     assert run.call_args_list == [
         call(
             [launcher.sys.executable, "-B", "-c", "import streamlit; import src.dashboard"],
-            cwd=CHECKOUT, env=options["env"], capture_output=True, text=True, timeout=20,
+            cwd=launch_checkout, env=options["env"], capture_output=True, text=True, timeout=20,
         ),
         call(["/usr/bin/open", open_url], check=True, timeout=10),
     ]
     child.terminate.assert_not_called()
 
 
-def test_reuses_only_a_verified_streamlit_listener_in_this_checkout(private_runtime, monkeypatch):
+def test_reuses_only_a_verified_streamlit_listener_in_this_checkout(
+    launch_checkout, private_runtime, start_page, monkeypatch
+):
     port = 8509
     log = private_runtime / f"port-{port}-verified.log"
     log.touch()
@@ -95,7 +120,7 @@ def test_reuses_only_a_verified_streamlit_listener_in_this_checkout(private_runt
     listener = f"p4213\nn127.0.0.1:{port}\n"
     process_details = Mock(side_effect=[
         listener,
-        f"p4213\nn{CHECKOUT}\n",
+        f"p4213\nn{launch_checkout}\n",
         f"p4213\nn{log}\n",
         listener,
     ])
@@ -122,7 +147,7 @@ def test_reuses_only_a_verified_streamlit_listener_in_this_checkout(private_runt
     health.request.assert_called_once_with("GET", "/_stcore/health")
     health.close.assert_called_once_with()
     open_browser.assert_called_once_with(
-        ["/usr/bin/open", "http://127.0.0.1:8509/?mode=research&page=discover"], check=True, timeout=10
+        ["/usr/bin/open", f"http://127.0.0.1:8509/?mode=research&page={start_page}"], check=True, timeout=10
     )
     popen.assert_not_called()
     find_free_port.assert_not_called()
@@ -147,7 +172,9 @@ def test_occupied_ports_report_without_starting_or_opening_any_app(private_runti
     popen.assert_not_called()
 
 
-def test_missing_dependency_reports_installation_path_before_starting(private_runtime, monkeypatch):
+def test_missing_dependency_reports_installation_path_before_starting(
+    launch_checkout, private_runtime, monkeypatch
+):
     run = Mock(return_value=subprocess.CompletedProcess(
         args=[], returncode=1, stderr="ModuleNotFoundError: No module named 'streamlit'",
     ))
@@ -160,7 +187,7 @@ def test_missing_dependency_reports_installation_path_before_starting(private_ru
     with pytest.raises(launcher.LaunchError, match="selected Python is missing streamlit") as error:
         launcher.main()
 
-    assert str(CHECKOUT / "requirements.txt") in str(error.value)
+    assert str(launch_checkout / "requirements.txt") in str(error.value)
     assert launcher.sys.executable in str(error.value)
     run.assert_called_once()
     assert run.call_args.args[0][:2] == [launcher.sys.executable, "-B"]
@@ -257,7 +284,7 @@ def test_invalid_private_listener_record_is_ignored(invalid, private_runtime, mo
 
 @pytest.mark.parametrize("stale_fingerprint", [{}, {"source_fingerprint": "b" * 64}])
 def test_stale_or_legacy_listener_record_is_skipped_without_reusing_or_stopping_it(
-    stale_fingerprint, private_runtime, monkeypatch
+    stale_fingerprint, launch_checkout, private_runtime, monkeypatch
 ):
     (private_runtime / "listener.json").write_text(json.dumps({
         "port": 8509, "pid": 4213, "log": "port-8509-app.log", **stale_fingerprint,
@@ -275,8 +302,8 @@ def test_stale_or_legacy_listener_record_is_skipped_without_reusing_or_stopping_
 
     launcher.main(open_browser=False)
 
-    start.assert_called_once_with(CHECKOUT, private_runtime, 8510,
-                                  launcher._local_environment(CHECKOUT, source_fingerprint=SOURCE_FINGERPRINT),
+    start.assert_called_once_with(launch_checkout, private_runtime, 8510,
+                                  launcher._local_environment(launch_checkout, source_fingerprint=SOURCE_FINGERPRINT),
                                   source_fingerprint=SOURCE_FINGERPRINT, supervision=None)
     verify.assert_not_called()
     stop.assert_not_called()
@@ -330,7 +357,7 @@ def test_source_change_during_start_stops_only_new_child_and_does_not_open_brows
     browser.assert_not_called()
 
 
-def test_no_open_prints_discover_url_without_opening_a_browser(private_runtime, monkeypatch, capsys):
+def test_no_open_prints_start_url_without_opening_a_browser(private_runtime, start_page, monkeypatch, capsys):
     run = Mock()
     monkeypatch.setattr(launcher, "_recorded_port", Mock(return_value=8510))
     monkeypatch.setattr(launcher.subprocess, "run", run)
@@ -338,14 +365,14 @@ def test_no_open_prints_discover_url_without_opening_a_browser(private_runtime, 
     launcher.main(open_browser=False)
 
     assert capsys.readouterr().out.strip() == (
-        "Stock Analysis is ready at http://127.0.0.1:8510/?mode=research&page=discover"
+        f"Stock Analysis is ready at http://127.0.0.1:8510/?mode=research&page={start_page}"
     )
     run.assert_not_called()
 
 
 @pytest.mark.parametrize("open_browser", [True, False])
 def test_foreground_launch_owns_its_child_and_preserves_detached_listener(
-    open_browser, private_runtime, monkeypatch, capsys
+    open_browser, launch_checkout, private_runtime, start_page, monkeypatch, capsys
 ):
     detached_record = b'{"port": 8509, "pid": 997, "log": "port-8509-detached.log"}'
     record_path = private_runtime / "listener.json"
@@ -357,7 +384,7 @@ def test_foreground_launch_owns_its_child_and_preserves_detached_listener(
     child = Mock(pid=4213)
     child.poll.return_value = None
     popen = Mock(return_value=child)
-    expected_url = "http://127.0.0.1:8510/?mode=research&page=discover"
+    expected_url = f"http://127.0.0.1:8510/?mode=research&page={start_page}"
     controller_descriptors = []
 
     def open_discover(url):
@@ -399,7 +426,7 @@ def test_foreground_launch_owns_its_child_and_preserves_detached_listener(
     controller_fd, = controller_descriptors
     with pytest.raises(OSError):
         os.fstat(controller_fd)
-    recorded_port.assert_called_once_with(CHECKOUT, private_runtime, source_fingerprint=SOURCE_FINGERPRINT,
+    recorded_port.assert_called_once_with(launch_checkout, private_runtime, source_fingerprint=SOURCE_FINGERPRINT,
                                           foreground=True)
     assert listeners.call_args_list == [call(8509), call(8510)]
     find_port.assert_called_once_with(8510)
@@ -409,7 +436,7 @@ def test_foreground_launch_owns_its_child_and_preserves_detached_listener(
     assert args[args.index("--server.address") + 1] == "127.0.0.1"
     assert args[args.index("--server.port") + 1] == "8510"
     assert options["start_new_session"] is False
-    verify.assert_called_once_with(CHECKOUT, 8510, pid=child.pid, log=Path(options["stdout"].name))
+    verify.assert_called_once_with(launch_checkout, 8510, pid=child.pid, log=Path(options["stdout"].name))
     assert record_path.read_bytes() == detached_record
     assert f"Stock Analysis is ready at {expected_url}" in capsys.readouterr().out
     child.wait.assert_called_once_with()
@@ -417,7 +444,9 @@ def test_foreground_launch_owns_its_child_and_preserves_detached_listener(
     child.kill.assert_not_called()
 
 
-def test_reopening_verified_foreground_app_only_opens_its_url(private_runtime, monkeypatch):
+def test_reopening_verified_foreground_app_only_opens_its_url(
+    launch_checkout, private_runtime, start_page, monkeypatch
+):
     log = private_runtime / "port-8510-foreground.log"
     log.touch()
     foreground_record = {
@@ -441,9 +470,9 @@ def test_reopening_verified_foreground_app_only_opens_its_url(private_runtime, m
 
     launcher.main(foreground=True)
 
-    child_identity.assert_called_once_with(CHECKOUT, 8510, pid=4213, log=log)
+    child_identity.assert_called_once_with(launch_checkout, 8510, pid=4213, log=log)
     controller_output.assert_any_call([launcher.LSOF, "-a", "-p", "775", "-d", "17", "-Fn"])
-    browser.assert_called_once_with("http://127.0.0.1:8510/?mode=research&page=discover")
+    browser.assert_called_once_with(f"http://127.0.0.1:8510/?mode=research&page={start_page}")
     find_port.assert_not_called()
     start.assert_not_called()
     wait.assert_not_called()
