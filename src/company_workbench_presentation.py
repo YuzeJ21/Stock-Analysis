@@ -317,21 +317,33 @@ WORKBENCH_STYLE = '''<style>
     min-width: 0 !important;
   }
   .st-key-company-workbench-layout [data-testid="stHorizontalBlock"] { row-gap: .65rem !important; }
-  .st-key-company-section-navigation { width: 100%; max-width: 100%; min-width: 0; overflow: clip; padding: 3px; box-sizing: border-box; }
+  .st-key-company-section-navigation { width: 100%; max-width: 100%; min-width: 0; padding: 3px; box-sizing: border-box; }
   .st-key-company-section-navigation [data-testid="stRadio"] { width: 100%; max-width: 100%; min-width: 0; }
   .st-key-company-section-navigation [role="radiogroup"] {
     flex-direction: row !important;
-    flex-wrap: nowrap !important;
-    gap: .25rem !important;
-    overflow-x: auto !important;
+    flex-wrap: wrap !important;
+    gap: .4rem !important;
     width: 100%;
     max-width: 100%;
     min-width: 0;
     padding: 3px;
     box-sizing: border-box;
   }
-  .st-key-company-section-navigation label { width: auto !important; flex: 0 0 auto !important; padding: .4rem .55rem !important; }
-  .st-key-company-section-navigation label p { font-size: .78rem !important; }
+  .st-key-company-section-navigation label {
+    width: auto !important;
+    min-width: 0;
+    flex: 1 1 7.5rem;
+    box-sizing: border-box;
+    justify-content: center;
+    margin: 0 !important;
+    padding: .4rem !important;
+  }
+  .st-key-company-section-navigation label p {
+    font-size: .78rem !important;
+    text-align: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .st-key-company-workbench-rail .company-rail-title { display: none !important; }
   .st-key-company-workbench-rail { padding: .4rem; }
   .st-key-company-workbench-rail .st-key-company-update-actions { margin-top: 0; padding-top: .45rem; }

@@ -48,7 +48,7 @@ def workbench_page(tmp_path_factory):
             browser.close()
 
 
-@pytest.mark.parametrize("width", [390, 711, 726, 767, 768, 1440])
+@pytest.mark.parametrize("width", [320, 390, 711, 726, 767, 768, 1440])
 def test_horizontal_navigation_has_full_width_before_desktop_rail(workbench_page, width):
     page = workbench_page
     page.set_viewport_size({"width": width, "height": 1000})
@@ -66,6 +66,8 @@ def test_horizontal_navigation_has_full_width_before_desktop_rail(workbench_page
       return {
         root:bounds(root), rail:bounds(rail), content:bounds(content), navigation:bounds(navigation),
         direction:getComputedStyle(navigation).flexDirection,
+        sections:[...navigation.querySelectorAll('label:has(input[type="radio"])')].map(bounds),
+        navigation_overflow:navigation.scrollWidth - navigation.clientWidth,
         cards:[...root.querySelectorAll('.company-answer')].map(bounds),
         control_heights:[...root.querySelectorAll('.st-key-company-section-navigation label, .st-key-company-update-actions button')]
           .filter(e=>e.getClientRects().length).map(e=>bounds(e).height),
@@ -85,6 +87,12 @@ def test_horizontal_navigation_has_full_width_before_desktop_rail(workbench_page
         assert abs(layout["content"]["width"] - layout["root"]["width"]) <= 1, layout
         assert layout["navigation"]["left"] >= layout["rail"]["left"], layout
         assert layout["navigation"]["right"] <= layout["rail"]["right"], layout
+        assert layout["navigation_overflow"] <= 1, layout
+        assert len(layout["sections"]) == 5, layout
+        for section in layout["sections"]:
+            assert section["left"] >= layout["navigation"]["left"] - 1, layout
+            assert section["right"] <= layout["navigation"]["right"] + 1, layout
+            assert section["bottom"] <= layout["navigation"]["bottom"] + 1, layout
     else:
         assert layout["direction"] == "column", layout
         assert abs(layout["content"]["top"] - layout["rail"]["top"]) <= 1, layout
