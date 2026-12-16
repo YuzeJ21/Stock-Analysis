@@ -1,9 +1,11 @@
 """Explicit local controls for a tracked-issuer list and saved filing inbox."""
 
+from dataclasses import dataclass
+
 from src.online_company_search import ONLINE_COMPANY_SESSION_KEY
 from src.personal_filing_check import clear_latest_sec_filing_check, render_latest_sec_filing_check
 from src.personal_research_list import (
-    FilingUpdates, MAX_TRACKED_ISSUERS, add_research_issuer, check_saved_filing_inbox, filing_review_item,
+    FilingUpdates, MAX_TRACKED_ISSUERS, TrackedIssuer, add_research_issuer, check_saved_filing_inbox, filing_review_item,
     load_filing_follow_ups, load_research_list, personal_research_list_enabled, remove_research_issuer,
     research_issuer_choices, saved_research_issuer, tracked_research_access,
 )
@@ -55,22 +57,38 @@ def _name(issuer):
     return f"{name} · CIK {issuer.sec_cik}"
 
 
-def _prepare_tracked_search(session_state, ticker):
-    session_state["online-company-query"] = ticker
-    session_state.pop(ONLINE_COMPANY_SESSION_KEY, None)
+TRACKED_SEARCH_KEY = "tracked-company-search"
 
 
-def _start_filing_search(st, issuer, profile_key, project_root):
+@dataclass(frozen=True)
+class TrackedSearch:
+    profile_key: str
+    issuer: TrackedIssuer
+
+    @property
+    def identity(self):
+        return self.issuer.ticker, self.issuer.sec_cik
+
+    def current(self, profile_key, project_root):
+        if profile_key != self.profile_key:
+            return False
+        try:
+            return self.issuer in load_research_list(profile_key, project_root=project_root)
+        except (OSError, ValueError):
+            return False
+
+
+def _start_filing_search(st, issuer, profile_key, project_root, open_discover=True):
     """Recheck membership on click. Only fill the form, never submit it."""
-    try:
-        if issuer not in load_research_list(profile_key, project_root=project_root):
-            st.info("Your research list changed. Choose a tracked company again.")
-            return
-    except (OSError, ValueError):
-        st.warning("Your research list could not be verified.")
+    search = TrackedSearch(profile_key, issuer)
+    if not search.current(profile_key, project_root):
+        st.warning("Your research list changed or could not be verified. Choose a tracked company again.")
         return
-    _prepare_tracked_search(st.session_state, issuer.ticker)
-    st.query_params.from_dict(dict(mode="research", page="discover"))
+    st.session_state["online-company-query"] = issuer.ticker
+    st.session_state[TRACKED_SEARCH_KEY] = search
+    st.session_state.pop(ONLINE_COMPANY_SESSION_KEY, None)
+    if open_discover:
+        st.query_params.from_dict(dict(mode="research", page="discover"))
 
 
 def _render_baseline_search(st, saved_rows, profile_key, project_root):
@@ -89,7 +107,7 @@ def _render_baseline_search(st, saved_rows, profile_key, project_root):
                "with the filing to compare future changes.")
 
 
-def _render_tracked_research(st, issuer, access):
+def _render_tracked_research(st, issuer, access, profile_key, project_root):
     with st.container(border=True):
         summary, actions = st.columns((3, 2), gap="small")
         with summary:
@@ -112,7 +130,7 @@ def _render_tracked_research(st, issuer, access):
                           on_click=st.query_params.from_dict, args=(access.workbench_query,))
             else:
                 st.button(f"Fill SEC search for {issuer.ticker}", key="tracked-research-search:" + issuer.sec_cik,
-                          on_click=_prepare_tracked_search, args=(st.session_state, issuer.ticker))
+                          on_click=_start_filing_search, args=(st, issuer, profile_key, project_root, False))
 
 
 def render_track_company(st, profile_key, ticker, cik, *, project_root, saved_snapshot=None, in_monitor=False):
@@ -183,7 +201,7 @@ def render_personal_research_list(st, profile_key, *, project_root):
             for issuer in tracked:
                 access = tracked_research_access(profile_key, issuer, st.session_state, project_root=project_root)
                 has_search_handoff |= access.workbench_query is None
-                _render_tracked_research(st, issuer, access)
+                _render_tracked_research(st, issuer, access, profile_key, project_root)
             if has_search_handoff:
                 st.caption("After filling the search, select Search company above and confirm the result matches the tracked CIK.")
         else:

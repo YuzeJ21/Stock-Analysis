@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from src.company_research_notes import CompanyNotesScope, notes_paths
@@ -43,7 +44,7 @@ def _monitor_to_discover():
     from src.dashboard import render_online_company_search
 
     if st.query_params.get("page") == "discover":
-        render_online_company_search()
+        render_online_company_search(profile_key=st.session_state.get("active_profile", "local"))
     else:
         render_filing_inbox(st, "local", project_root=Path(st.session_state["test_root"]))
 
@@ -56,6 +57,7 @@ def test_missing_baseline_opens_selected_search_without_fetch_or_old_identity(tm
         raise AssertionError("Search requires explicit submission")
 
     monkeypatch.setattr(dashboard, "search_sec_company_candidates", forbidden)
+    monkeypatch.setattr(dashboard, "BASE_DIR", tmp_path)
     add_reviewed(tmp_path, "AMD")
     issuers = add_reviewed(tmp_path, "DUK")
     app = AppTest.from_function(_monitor_to_discover, default_timeout=20)
@@ -79,6 +81,93 @@ def test_stale_baseline_button_does_not_handoff_a_removed_company(tmp_path):
     app.button(key="baseline-search:local").click().run()
     assert not app.exception and not app.query_params
     assert "online-company-query" not in app.session_state
+
+
+def _tracked_lookup(tmp_path, monkeypatch, *candidates):
+    from src import dashboard
+    from src.online_company_search import ONLINE_COMPANY_SESSION_KEY
+    from src.personal_research_list import add_research_issuer
+    from test_personal_research_list import search_session
+
+    issuer, = add_research_issuer("local", "FICT", "0000001234",
+                                  search_session(("FICT", "0000001234", False)), project_root=tmp_path)
+    monkeypatch.setattr(dashboard, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(dashboard, "search_sec_company_candidates", lambda query, **kw:
+                        dict(search_session(*candidates)[ONLINE_COMPANY_SESSION_KEY], query=query))
+    app = AppTest.from_function(_monitor_to_discover, default_timeout=20)
+    app.session_state["test_root"] = str(tmp_path)
+    app.run()
+    app.button(key="baseline-search:local").click().run()
+    assert not app.exception
+    assert any("CIK 0000001234" in c.value for c in app.caption)
+    app.text_input(key="online-company-query").set_value("  fict ")
+    next(b for b in app.button if b.label == "Search company").click().run()
+    assert not app.exception
+    return app, issuer
+
+
+@pytest.mark.parametrize("matches", [
+    [],
+    [("FICT", "0000009999", False)],
+    [("FICT", "0000001234", True)],
+    [("FICT", "0000001234", False), ("FICT", "0000001234", False)],
+    [("FICT", "0000001234", False), ("FICT", "0000009999", False)],
+    [("FICTB", "0000001234", False)],
+])
+def test_baseline_requires_one_exact_ticker_and_cik(tmp_path, monkeypatch, matches):
+    app, _ = _tracked_lookup(tmp_path, monkeypatch, *matches)
+    assert not any(b.label.startswith("Open ") for b in app.button)
+    assert "page=company-workbench" not in "".join(m.value for m in app.markdown)
+    assert any("CIK 0000001234" in w.value and "Monitor" in w.value for w in app.warning)
+
+
+def test_baseline_keeps_exact_match_and_releases_on_another_explicit_search(tmp_path, monkeypatch):
+    app, _ = _tracked_lookup(tmp_path, monkeypatch,
+                             ("FICT", "0000001234", False), ("FICTB", "0000001234", False))
+    actions = [b for b in app.button if b.label.startswith("Open ")]
+    assert [b.label for b in actions] == ["Open FICT company evidence"]
+    assert actions[0].key.startswith("tracked-sec-match-")
+    assert "FICTB" in "".join(m.value for m in app.markdown)
+    assert "page=company-workbench" not in "".join(m.value for m in app.markdown)
+    app.text_input(key="online-company-query").set_value("FICTB")
+    next(b for b in app.button if b.label == "Search company").click().run()
+    assert not app.exception
+    assert [b.label for b in app.button if b.label.startswith("Open ")] == [
+        "Open FICT company evidence", "Open FICTB company evidence",
+    ]
+
+
+@pytest.mark.parametrize("change", ["none", "issuer", "stale_response", "removed", "profile", "cleared"])
+def test_tracked_search_revalidates_on_open(tmp_path, monkeypatch, change):
+    from src.online_company_search import ONLINE_COMPANY_SESSION_KEY
+    from src.personal_research_list import remove_research_issuer
+    from src.personal_research_list_ui import TRACKED_SEARCH_KEY
+    from test_personal_research_list import search_session
+
+    app, issuer = _tracked_lookup(tmp_path, monkeypatch, ("FICT", "0000001234", False))
+    if change == "removed":
+        remove_research_issuer("local", issuer.sec_cik, project_root=tmp_path)
+    elif change == "cleared":
+        del app.session_state[TRACKED_SEARCH_KEY]
+    elif change in {"issuer", "stale_response"}:
+        cik = "0000009999" if change == "issuer" else issuer.sec_cik
+        app.session_state[ONLINE_COMPANY_SESSION_KEY] = dict(
+            search_session(("FICT", cik, False))[ONLINE_COMPANY_SESSION_KEY],
+            query="FICT" if change == "issuer" else "OTHER",
+        )
+    elif change == "profile":
+        app.session_state["active_profile"] = "default"
+        app.run()
+        assert not any(b.label.startswith("Open ") for b in app.button)
+        return
+    next(b for b in app.button if b.label == "Open FICT company evidence").click().run()
+    assert not app.exception
+    if change == "none":
+        assert app.query_params["page"] == ["company-workbench"]
+        assert app.query_params["ticker"] == ["FICT"]
+    else:
+        assert app.query_params["page"] == ["discover"]
+        assert "ticker" not in app.query_params
 
 
 def test_only_completed_matched_closes_in_watchlist_and_ambiguous_data_is_held():

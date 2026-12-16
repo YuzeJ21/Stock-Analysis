@@ -36,6 +36,7 @@ from src.company_sec_online_preview import (
 from src.online_company_search import (
     ONLINE_COMPANY_SESSION_KEY,
     online_company_candidate_for_route,
+    online_company_result_routes,
     online_company_results_html,
 )
 from src.providers.sec_company_discovery import search_sec_company_candidates
@@ -31449,18 +31450,25 @@ def discover_saved_browser_jump_html() -> str:
     )
 
 
-def _open_online_company_from_search(ticker: str, cik: str) -> None:
-    candidate = online_company_candidate_for_route(ticker, st.session_state)
-    if candidate is not None and candidate['cik'] == cik:
+def _open_online_company_from_search(ticker: str, cik: str, tracked=None) -> None:
+    from src.personal_research_list_ui import TRACKED_SEARCH_KEY
+
+    if st.session_state.get(TRACKED_SEARCH_KEY) != tracked:
+        return
+    if tracked is not None and not tracked.current(tracked.profile_key, BASE_DIR):
+        return
+    result = st.session_state.get(ONLINE_COMPANY_SESSION_KEY)
+    if (ticker, cik) in online_company_result_routes(result, expected=tracked.identity if tracked else None):
         st.query_params.from_dict(dict(mode='research', page='company-workbench', ticker=ticker, online='1'))
 
 
 def render_online_company_search(
     *, saved_tickers: Iterable[str] | Callable[[], Iterable[str]] = (), discover_results=None,
+    profile_key: str | None = None,
 ) -> None:
     """Reuse one explicit online search entry across company research routes."""
     from src.online_research_tools_ui import sec_request_identification
-    from src.online_company_search import online_company_result_routes
+    from src.personal_research_list_ui import TRACKED_SEARCH_KEY, TrackedSearch
     from src.research_task_layout import SEARCH_STYLE
 
     heading = (
@@ -31489,6 +31497,17 @@ def render_online_company_search(
         if not os.getenv('SEC_USER_AGENT'):
             with st.expander('SEC access', expanded=not bool(sec_request_identification(st))):
                 sec_request_identification(st, show_input=True)
+        tracked = st.session_state.get(TRACKED_SEARCH_KEY)
+        if tracked is not None:
+            if requested and query and (not isinstance(tracked, TrackedSearch) or query.upper() != tracked.issuer.ticker):
+                st.session_state.pop(TRACKED_SEARCH_KEY, None)
+                tracked = None
+            elif not isinstance(tracked, TrackedSearch) or not tracked.current(profile_key, BASE_DIR):
+                st.session_state.pop(ONLINE_COMPANY_SESSION_KEY, None)
+                st.warning("The tracked company could not be verified. Choose it again in Monitor or search for another company.")
+                return
+            else:
+                st.caption(f"Tracked company · {tracked.issuer.ticker} · SEC CIK {tracked.issuer.sec_cik}")
         if requested:
             result = search_sec_company_candidates(
                 query, user_agent=sec_request_identification(st),
@@ -31499,13 +31518,19 @@ def render_online_company_search(
             # Discover reserves one placeholder below both columns. Keep all rows
             # and their navigation controls together so the last button cannot replace them.
             destination = discover_results.container() if discover_results is not None else st
-            destination.markdown(online_company_results_html(result, saved_tickers=available), unsafe_allow_html=True)
-            routes = online_company_result_routes(result)
-            if routes:
+            expected = tracked.identity if tracked else None
+            destination.markdown(online_company_results_html(result, saved_tickers=available, expected=expected),
+                                 unsafe_allow_html=True)
+            routes = online_company_result_routes(result, expected=expected)
+            if tracked and not routes and isinstance(result, Mapping) and result.get("status") == "ready":
+                destination.warning(f"No single SEC result verified {tracked.issuer.ticker} with CIK {tracked.issuer.sec_cik}. "
+                                    "Check the company in Monitor or search separately by company name.")
+            if routes and not tracked:
                 destination.html(RESEARCH_MONITOR_NAVIGATION_BRIDGE, unsafe_allow_javascript=True)
-                for (ticker, cik), widget_key in routes.items():
-                    destination.button(f'Open {ticker} company evidence', key=widget_key,
-                                       on_click=_open_online_company_from_search, args=(ticker, cik))
+            for (ticker, cik), widget_key in routes.items():
+                destination.button(f'Open {ticker} company evidence', key=widget_key,
+                                   on_click=_open_online_company_from_search,
+                                   args=(ticker, cik, tracked) if tracked else (ticker, cik))
 
 
 def render_online_coverage_study() -> None:
@@ -38087,7 +38112,7 @@ def render_research_desk(
     )
     research_column, evidence_column = st.columns((1.65, 1), gap="medium")
     with research_column:
-        render_online_company_search(saved_tickers=registered_tickers)
+        render_online_company_search(saved_tickers=registered_tickers, profile_key=getattr(context, "profile_key", None))
         with st.container(key="terminal-saved-research"):
             render_research_resume(context.profile_key)
     profile_prices = observation_recency.profile_price_lane if observation_recency is not None else None
@@ -38676,6 +38701,7 @@ def render_company_workbench(
     *,
     workspace_rail=None,
 ) -> None:
+    from src.personal_research_list_ui import TRACKED_SEARCH_KEY, TrackedSearch
     from src.workspace_authorization import require_workspace_access, protected_workspace_mode
     require_workspace_access(context.profile_key)
     if protected_workspace_mode():
@@ -38718,7 +38744,17 @@ def render_company_workbench(
         if online_requested
         else None
     )
-    if online_requested and online_candidate is None:
+    tracked = session_state.get(TRACKED_SEARCH_KEY) if online_requested else None
+    if tracked is not None:
+        # A tracked route must remain bound after a callback or a rerun. Do not
+        # silently replace missing evidence with a new ticker-only lookup.
+        if (not isinstance(tracked, TrackedSearch)
+                or not tracked.current(context.profile_key, BASE_DIR)
+                or ticker != tracked.issuer.ticker
+                or not online_company_result_routes(session_state.get(ONLINE_COMPANY_SESSION_KEY),
+                                                    expected=tracked.identity)):
+            online_candidate = None
+    elif online_requested and online_candidate is None:
         cached_search = session_state.get(ONLINE_COMPANY_SESSION_KEY)
         attempted_this_ticker = (
             isinstance(cached_search, Mapping)
@@ -38929,6 +38965,7 @@ def render_personal_research_route(
                     render_online_company_search(
                         saved_tickers=getattr(provider, "list_local_tickers", tuple),
                         discover_results=results,
+                        profile_key=getattr(context, "profile_key", None),
                     )
                 with filing_case_column:
                     st.markdown(DISCOVER_FILING_CASE_HTML, unsafe_allow_html=True)

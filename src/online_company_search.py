@@ -81,10 +81,12 @@ def online_company_candidate_for_route(
     }
 
 
-def online_company_result_routes(result):
+def online_company_result_routes(result, *, expected: tuple[str, str] | None = None):
     """Bind each visible action to one verified ticker and CIK from this search."""
     trusted = _trusted_result(result)
     if trusted is None:
+        return {}
+    if expected is not None and str(trusted.get("query") or "").strip().upper() != expected[0]:
         return {}
     routes = {}
     session = {ONLINE_COMPANY_SESSION_KEY: trusted}
@@ -93,14 +95,16 @@ def online_company_result_routes(result):
         if not isinstance(ticker, str) or _TICKER.fullmatch(ticker) is None:
             continue
         match = online_company_candidate_for_route(ticker, session)
-        if match:
+        if match and (expected is None or (ticker, match["cik"]) == expected):
             cik = match['cik']
-            routes[ticker, cik] = f"open-sec-match-{cik}-{ticker.encode('ascii').hex()}"
+            prefix = "tracked-sec-match" if expected is not None else "open-sec-match"
+            routes[ticker, cik] = f"{prefix}-{cik}-{ticker.encode('ascii').hex()}"
     return routes
 
 
 def online_company_results_html(
-    result: Mapping[str, Any] | None, *, saved_tickers: set[str] | tuple[str, ...]
+    result: Mapping[str, Any] | None, *, saved_tickers: set[str] | tuple[str, ...],
+    expected: tuple[str, str] | None = None,
 ) -> str:
     if result is None:
         return (
@@ -126,7 +130,7 @@ def online_company_results_html(
             "<p>SEC online response could not be verified. No company result is shown.</p></section>"
         )
     saved = {str(value).strip().upper() for value in saved_tickers}
-    routes = online_company_result_routes(trusted)
+    routes = online_company_result_routes(trusted, expected=expected)
     rows: list[str] = []
     for candidate in trusted["candidates"]:
         if not isinstance(candidate, Mapping):
@@ -151,8 +155,16 @@ def online_company_results_html(
             + (f" · {html.escape(str(candidate.get('exchange') or '')[:50])}" if candidate.get("exchange") else "")
             + "</span>"
         )
-        if not route_key:
+        # The tracked action uses a session-bound button. A ticker-only deep link
+        # could reopen a different issuer in a new session.
+        if expected is not None and ticker != expected[0]:
+            action = "<span>Related result · search separately to open.</span>"
+        elif expected is not None and cik != expected[1]:
+            action = "<span>Different CIK from your tracked company.</span>"
+        elif not route_key:
             action = "<span>Ambiguous SEC association — review identity before opening.</span>"
+        elif expected is not None:
+            action = "<span>Tracked ticker and CIK match.</span>"
         else:
             href = html.escape(
                 f"?mode=research&page=company-workbench&ticker={ticker}&online=1", quote=True

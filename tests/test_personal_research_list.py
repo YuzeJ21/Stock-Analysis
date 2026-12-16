@@ -74,7 +74,7 @@ def _launchpad_app():
     if st.query_params.get("page") == "company-workbench":
         dashboard.render_company_workbench(None, SimpleNamespace(profile_key="local"), {}, None)
     else:
-        dashboard.render_online_company_search()
+        dashboard.render_online_company_search(profile_key="local")
         render_personal_research_list(st, "local", project_root=Path(st.session_state["test_root"]))
 
 
@@ -143,6 +143,7 @@ def test_tracked_launchpad_opens_the_latest_exact_saved_snapshot_without_refresh
 def test_tracked_launchpad_prefills_search_without_fetch_and_preserves_remove(tmp_path, monkeypatch):
     from src import dashboard
 
+    monkeypatch.setattr(dashboard, "BASE_DIR", tmp_path)
     monkeypatch.setattr(dashboard, "search_sec_company_candidates",
                         lambda *args, **kwargs: pytest.fail("unexpected SEC search"))
     tracked, = add_reviewed(tmp_path, "AMD")
@@ -164,11 +165,47 @@ def test_tracked_launchpad_prefills_search_without_fetch_and_preserves_remove(tm
     assert at.text_input(key="online-company-query").value == "AMD"
     assert ONLINE_COMPANY_SESSION_KEY not in at.session_state
     assert any(f"CIK {tracked.sec_cik}" in item.value for item in at.text)
+    assert any(f"CIK {tracked.sec_cik}" in item.value for item in at.caption)
+    at.session_state[ONLINE_COMPANY_SESSION_KEY] = dict(
+        search_session(("AMD", wrong_cik, False))[ONLINE_COMPANY_SESSION_KEY], query="AMD",
+    )
+    at.run()
+    assert not any(b.label == "Open AMD company evidence" for b in at.button)
+    assert any("Check the company in Monitor" in item.value for item in at.warning)
 
     at.selectbox(key="remove-research-issuer:local").select(tracked).run()
     at.button(key="personal-research-list-remove:local").click().run()
     assert not at.exception
     assert research_list.load_research_list("local", project_root=tmp_path) == ()
+
+
+def test_tracked_workbench_rechecks_search_and_never_falls_back_to_ticker(tmp_path, monkeypatch):
+    from src import dashboard
+    from src.personal_research_list_ui import TRACKED_SEARCH_KEY, TrackedSearch
+    from tests.test_research_mode_dashboard_contract import _capture_integrated_company_route
+
+    query, context, view, _, calls = _capture_integrated_company_route(monkeypatch)
+    monkeypatch.setattr(dashboard, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(dashboard, "render_research_workspace_header", lambda *a, **kw: None)
+    monkeypatch.setattr(dashboard, "search_sec_company_candidates", lambda *a, **kw: pytest.fail("ticker-only lookup"))
+    issuer, = add_reviewed(tmp_path, "AMD", profile=context.profile_key)
+    query.update(ticker="AMD", online="1")
+    session = dashboard.st.session_state
+    session[TRACKED_SEARCH_KEY] = TrackedSearch(context.profile_key, issuer)
+    for cik in (issuer.sec_cik, "0000009999", None):
+        if cik:
+            session[ONLINE_COMPANY_SESSION_KEY] = dict(
+                search_session(("AMD", cik, False))[ONLINE_COMPANY_SESSION_KEY], query="AMD",
+            )
+        else:
+            session.pop(ONLINE_COMPANY_SESSION_KEY)
+        view.clear()
+        calls.clear()
+        dashboard.render_company_workbench(None, context, {}, object())
+        if cik == issuer.sec_cik:
+            assert view["online_candidate"]["cik"] == issuer.sec_cik
+        else:
+            assert not view and any("Online SEC identity is unavailable" in value for _, value in calls)
 
 
 def test_tracked_launchpad_withholds_wrong_issuer_wrong_profile_and_ambiguous_search(tmp_path):
