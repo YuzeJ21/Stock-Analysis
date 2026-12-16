@@ -20,6 +20,9 @@ def test_cli_status_never_requests_sources_or_exposes_watchlist(tmp_path, source
     assert _status(_open(tmp_path))["close_date"] == "2026-11-10"
     assert command.main(["--retry-incomplete"], project_root=tmp_path) == 0
     assert command.main([], project_root=tmp_path) == 0
+    report = capsys.readouterr().out
+    assert "Daily checks · 1/10 days" in report
+    assert "FICT" not in report and "example.com" not in report
     assert sources["calls"] == [PROFILE, price_source_url("FICT")]
 
 

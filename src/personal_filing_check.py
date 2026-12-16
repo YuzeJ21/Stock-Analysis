@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
@@ -15,7 +16,7 @@ from src.personal_research_list import (
     CurrentReport, FilingSource, FilingUpdates, MAX_TRACKED_ISSUERS, SavedFilingInventory, latest_saved_filing_inventory,
     personal_research_list_enabled,
 )
-from src.personal_refresh_store import RefreshConflict, load_refresh, quote_evidence, record_attempt, save_refresh
+from src.personal_refresh_store import HISTORY_LIMIT, RefreshConflict, load_refresh, quote_evidence, record_attempt, save_refresh
 from src.sec_research_review import compare_reviews, list_reviews
 from src.source_request_status import source_request_message
 
@@ -459,6 +460,42 @@ def _source_check_caption(label, statuses):
             f"{counts['not_attempted']} deferred")
 
 
+def daily_check_summary(results):
+    """Measure first checks across up to ten observed Eastern days, without inferring user sessions."""
+    eastern = ZoneInfo("America/Toronto")
+    by_company = []
+    dates = set()
+    for row in results:
+        history = row["_history"]
+        first = {}
+        for entry in history:
+            day = _utc_timestamp(entry["last_attempt_at"]).astimezone(eastern).date()
+            first.setdefault(day, entry)
+        dates.update(first)
+        if len(history) == HISTORY_LIMIT:
+            # At the retention boundary a retry may have displaced the original check.
+            first.pop(min(first))
+        by_company.append(first)
+    if not dates:
+        return ()
+    days = sorted(dates)[-10:]
+    period = str(days[0]) if len(days) == 1 else f"{days[0]} to {days[-1]}"
+    slots = 10 * len(by_company)
+    target = (95 * slots + 99) // 100
+    lines = [f"Daily checks · {len(days)}/10 days · {period} ET · First check per company per day. "
+             f"The 95% target requires at least {target} of {slots} verified per source."]
+    for label, field in (("SEC filings", "filing_status"), ("Yahoo close", "price_status")):
+        counts = Counter(company.get(day, {}).get(field, "missing") for company in by_company for day in days)
+        attempted = counts["checked"] + counts["stale"] + counts["unavailable"]
+        verdict = "Collecting"
+        if attempted == slots:
+            verdict = "Target met" if counts["checked"] >= target else "Below target"
+        lines.append(f"{label} · {verdict} · {counts['checked']} verified of {attempted} attempted · "
+                     f"{counts['stale']} older · {counts['unavailable']} unavailable · "
+                     f"{counts['not_attempted']} deferred · {counts['missing']} missing")
+    return tuple(lines)
+
+
 def _render_history(st, results, profile_key):
     attempts = [
         {"Company": row["ticker"], "Check (UTC)": entry["last_attempt_at"],
@@ -477,7 +514,11 @@ def _render_history(st, results, profile_key):
             st.caption(f"SEC checks older than 24 hours · {', '.join(older)}. Refresh to look for newer filings.")
         with st.expander("Recent refresh attempts", key=f"monitor-history:{profile_key}", on_change="rerun") as history:
             if history.open:
-                st.caption("Latest 40 checks per company, including retries. The 95% target applies to each source. "
+                for line in daily_check_summary(results):
+                    st.caption(line)
+                st.caption("A day counts when a company was checked. Missing means the first check is absent "
+                           "or may have fallen outside history. Deferred and missing checks leave the target open.")
+                st.caption(f"Latest {HISTORY_LIMIT} checks per company, including retries. The daily 95% target excludes retries. "
                            "Only results verified at check time count as successes. Older and unavailable results "
                            "count as attempts. Deferred checks are excluded.")
                 for label, field in (("SEC filings", "filing_status"), ("Yahoo close", "price_status")):

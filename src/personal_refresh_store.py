@@ -18,7 +18,7 @@ from src.personal_research_list import (
 from src.sec_association_receipt import _json_object
 
 
-_HISTORY_LIMIT = 40
+HISTORY_LIMIT = 40
 _MAX_BYTES = MAX_TRACKED_ISSUERS * (MAX_NORMALIZED_BYTES + 128 * 1024)
 _SCHEMA = "personal-monitor-v1"
 _TIME_FIELDS = ("last_attempt_at", "filing_attempt_at", "price_attempt_at", "filing_success_at", "price_success_at")
@@ -70,7 +70,7 @@ def record_attempt(row, previous):
         filing_success_at=row.get("observed_at") or prior.get("filing_success_at"),
         price_success_at=price.get("observed_at") or prior.get("price_success_at"),
     )
-    row["_history"] = [*history[1 - _HISTORY_LIMIT:], entry]
+    row["_history"] = [*history[1 - HISTORY_LIMIT:], entry]
     # Keep the last valid proof even across hard failures. Only interrupted checks
     # explicitly approved by the filing/venue logic can expose previous values.
     row["_last_inventory"] = row.get("_filing_inventory") or previous.get("_last_inventory")
@@ -85,7 +85,7 @@ def _encode(row):
 
 
 def _validate_history(history, now):
-    if not isinstance(history, list) or not 0 < len(history) <= _HISTORY_LIMIT:
+    if not isinstance(history, list) or not 0 < len(history) <= HISTORY_LIMIT:
         raise ValueError("Invalid Monitor history")
     prior = None
     for entry in history:

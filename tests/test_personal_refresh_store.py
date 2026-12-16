@@ -335,6 +335,7 @@ def test_source_history_shows_attempted_and_deferred_outcomes_without_network(tm
     assert len(app.dataframe) == 1
     rows = app.dataframe[0].value
     assert rows.shape[0] == 4
+    assert any("Daily checks · 2/10 days" in item.value for item in app.caption)
     assert rows["Yahoo close"].tolist() == ["Unavailable", "Not attempted", "Checked", "Checked"]
     assert any("2 verified of 3 attempted" in item.value and "1 deferred" in item.value for item in app.caption)
     assert any("Yahoo close · 66.67%" in item.value and "1 unavailable" in item.value for item in app.caption)
@@ -375,3 +376,38 @@ def test_older_observation_remains_an_attempt_but_never_a_success():
     text = monitor._source_check_caption("Yahoo close", ["checked"] * 38 + ["stale", "unavailable", "not_attempted"])
     assert "95.00%" in text and "38 verified of 40 attempted" in text
     assert "1 older" in text and "1 unavailable" in text and "1 deferred" in text
+
+
+def _attempt(day, filing="checked", price="checked", hour=22):
+    return dict(last_attempt_at=f"2026-11-{day:02d}T{hour:02d}:00:00Z", filing_status=filing, price_status=price)
+
+
+def test_daily_checks_use_first_result_per_eastern_day_and_never_mix_sources():
+    # The second UTC date still belongs to the first evening in Toronto.
+    first = [_attempt(10, "unavailable", "not_attempted"), _attempt(11, hour=1), _attempt(11)]
+    second = [_attempt(10, price="stale")]
+    header, filings, prices = monitor.daily_check_summary([dict(_history=first), dict(_history=second)])
+    assert "2/10 days" in header and "2026-11-10" in header and "2026-11-11" in header
+    assert "2 verified of 3 attempted" in filings and "1 unavailable" in filings
+    assert "1 verified of 2 attempted" in prices and "1 older" in prices and "1 deferred" in prices
+    assert all("1 missing" in line and "Collecting" in line for line in (filings, prices))
+
+
+def test_daily_checks_limit_window_and_require_all_eligible_slots_before_assessing():
+    history = [[_attempt(day) for day in range(1, 12)] for _ in range(4)]
+    history[0][:4] = [_attempt(day, "unavailable", "not_attempted") for day in range(1, 5)]
+    rows = [dict(_history=entries) for entries in history]
+    header, filings, prices = monitor.daily_check_summary(rows)
+    assert "10/10 days" in header and "2026-11-02" in header and "38 of 40" in header
+    assert "37 verified of 40 attempted" in filings and "Below target" in filings
+    assert "37 verified of 37 attempted" in prices and "3 deferred" in prices and "Collecting" in prices
+    history[0][1] = _attempt(2)
+    assert "Target met" in monitor.daily_check_summary(rows)[1]
+
+
+def test_daily_checks_hold_the_first_day_when_retention_may_have_removed_earlier_attempts():
+    entries = [_attempt(1)] * 31 + [_attempt(day) for day in range(2, 11)]
+    _, filings, prices = monitor.daily_check_summary([dict(_history=entries)])
+    assert all("9 verified of 9 attempted" in line and "1 missing" in line and "Collecting" in line
+               for line in (filings, prices))
+    assert monitor.daily_check_summary([]) == ()

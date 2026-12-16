@@ -19,6 +19,10 @@ The public GitHub Pages pages remain static, labelled examples. Running the full
 
 ## Daily research
 
+In **Monitor → Latest filings and prices → Recent refresh attempts**, **Daily checks** uses the first check per company on each of the latest ten dates with activity in Eastern time. Same-day retries appear in the full history and cannot erase a first failure. The read-only command `python -m src.refresh_tracked` shows the same totals without company names.
+
+For four tracked companies, each source needs at least 38 verified results across 40 attempts. Older and unavailable results count as unsuccessful attempts. Deferred checks and missing first observations keep the assessment open. This measures source checks only. It does not establish that the owner completed a research review.
+
 On the Mac, start in **Discover → My research list**. Use **Track company** from verified company evidence. If you have a private shortlist, **Check shortlist with SEC** previews exact issuer matches in one request. Confirm the proposed additions. Changing membership clears the list’s derived check history. Saved research, filing decisions and notes are separate.
 
 Open **Monitor → Latest filings and prices** to check tracked issuers or retry incomplete checks. For a missing filing, choose the company in Monitor and open its search in Discover. Verify the CIK before saving a baseline. Recent refresh history separates successes, older results and failures from skipped checks. Each rate covers the retained attempts only, including retries. A change to the list clears this history.

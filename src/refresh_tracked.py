@@ -6,7 +6,7 @@ import os
 import sys
 
 from src.online_research_context_store import PROJECT_ROOT
-from src.personal_filing_check import incomplete_issuer_scope, refresh_tracked
+from src.personal_filing_check import daily_check_summary, incomplete_issuer_scope, refresh_tracked
 from src.personal_refresh_store import RefreshConflict, load_refresh, save_refresh
 from src.personal_research_list import load_research_list
 
@@ -38,6 +38,8 @@ def main(argv=None, *, project_root=PROJECT_ROOT):
         if not args.refresh and not args.retry_incomplete:
             if previous:
                 _summary(previous)
+                for line in daily_check_summary(previous):
+                    print(line)
             else:
                 print("No checks saved.")
             return 0
