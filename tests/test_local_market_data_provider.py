@@ -564,3 +564,31 @@ def test_local_provider_exposes_validation_metadata(tmp_path: Path):
     fundamentals = next(item for item in validation if item["name"] == "fundamentals")
     assert fundamentals["validation_status"] == "valid"
     assert "revenue" in fundamentals["available_optional_columns"]
+
+
+@pytest.mark.parametrize("marker", ["NA", "null", "<NA>", "not reviewed", "<candidate>", "0", "research_only"])
+def test_saved_candidate_markers_survive_csv_readiness_and_report_replay(tmp_path, marker):
+    from src.peer_read_through_map import build_peer_read_through_map
+    from src.readiness_engine import build_peer_readiness_report
+
+    root = _copy_rich_fixture(tmp_path)
+    data = root / "data"
+    path = data / "peers.csv"
+    frame = pd.read_csv(path)
+    frame["candidate_state"] = [marker, ""]
+    frame.to_csv(path, index=False)
+    provider = LocalCSVMarketDataProvider(base_dir=root)
+    assert [r["ticker"] for r in provider.get_peer_valuation_inputs("ALFA")] == ["GAMMA"]
+    summary = provider.get_peer_summary("ALFA")
+    payload = {"ticker": "ALFA", "valuation_readiness": {"peer_summary": summary}}
+    result = build_peer_read_through_map(json.loads(json.dumps(payload)), profile_key="local")
+    beta = next(edge for edge in result.edges if edge.peer_ticker == "BETA")
+    assert beta.relationship_state == "candidate_context_only"
+    assert beta.valuation_anchor_state == "withheld"
+    assert result.valuation_anchor_count == 1
+
+    master = pd.DataFrame({"ticker": ["ALFA", "BETA", "GAMMA"], "asset_type": "company"})
+    thresholds = {"price_ready": {"min_rows": 5}, "momentum_ready": {"min_rows": 20}, "peer_ready": {"min_peers": 2}}
+    report = build_peer_readiness_report(root, data, master, thresholds).set_index("ticker")
+    assert report.loc["ALFA", "peer_valuation_anchor_eligible_count"] == 1
+    assert report.loc["ALFA", "peer_valuation_anchor_blockers"] == "BETA: candidate_context_not_trusted"

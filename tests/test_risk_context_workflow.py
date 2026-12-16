@@ -94,3 +94,33 @@ def test_risk_context_summary_lines_are_terminal_safe_and_copy_only():
     assert "buy" not in rendered
     assert "sell" not in rendered
     assert "broker" not in rendered
+
+
+def test_deferred_and_unknown_correlation_rows_are_not_reported_as_computed():
+    frame = pd.DataFrame({
+        "Ticker": ["A", "B", "C", "D", "E", "F", "G", "H"],
+        "CorrelationStatus": [
+            "Low Co-movement", "High Co-movement", "Moderate Co-movement", "Deferred - Bounded Queue",
+            "Insufficient Overlap", "", None, "pending",
+        ],
+    })
+    ready, held = split_risk_context_by_price_ready(frame, {"Insufficient Data", "Insufficient Overlap"})
+    assert ready.Ticker.tolist() == ["A", "B", "C"]
+    assert held.Ticker.tolist() == ["D", "E", "F", "G", "H"]
+    card = data_health_risk_context_cards(None, frame)[1]
+    assert card["title"] == "3 ready / 8 rows"
+    assert "1 deferred" in card["body"]
+    assert "4 without" in card["body"]
+
+
+def test_unusable_coefficients_cannot_become_ready_from_the_status_label():
+    frame = pd.DataFrame({
+        "Ticker": ["A", "B", "C", "D"],
+        "CorrelationStatus": ["High Co-movement"] * 4,
+        "Correlation": [-0.92, None, 1.2, float("inf")],
+    })
+    ready, held = split_risk_context_by_price_ready(frame, set())
+    assert ready.Ticker.tolist() == ["A"]
+    assert held.Ticker.tolist() == ["B", "C", "D"]
+    ready, held = split_risk_context_by_price_ready(frame.drop(columns="CorrelationStatus"), set())
+    assert ready.empty and len(held) == 4

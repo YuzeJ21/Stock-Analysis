@@ -128,3 +128,18 @@ def test_complete_context_only_review_and_literal_na_symbol_are_not_missing_fiel
     assert peer_review_gaps(row, day) == ()
     assert not is_valuation_anchor_eligible(row)
     assert peer_review_gaps(_eligible_row(candidate_state="suggested"), day) == ("candidate_state",)
+
+
+@pytest.mark.parametrize("marker", [
+    "not reviewed", " NOT_RUN ", "<candidate>", "NA", "n/a", "<NA>", "nan", "None", "null", "-", "invalid", 0, False,
+])
+def test_any_explicit_candidate_marker_blocks_an_otherwise_complete_review(marker):
+    row = _eligible_row(candidate_state=marker)
+    assert assess_peer_evidence(row).blockers == ("candidate_context_not_trusted",)
+    assert not is_valuation_anchor_eligible(row)
+    assert peer_review_gaps(row, date(2026, 6, 30)) == ("candidate_state",)
+
+
+@pytest.mark.parametrize("blank", ["", "  ", None, float("nan")])
+def test_missing_candidate_marker_does_not_disqualify_a_complete_review(blank):
+    assert is_valuation_anchor_eligible(_eligible_row(candidate_state=blank))

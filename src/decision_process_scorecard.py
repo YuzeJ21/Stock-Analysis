@@ -56,12 +56,9 @@ def _conflict_check(state: JournalState) -> ProcessCheck:
             "Revisit this check when conflicting evidence is recorded.",
         )
     latest_conflict = max(_timestamp(row.recorded_at) for row in state.conflicting_evidence)
-    later_reviews = [
-        row
-        for row in state.entries
-        if row.entry_type == "review" and _timestamp(row.recorded_at) > latest_conflict
-    ]
-    if later_reviews:
+    review = state.latest_thesis_review
+    if (review and _timestamp(review.recorded_at) > latest_conflict
+            and review.evidence_direction not in {"requires_review", "insufficient_evidence"}):
         return _check(
             "conflicting_evidence_reviewed",
             "Conflicting evidence reviewed",
@@ -73,7 +70,7 @@ def _conflict_check(state: JournalState) -> ProcessCheck:
         "conflicting_evidence_reviewed",
         "Conflicting evidence reviewed",
         "action_needed",
-        f"{len(state.conflicting_evidence)} conflicting evidence item(s) have no later review entry.",
+        f"{len(state.conflicting_evidence)} conflicting evidence item(s) still need a completed review.",
         "Record a later review that addresses the conflicting evidence.",
     )
 

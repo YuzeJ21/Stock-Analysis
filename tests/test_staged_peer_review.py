@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from src.providers.local_importer import apply_import_merge, preview_import_merge, validate_imports
 from src.staged_peer_review import load_staged_peer_review
 
 
@@ -124,3 +125,92 @@ def test_absent_stage_has_no_output_and_does_not_create_files(local, tmp_path):
     result = load_staged_peer_review(tmp_path)
     assert not result.rows and not result.warning
     assert _files(tmp_path) == original
+
+
+@pytest.mark.parametrize("extra,value,changed", [
+    ("", "", False),
+    (",sector", ",", False),
+    (",industry", ",  ", False),
+    (",sector,industry", ",Tech,Software", False),
+    (",industry,ignored", ",Software,new", False),
+    (",ignored", ",new", False),
+    (",sector", ",Services", True),
+    (",industry", ",Hardware", True),
+])
+def test_compare_only_fields_the_import_would_update(local, tmp_path, extra, value, changed):
+    (local / "peers.csv").write_text(
+        HEADER.rstrip() + ",sector,industry,ignored\n" + SAVED.rstrip() + ",Tech,Software,old\n"
+    )
+    (local / "imports/peers.csv").write_text(
+        HEADER.rstrip() + extra + "\n" + SAVED.rstrip() + value + "\n"
+    )
+    before = _files(tmp_path)
+    review = load_staged_peer_review(tmp_path)
+    preview = preview_import_merge(data_dir=local)["preview"][0]
+    assert before == _files(tmp_path)
+    assert review.unchanged == preview["unchanged_rows"] == int(not changed)
+    assert len(review.rows) == preview["updated_rows"] == int(changed)
+    if changed:
+        assert review.rows[0].status == "changed"
+        assert review.rows[0].changed_fields == (extra[1:],)
+    result = apply_import_merge(data_dir=local)
+    assert result["applied"][0]["updated_rows"] == int(changed)
+    assert ",old" in (local / "peers.csv").read_text()
+    assert load_staged_peer_review(tmp_path).unchanged == 1
+
+
+@pytest.mark.parametrize("source", ["NA", "null", "N/A", "<NA>", "none", "nan"])
+def test_explicit_nulls_in_staged_sources_leave_existing_evidence_unchanged(local, tmp_path, source):
+    (local / "imports/peers.csv").write_text(HEADER + SAVED.replace("https://example.test/old", source))
+    result = load_staged_peer_review(tmp_path)
+    assert result.unchanged == preview_import_merge(data_dir=local)["preview"][0]["unchanged_rows"] == 1
+
+
+@pytest.mark.parametrize("marker", ["NA", "null", "<candidate>", "not reviewed", "not_run"])
+def test_candidate_markers_cannot_be_promoted_by_any_profile(local, tmp_path, marker):
+    for path in (local, local.parent):
+        stage = path / "imports/peers.csv"
+        stage.parent.mkdir(exist_ok=True)
+        stage.write_text(HEADER.rstrip() + ",Candidate State\n" + NEW.rstrip() + "," + marker + "\n")
+        before = _files(tmp_path)
+        assert validate_imports(data_dir=path)["status"] == "invalid"
+        assert apply_import_merge(data_dir=path)["status"] == "refused_invalid_imports"
+        assert before == _files(tmp_path)
+    result = load_staged_peer_review(tmp_path)
+    assert not result.rows and result.excluded == 1
+    assert result.exclusion_counts == (("Candidate relationships", 1),)
+
+
+def test_held_peer_changes_retain_the_importers_reasons(local, tmp_path):
+    (local / "peers.csv").write_text(
+        HEADER.rstrip() + ",peer_role,relationship_rationale,comparability_basis,valuation_anchor_eligible\n"
+        + SAVED.rstrip() + ",core_peer,Shared market,Same buyers,yes\n"
+    )
+    (local / "imports/peers.csv").write_text(HEADER + SAVED.replace("2025-03", "2025-02"))
+    result = load_staged_peer_review(tmp_path)
+    held = preview_import_merge(data_dir=local)["preview"][0]["holds"]
+    assert result.rows[0].hold_reasons == tuple(held[0]["reasons"])
+    assert "older_as_of_date" in result.rows[0].hold_reasons
+
+def test_malformed_saved_date_cannot_crash_or_silently_replace_a_review(local, tmp_path):
+    (local / "peers.csv").write_text(HEADER + SAVED.replace("2025-03-01", "bad date"))
+    (local / "imports/peers.csv").write_text(HEADER + SAVED)
+    before = _files(tmp_path)
+    result = load_staged_peer_review(tmp_path)
+    assert result.rows[0].hold_reasons == ("invalid_saved_as_of_date",)
+    assert preview_import_merge(data_dir=local)["status"] == "invalid"
+    assert apply_import_merge(data_dir=local)["status"] == "refused_invalid_imports"
+    assert _files(tmp_path) == before
+
+def test_normalized_peer_headers_and_blank_candidate_fields_match_import(local, tmp_path):
+    pending = local / "imports/peers.csv"
+    pending.write_text(
+        "Ticker,Peer Ticker,Peer-Group,source,as of date,candidate_state\n" + SAVED.rstrip() + ",\n"
+    )
+    review = load_staged_peer_review(tmp_path)
+    preview = preview_import_merge(data_dir=local)["preview"][0]
+    assert not review.warning and not review.rows
+    assert review.unchanged == preview["unchanged_rows"] == 1
+    pending.write_text("ticker,peer_ticker,peer group,peer-group\nAAA,BBB,cloud,gaming\n")
+    assert load_staged_peer_review(tmp_path).warning
+    assert preview_import_merge(data_dir=local)["status"] == "invalid"

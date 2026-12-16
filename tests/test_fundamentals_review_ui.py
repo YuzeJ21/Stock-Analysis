@@ -173,3 +173,53 @@ def test_new_rows_without_saved_fundamentals_keep_invalid_numbers_visible(local)
     assert table.loc["NA", "Missing in staging"] == "Shares outstanding"
     assert table.loc["AAA", "Missing in staging"] == ""
     assert table.loc["AAA", "Saved as of"] == ""
+
+
+@pytest.mark.parametrize("relative", [
+    "imports/fundamentals.csv", "fundamentals.csv", "reports/ticker_readiness_report.csv"
+])
+@pytest.mark.parametrize("duplicate", ["ticker", " Ticker "])
+def test_duplicate_headers_stop_review_before_selecting_a_conflicting_value(local, relative, duplicate):
+    path = local / relative
+    lines = path.read_text().splitlines()
+    path.write_text(lines[0] + f',"{duplicate}"\n' + "".join(line + ",private_note\n" for line in lines[1:]))
+    before = _files(local)
+    app = _app(local)
+    app.button[0].click().run()
+    assert not app.exception and not app.dataframe
+    assert "duplicate" in app.info[0].value.lower()
+    assert "private_note" not in app.info[0].value and str(local) not in app.info[0].value
+    assert _files(local) == before
+
+
+def test_malformed_date_rows_are_held_even_for_new_and_otherwise_unchanged_symbols(local):
+    (local / "imports/fundamentals.csv").write_text(
+        HEADER + "AAA,10,1,0.1,50,filing,2026-01-05,2026-02-29\n"
+        + "NA,10,1,0.1,50,manual,2026-01-05,private_note\n"
+        + "XYZ,10,1,0.1,50,filing,02/03/2026,2026-03-04\n"
+        + "GOOD,11,2,0.2,50,manual,2024-02-29 00:00:00,\n"
+    )
+    before = _files(local)
+    app = _app(local)
+    app.button[0].click().run()
+    assert not app.exception and not app.error and app.warning
+    table = app.dataframe[0].value.set_index("Ticker")
+    assert table.loc["GOOD", "Review"] == "New"
+    assert table.loc["GOOD", "Staged as of"] == "2024-02-29"
+    for symbol in ("NA", "AAA"):
+        assert table.loc[symbol, "Review"] == "Held"
+        assert "invalid filing date" in table.loc[symbol, "Reason"]
+    assert table.loc["XYZ", "Review"] == "Held"
+    assert table.loc["XYZ", "Staged as of"] == ""
+    assert "invalid as of date" in table.loc["XYZ", "Reason"]
+    assert "private_note" not in table.to_string()
+    assert _files(local) == before
+
+
+def test_sparse_cash_flow_update_explains_both_conflicting_columns(local):
+    (local / "imports/fundamentals.csv").write_text(
+        HEADER.replace("fcf,", "free_cash_flow,") + "AAA,10,2,0.1,50,filing,2026-01-05,2026-01-12\n"
+    )
+    result = review.review_staged_fundamentals(local)
+    assert result.held == 1 and not result.updates
+    assert result.details.iloc[0]["Reason"] == "free_cash_flow and fcf would disagree"

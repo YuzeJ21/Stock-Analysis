@@ -248,6 +248,9 @@ def fetch_sec_online_research_view(
             submissions_receipt=profile_receipt, source_fetcher=source_fetcher, observed_at=observed_at,
         )
         view['filing_coverage'] = corroborate_online_financials(view, view['filing_inventory'], as_of=observed_at)
+        from src.reported_earnings import extract_reported_earnings
+        if reported := extract_reported_earnings(view, receipt):
+            view['reported_earnings'] = reported
         view['earnings_components'] = build_online_earnings_components(
             receipt or {}, view['filing_inventory'], ticker=ticker, expected_cik=cik, as_of=observed_at,
         )

@@ -27,25 +27,35 @@ def render_saved_peer_reviews(st, root: Path, report: pd.DataFrame | None, *, fo
     _render_staged(st, root, focus, operator)
 
 
+def _field_label(name: str) -> str:
+    return name.replace("as_of_date", "source date").replace("valuation_anchor_eligible", "valuation use").replace("_", " ")
+
+
 def _render_staged(st, root: Path, focus: str, operator: bool) -> None:
     review = load_staged_peer_review(root)
     if review.warning:
         st.warning(review.warning)
         return
-    if not review.rows and not review.excluded:
+    if not review.rows and not review.excluded and not review.unchanged:
         return
 
     tickers = sorted({row.ticker for row in review.rows})
-    additions = sum(row.status == "new" for row in review.rows)
+    held = sum(bool(row.hold_reasons) for row in review.rows)
+    additions = sum(row.status == "new" and not row.hold_reasons for row in review.rows)
     with st.expander("Compare staged peer relationships", expanded=focus in tickers):
         st.caption(
-            f"{additions:,} new · {len(review.rows) - additions:,} changed · {review.unchanged:,} unchanged. "
+            f"{additions:,} new · {len(review.rows) - additions - held:,} changed · {review.unchanged:,} unchanged · {held:,} held. "
             "This preview leaves saved relationships, coverage and valuation eligibility unchanged."
         )
         if review.excluded:
-            st.caption(
-                f"Excluded {review.excluded:,} rows. Check for candidates, duplicate pairs or tickers outside the company list."
+            reasons = " · ".join(
+                f"{count:,} {label.lower().removesuffix('s') if count == 1 else label.lower()}"
+                for label, count in review.exclusion_counts
             )
+            noun = "row" if review.excluded == 1 else "rows"
+            st.caption(f"Excluded {review.excluded:,} {noun}. {reasons}")
+        if held or review.excluded:
+            st.caption("Resolve held rows and check exclusions before applying this file.")
         if not tickers:
             return
         ticker = st.selectbox(
@@ -59,12 +69,16 @@ def _render_staged(st, root: Path, focus: str, operator: bool) -> None:
         comparison = []
         for row in rows:
             item = {
-                "Peer": row.peer_ticker, "Change": row.status.title(), "Group": row.peer_group,
-                "Needs review": ", ".join(field.replace("_", " ") for field in row.missing_fields)
+                "Peer": row.peer_ticker, "Change": "Held" if row.hold_reasons else row.status.title(),
+                "Group": row.peer_group,
+                "Needs review": ", ".join(_field_label(field) for field in row.missing_fields)
                 or "Verify source and comparison",
                 "Staged date": row.as_of_date, "Staged source": row.source,
             }
+            if row.hold_reasons:
+                item["Import hold"] = ", ".join(_field_label(reason) for reason in row.hold_reasons)
             if show_saved:
+                item["Changed fields"] = ", ".join(_field_label(field) for field in row.changed_fields)
                 item.update({"Saved date": row.saved_as_of_date, "Saved source": row.saved_source})
             for label, staged, saved in row.review_fields:
                 item[f"Staged {label}"] = staged

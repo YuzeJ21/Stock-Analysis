@@ -221,3 +221,59 @@ def test_regime_rejects_evidence_retrieved_after_review_cutoff():
     assert packet.observation_count == 0
     assert packet.rejected_count == 1
     assert packet.rejected_reasons == ("observation contains post-cutoff evidence",)
+
+
+def test_repeated_receipts_cannot_create_a_full_history_or_bias_the_percentile():
+    first = _observation(0)
+    repeated = replace(first, numerator_as_of="2025-01-28T16:00:00-05:00")
+    packet = build_valuation_regime(
+        (first, *([repeated] * 7)), ticker="NVDA", metric=first.metric, as_of="2025-09-01T00:00:00Z"
+    )
+    assert packet.state == "insufficient_history"
+    assert packet.observation_count == 1 and packet.rejected_count == 7
+    assert packet.source_refs == (first.source_ref,)
+    assert packet.percentile_rank is None
+
+
+def test_conflicting_latest_observations_withhold_comparison_in_either_order():
+    series = tuple(_observation(i) for i in range(8))
+    conflict = replace(series[-1], denominator=3.)
+    for ordered in [(*series, conflict), (conflict, *series)]:
+        packet = build_valuation_regime(
+            ordered, ticker="NVDA", metric=conflict.metric, as_of="2025-09-01T00:00:00Z"
+        )
+        assert packet.state == "insufficient_history"
+        assert packet.rejected_count == 2
+        assert packet.latest_multiple is None and packet.percentile_rank is None
+        assert "conflicting" in packet.rejected_reasons[0]
+
+
+def test_return_to_a_previous_definition_starts_a_new_history_segment():
+    series = [_observation(i) for i in range(9)]
+    series[7] = replace(series[7], definition_id="other_definition")
+    packet = build_valuation_regime(
+        reversed(series), ticker="NVDA", metric=series[0].metric, as_of="2025-10-01T00:00:00Z"
+    )
+    assert packet.state == "insufficient_history" and packet.segment_count == 3
+    assert packet.observation_count == 1 and packet.percentile_rank is None
+    assert packet.source_refs == (series[-1].source_ref,)
+
+
+@pytest.mark.parametrize("field,value", [("numerator", True), ("denominator", 1e-320),
+                                          ("numerator", -1), ("denominator", -1)])
+def test_invalid_price_to_fcf_ratio_is_not_a_usable_multiple(field, value):
+    row = replace(_observation(0), **{field: value})
+    packet = build_valuation_regime(
+        (row,), ticker="NVDA", metric=row.metric, as_of="2025-09-01T00:00:00Z", minimum_observations=1
+    )
+    assert packet.observation_count == 0 and packet.latest_multiple is None
+
+
+def test_commercial_review_checks_all_receipts_even_when_observed_at_same_instant():
+    rows = tuple(_observation(i) for i in range(8))
+    unapproved = replace(rows[-1], source="unreviewed_source")
+    packet = build_valuation_regime(
+        (*rows, unapproved), ticker="NVDA", metric=rows[0].metric, as_of="2025-09-01T00:00:00Z",
+        commercial_mode=True, rights_registry=_registry("valuation_history"),
+    )
+    assert packet.state == "commercial_evidence_blocked" and packet.percentile_rank is None

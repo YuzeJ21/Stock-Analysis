@@ -1617,7 +1617,7 @@ def open_research_monitor(st, ticker: str, profile_key: str) -> None:
             query.update(_saved_monitor_query(replay['sec_cik'], replay['snapshot_id'],
                                               baseline['snapshot_id'] if baseline else None, section))
     if not replay and not online and params.get("section") == "notes":
-        query.update(_monitor_pair_query(ticker, params.get("sec_pair")))
+        query.update(_monitor_pair_query(ticker, params.get("sec_pair"), notes_cik=notes_cik))
     params.from_dict(query)
 
 
@@ -1748,12 +1748,12 @@ def research_monitor_return_link(ticker: str, *, origin: MonitorOrigin | None = 
     }
 
 
-def _monitor_pair_query(ticker: str, sec_pair: str | None) -> dict[str, str]:
+def _monitor_pair_query(ticker: str, sec_pair: str | None, *, notes_cik: str | None = None) -> dict[str, str]:
     if not sec_pair:
         return {}
-    from src.sec_review_disposition import SUPPORTED_DISPOSITION_COMPANIES
+    from src.sec_review_disposition import valid_pair_route
 
-    if ticker not in SUPPORTED_DISPOSITION_COMPANIES:
+    if not valid_pair_route(ticker, notes_cik):
         return {}
     if ticker == "NEM":
         return {"sec_pair": sec_pair}
@@ -1771,7 +1771,7 @@ def research_monitor_handoff_href(ticker: str, *, online: bool = False, sec_pair
     if ticker and not online:
         query["return_ticker"] = str(ticker).strip().upper()
     if not online:
-        query.update(_monitor_pair_query(ticker, sec_pair))
+        query.update(_monitor_pair_query(ticker, sec_pair, notes_cik=notes_cik))
         from src.company_research_notes import valid_notes_cik
         if valid_notes_cik(notes_cik):
             query["return_notes_cik"] = notes_cik

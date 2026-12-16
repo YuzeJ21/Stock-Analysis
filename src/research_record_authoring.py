@@ -26,6 +26,7 @@ from src.research_outcome_review import (
 )
 from src.research_thesis_journal import (
     JOURNAL_SCHEMA_VERSION,
+    THESIS_DISPOSITIONS,
     JournalEntry,
     append_journal_entry,
     load_journal_entries,
@@ -36,7 +37,9 @@ from src.hosted_access_control import WorkspaceAction
 from src.workspace_authorization import require_record_destination
 
 
-RECORD_KINDS = ("thesis", "evidence", "catalyst", "outcome")
+THESIS_FOLLOW_UPS = ("review", "counter_thesis", "assumption", "risk", "invalidation")
+JOURNAL_KINDS = ("thesis", "evidence", *THESIS_FOLLOW_UPS)
+RECORD_KINDS = ("thesis", "evidence", "catalyst", "outcome", *THESIS_FOLLOW_UPS)
 
 
 @dataclass(frozen=True)
@@ -123,7 +126,7 @@ def _ledger_fingerprint(path: Path) -> str:
 
 
 def _destination(draft: AuthoringDraft, paths: AuthoringPaths) -> Path:
-    if draft.record_kind in {"thesis", "evidence"}:
+    if draft.record_kind in JOURNAL_KINDS:
         return paths.journal
     if draft.record_kind == "catalyst":
         return paths.catalysts
@@ -188,11 +191,25 @@ def _build_record(
     paths: AuthoringPaths,
 ) -> JournalEntry | CatalystEvent | ResearchOutcome:
     values = dict(draft.fields)
-    if draft.record_kind in {"thesis", "evidence"}:
-        if draft.record_kind == "evidence" and not any(
+    if draft.record_kind in JOURNAL_KINDS:
+        if draft.record_kind != "thesis" and not any(
             row.thesis_id == values.get("thesis_id") for row in _scoped_theses(paths, draft)
         ):
             raise ValueError("thesis_id must reference an existing thesis in this profile and ticker")
+        if draft.record_kind == "assumption":
+            annual = tuple(values.get(key, "") for key in (
+                "annual_metric", "annual_period_end", "annual_test", "annual_usd",
+            ))
+            if any(annual):
+                from src.thesis_annual_assumptions import OWNER_SOURCE, annual_reference
+                values["source"] = OWNER_SOURCE
+                values["source_ref"] = annual_reference(*annual)
+        if draft.record_kind == "review":
+            if values.get("review_disposition") not in THESIS_DISPOSITIONS:
+                raise ValueError("Choose a thesis disposition")
+            values["evidence_direction"] = values["review_disposition"]
+        if draft.record_kind in THESIS_FOLLOW_UPS:
+            values["effective_at"] = previewed_at
         return JournalEntry(
             schema_version=JOURNAL_SCHEMA_VERSION,
             entry_id=generated_id,

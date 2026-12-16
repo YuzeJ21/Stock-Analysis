@@ -11,6 +11,7 @@ from src.sec_research_review import (
 from src.company_sec_online_preview import _utc_timestamp
 from src.sec_review_disposition import (
     MAX_REASON_LENGTH, SUPPORTED_DISPOSITION_COMPANIES, load_disposition, resolve_pair, save_disposition,
+    valid_pair_route,
 )
 from src.hosted_access_control import WorkspaceAction, WorkspaceResource
 from src.workspace_authorization import can_workspace_access, protected_workspace_mode
@@ -74,6 +75,45 @@ def _render_comparison(st,result):
         st.caption('Changed dimensions · '+', '.join(change['changed_dimensions'])+
             ' · Earlier filing '+left['accession']+' · Later filing '+right['accession'])
     st.markdown(_gaps_html(result),unsafe_allow_html=True)
+
+
+def _render_annual_checks(st, profile_key, ticker, expected_cik, before, after):
+    """Read issuer-scoped notes without requesting a refresh or changing a thesis."""
+    if not expected_cik or expected_cik != after["sec_cik"] or ticker != after["ticker"]:
+        return
+    from src.company_research_notes import CompanyNotesScope, load_company_notes
+    from src.company_research_notes_ui import _note_state
+    from src.thesis_annual_assumptions import annual_checks, DIRECTIONS
+    from src.providers.sec_submissions import sec_filing_index_url
+
+    try:
+        notes = load_company_notes(CompanyNotesScope(profile_key, ticker, expected_cik), project_root=PROJECT_ROOT)
+        if not any(entry.entry_type == "assumption" for entry in notes.journal):
+            return
+        state = _note_state(notes.journal, profile_key, ticker)
+        checks = annual_checks(state, expected_cik, before, after)
+    except (OSError, ValueError):
+        st.caption("The journal or an annual threshold could not be verified. Assumption checks are unavailable.")
+        return
+    if not checks:
+        return
+    st.markdown("**Your annual assumptions · " + after["period_end"] + "**")
+    for row in checks:
+        st.text(row.entry.summary, width="stretch")
+        st.caption(f"{LABELS[row.metric]} · {DIRECTIONS[row.test]} {row.bound:,} USD · "
+                   f"Recorded {row.entry.recorded_at}")
+        if row.current is None:
+            st.caption("Held · Check the filing dates, saved order and reporting basis before comparing.")
+            continue
+        earlier = f"Earlier {row.previous:,} → selected " if row.previous is not None else "Selected "
+        st.write(f"{earlier}{row.current:,} USD · {row.status}")
+        if row.retrospective:
+            st.caption("Retrospective check. The assumption was recorded on or after the filing date.")
+    for label, packet in (("Earlier", before), ("Selected", after)):
+        if packet is not None:
+            url = sec_filing_index_url(expected_cik, packet["accession"])
+            st.caption(f"[{label} {packet['form']} · {packet['accession']}]({url})")
+    st.caption("These checks leave your previous thesis assessment unchanged.")
 
 
 def _render_exact_check(st, packet, *, show_reason=True):
@@ -148,7 +188,7 @@ def _render_company_review(st,ticker,view,*,profile_key,expected_cik=None):
             return
         st.caption('Selected issuer CIK '+expected_cik+' · Only matching issuer evidence can be saved, imported or replayed here.')
     token = st.query_params.get('sec_pair')
-    if ticker in SUPPORTED_DISPOSITION_COMPANIES and token:
+    if token:
         if st.query_params.get('online') == '1':
             st.warning(f'Open this evidence pair from Monitor on the saved {ticker} company page.')
         else:
@@ -207,6 +247,7 @@ def _render_company_review(st,ticker,view,*,profile_key,expected_cik=None):
     result=compare_reviews(before,current)
     st.caption(f"This evidence · {len(current['fields'])}/4 direct fields · {len(current['gaps'])} field gaps. Complete financial coverage and valuation eligibility require further evidence.")
     _render_comparison(st,result)
+    _render_annual_checks(st, profile_key, ticker, expected_cik, before, current)
     _render_exact_check(st,current,show_reason=False)
     st.caption('Replaying saved evidence offline. Save time and SEC observation time are recorded separately. A later save time alone carries no financial revision.')
     if not protected_workspace_mode():
@@ -253,6 +294,8 @@ def _render_receipt_sources(st, current, title, *, show_values=True):
 
 
 def _pinned_pair(profile_key, ticker, token, *, expected_cik=None):
+    if not valid_pair_route(ticker, expected_cik):
+        raise ValueError('selected_issuer_required')
     before_id, _, after_id = token.partition('.')
     pair=resolve_pair(list_reviews(PROJECT_ROOT, profile_key, ticker), before_id, after_id, ticker=ticker)
     if expected_cik is not None and (not _selected_cik_valid(expected_cik) or any(packet['sec_cik']!=expected_cik for packet in pair)):
@@ -275,6 +318,7 @@ def _render_pinned_pair(st, profile_key, ticker, token, *, expected_cik=None):
     st.caption('Later evidence '+after['receipt_id'])
     result = compare_reviews(before, after)
     _render_comparison(st, result)
+    _render_annual_checks(st, profile_key, ticker, expected_cik, before, after)
     _render_monitor_link(st, ticker, token=token)
     show_values = not any(gap['reason'] == 'rights_policy_changed' for gap in result['gaps'])
     for title, packet in (('Earlier evidence', before), ('Later evidence', after)):
@@ -292,7 +336,9 @@ def _render_pair_disposition(st, profile_key, ticker, before, after):
     token = before_id+'.'+after_id
     query = {'mode': 'research', 'page': 'company-workbench', 'ticker': ticker, 'open': '1',
              'section': 'notes', 'sec_pair': token}
-    st.caption('Earlier evidence '+_label(before)+' → Later evidence '+_label(after))
+    if ticker not in SUPPORTED_DISPOSITION_COMPANIES:
+        query['notes_cik'] = before['sec_cik']
+    st.caption('Issuer CIK '+before['sec_cik']+' · Earlier evidence '+_label(before)+' → Later evidence '+_label(after))
     st.button('Open this evidence pair', key='sec-review-open-pair', on_click=st.query_params.from_dict, args=(query,))
     try:
         decision = load_disposition(PROJECT_ROOT, profile_key, before_id, after_id, ticker=ticker)
@@ -348,10 +394,12 @@ def render_review_monitor(st, *, profile_key, monitor_origin=None):
     if token:
         selected = st.query_params.get('sec_ticker', 'NEM')
         latest_query = {'mode': 'research', 'page': 'monitor'}
-        if selected in SUPPORTED_DISPOSITION_COMPANIES:
+        selected_cik = st.query_params.get('return_notes_cik')
+        valid_route = valid_pair_route(selected, selected_cik)
+        if valid_route:
             latest_query['return_ticker'] = selected
         st.button('View latest evidence pair', on_click=st.query_params.from_dict, args=(latest_query,))
-        if selected not in SUPPORTED_DISPOSITION_COMPANIES or selected not in items:
+        if not valid_route or selected not in items:
             st.warning(PAIR_UNAVAILABLE)
             return
     else:
@@ -369,7 +417,7 @@ def render_review_monitor(st, *, profile_key, monitor_origin=None):
     context = 'Latest two saved annual observations' if before else 'First saved annual observation'
     if token:
         try:
-            before, current = _pinned_pair(profile_key, selected, token)
+            before, current = _pinned_pair(profile_key, selected, token, expected_cik=selected_cik)
         except (ValueError, OSError):
             st.warning(PAIR_UNAVAILABLE)
             return
@@ -385,7 +433,8 @@ def render_review_monitor(st, *, profile_key, monitor_origin=None):
     elif result['gaps']:st.caption('Next, check the source and reporting basis for each field gap. Identical inputs retain their existing gaps.')
     elif result['changes'] or result.get('review_changes'):st.caption('Next, return to the company page to inspect both observations and the source of each change.')
     else:st.caption('The saved inputs are stable. Review again when a new filing or new evidence arrives.')
-    if selected in SUPPORTED_DISPOSITION_COMPANIES and before is not None:
+    _render_annual_checks(st, profile_key, selected, current["sec_cik"], before, current)
+    if before is not None:
         _render_pair_disposition(st, profile_key, selected, before, current)
         return
     notes_href = f"?mode=research&page=company-workbench&ticker={selected}&section=notes"

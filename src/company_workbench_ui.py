@@ -150,6 +150,12 @@ def render_saved_company_replay(st, snapshot, *, baseline=None, retained_only=Fa
                 if selected in {'overview', 'financials'}:
                     st.markdown(filing_status_html(context), unsafe_allow_html=True)
                     _business_trend(st, context)
+                    if selected == 'financials' and not retained_only:
+                        from src.company_operating_metrics import render_operating_metrics
+                        from src.reported_earnings import render_reported_earnings
+
+                        render_operating_metrics(st, context)
+                        render_reported_earnings(st, context)
                 if selected == 'valuation':
                     from src.online_peer_valuation_ui import sap_price_basis_html
 
@@ -428,6 +434,14 @@ def _render_company_content(st_api,ticker,*,header,profile_scope,scope,candidate
                     metric=st_api.selectbox('Chart metric',tuple(METRICS),format_func=METRICS.get,
                         key=f'company-financial-metric:{profile_scope}:{ticker}:{scope}')
                     st_api.markdown(financial_workspace_html(ticker,financial,period_kind=kind,metric=metric,limit=8),unsafe_allow_html=True)
+                if enable_online_tools and not projection['identity_conflict']:
+                    from src.company_operating_metrics import render_operating_metrics
+                    from src.reported_earnings import render_reported_earnings
+                    from src.sec_operating_drivers_ui import render_drivers
+
+                    render_operating_metrics(st_api, context)
+                    render_reported_earnings(st_api, context)
+                    render_drivers(st_api, context, financial, project_root=PROJECT_ROOT, user_agent=user_agent)
                 with st_api.expander('Financial observations and available analysis',expanded=False):
                     st_api.markdown(online_company_analysis_html(build_online_company_analysis(financial)),unsafe_allow_html=True)
                 with st_api.expander('Full period evidence',expanded=False):

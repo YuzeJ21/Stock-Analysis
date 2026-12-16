@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import pandas as pd
 
 from src.csv_publication import atomic_write_frame, backup_csv
 from src.paths import resolve_data_dir, resolve_data_profile
-from src.peer_evidence_quality import peer_review_gaps
+from src.peer_evidence_quality import has_peer_candidate_state, peer_review_gaps
 from src.providers.local_schemas import LOCAL_DATASET_SCHEMAS, normalize_columns, validate_local_dataframe
 
 
@@ -63,32 +63,97 @@ def _normalize_file_filter(files: list[str] | tuple[str, ...] | set[str] | str |
     return normalized
 
 
+_NULL_MARKERS = frozenset({"n/a", "null", "nan", "na", "<na>", "none"})
+DUPLICATE_HEADERS = "Remove duplicate CSV headers, including names that differ only by case or punctuation."
+MALFORMED_CSV = "Check the CSV header, quoting and number of values in each row."
+SAVED_DATE_ERROR = "Repair invalid dates in the saved fundamentals file before merging."
+
+
+class InvalidImportCSV(ValueError):
+    """A fixed, display-safe CSV validation failure."""
+
+
 def _read_import_csv(path: Path) -> pd.DataFrame:
-    # Preserve literal identifiers, unknown local fields and tickers such as NA.
-    return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+    # Read the header as data in the same pass. Otherwise pandas silently renames
+    # exact duplicates before we can check for normalized column collisions.
+    try:
+        frame = pd.read_csv(path, header=None, dtype=str, keep_default_na=False, na_values=[""])
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeError) as exc:
+        raise InvalidImportCSV(MALFORMED_CSV) from exc
+    header = frame.iloc[0]
+    if header.isna().any() or header.str.strip().eq("").any():
+        raise InvalidImportCSV(MALFORMED_CSV)
+    columns = normalize_columns(header.tolist())
+    if len(set(columns)) != len(columns):
+        raise InvalidImportCSV(DUPLICATE_HEADERS)
+    frame.columns = header.tolist()
+    return frame.iloc[1:].reset_index(drop=True)
+
+
+def _fundamentals_dates(frame: pd.DataFrame) -> dict[str, list[str]]:
+    """Check dates before coercion and preserve failures separately from absent fields."""
+    issues: dict[str, list[str]] = {}
+    if "ticker" not in frame:
+        return issues
+    for field in LOCAL_DATASET_SCHEMAS["fundamentals"].date_columns:
+        if field not in frame:
+            continue
+        values = frame[field].astype("string").str.strip()
+        if field == "updated_at":
+            valid = values.str.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ].+)?", na=False)
+            parsed = pd.to_datetime(values.where(valid), format="ISO8601", errors="coerce", utc=True)
+        else:
+            # Local SEC exports also serialize calendar dates as midnight timestamps.
+            valid = values.str.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ]00:00:00)?", na=False)
+            parsed = pd.to_datetime(values.where(valid).str[:10], format="%Y-%m-%d", errors="coerce")
+        for ticker in frame.loc[values.notna() & parsed.isna(), "ticker"]:
+            issues.setdefault(str(ticker).strip().upper(), []).append(f"invalid_{field}")
+        frame[field] = parsed
+    return issues
 
 
 def _validate_staged_dataset(
     dataset_name: str, staged_path: Path, tickers: set[str] | None, *, private: bool = False,
+    date_issues: dict[str, list[str]] | None = None,
 ):
-    raw_frame = _read_import_csv(staged_path)
+    try:
+        raw_frame = _read_import_csv(staged_path)
+    except InvalidImportCSV as exc:
+        result, frame = validate_local_dataframe(dataset_name, staged_path, pd.DataFrame())
+        result.warnings = [str(exc)]
+        return result, frame
     raw_frame.columns = normalize_columns(list(raw_frame.columns))
     # Null markers in source fields must never replace real evidence. Keep
     # ticker symbols (including NA) and unrelated saved text literal.
     for column in ("source", "sec_cik", "sec_accession", "sec_form", "period", "currency"):
         if column in raw_frame:
-            markers = raw_frame[column].str.strip().str.casefold().isin({"n/a", "null", "nan", "na", "<na>", "none"})
+            markers = raw_frame[column].str.strip().str.casefold().isin(_NULL_MARKERS)
             raw_frame.loc[markers, column] = None
     if tickers is not None and "ticker" in raw_frame.columns:
         ticker_series = raw_frame["ticker"].astype("string").str.upper().str.strip()
         raw_frame = raw_frame.loc[ticker_series.isin(tickers)].copy()
+    if private and dataset_name == "fundamentals":
+        issues = _fundamentals_dates(raw_frame)
+        if issues:
+            if date_issues is not None:
+                date_issues.update(issues)
+            result, frame = validate_local_dataframe(dataset_name, staged_path, raw_frame)
+            result.status = "invalid"
+            result.warnings.append("Correct invalid fundamentals dates. Use YYYY-MM-DD for reporting and filing dates.")
+            return result, frame
+    # A candidate flag must never be silently dropped as an unknown column.
+    if dataset_name == "peers" and "candidate_state" in raw_frame:
+        if raw_frame["candidate_state"].map(has_peer_candidate_state).any():
+            result, frame = validate_local_dataframe(dataset_name, staged_path, raw_frame)
+            result.status = "invalid"
+            result.warnings.append("Keep peer candidates in peer_candidates.csv until each relationship is reviewed.")
+            return result, frame
     if private and dataset_name == "peers" and "as_of_date" in raw_frame:
         # Check the original spelling before pandas can resolve ambiguous dates.
-        dates = raw_frame["as_of_date"].astype("string").str.strip()
-        valid = dates.str.fullmatch(r"\d{4}-\d{2}-\d{2}", na=False)
-        parsed = pd.to_datetime(dates.where(valid), format="%Y-%m-%d", errors="coerce")
-        if (dates.notna() & parsed.isna()).any():
-            raw_frame["as_of_date"] = parsed
+        try:
+            raw_frame["as_of_date"] = raw_frame["as_of_date"].map(_peer_source_date)
+        except InvalidImportCSV:
+            raw_frame["as_of_date"] = None
             result, frame = validate_local_dataframe(dataset_name, staged_path, raw_frame)
             result.status = "invalid"
             result.warnings.append("Use valid YYYY-MM-DD source dates for staged peer relationships.")
@@ -199,15 +264,26 @@ def _key_series(frame: pd.DataFrame, merge_keys: list[str]) -> pd.Series:
     return frame[merge_keys].astype(str).agg("||".join, axis=1)
 
 
-def _fundamentals_hold(staged: pd.Series, saved: pd.Series | None, today: date) -> dict[str, Any] | None:
+def _fundamentals_hold(
+    staged: pd.Series, saved: pd.Series | None, today: date, date_issues: list[str],
+) -> dict[str, Any] | None:
     """A saved row has one source and filing identity for all its numeric values."""
-    reasons = []
+    reasons = list(date_issues)
     previous = {} if saved is None else saved
     fields = LOCAL_DATASET_SCHEMAS["fundamentals"].numeric_columns
     retained = [
         field for field in fields
         if _has_import_value(previous.get(field)) and not _has_import_value(staged.get(field))
     ]
+    # These columns are aliases. Check the row a sparse patch would actually
+    # produce, including a saved value retained when one alias is omitted.
+    cash_flows = set()
+    for field in ("free_cash_flow", "fcf"):
+        value = staged.get(field) if _has_import_value(staged.get(field)) else previous.get(field)
+        if _has_import_value(value):
+            cash_flows.add(value)
+    if len(cash_flows) > 1:
+        reasons.append("conflicting_free_cash_flow")
     identity = ("source", "as_of_date", "period", "currency", "sec_cik", "sec_accession", "sec_form", "sec_filed_date")
     changed_source = False
     for key in identity:
@@ -237,7 +313,58 @@ def _fundamentals_hold(staged: pd.Series, saved: pd.Series | None, today: date) 
     }
 
 
-def _peer_hold(staged: pd.Series, saved: pd.Series | None, today: date) -> dict[str, Any] | None:
+def _peer_source_date(value: Any, *, saved: bool = False) -> str | None:
+    if not _has_import_value(value):
+        return None
+    text = str(value).strip()
+    if saved and text[10:] in {" 00:00:00", "T00:00:00"}:
+        text = text[:10]
+    try:
+        if date.fromisoformat(text).isoformat() == text:
+            return text
+    except ValueError:
+        pass
+    raise InvalidImportCSV("Use valid YYYY-MM-DD source dates for peer relationships.")
+
+
+def _changed_import_fields(
+    staged: Mapping[str, Any], saved: Mapping[str, Any], columns: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Merging a sparse patch retains omitted or empty fields in the saved row."""
+    return tuple(
+        column for column in columns
+        if _has_import_value(staged.get(column)) and not _values_match(staged.get(column), saved.get(column))
+    )
+
+
+def peer_patch_review(
+    staged: Mapping[str, Any], saved: Mapping[str, Any] | None, today: date,
+) -> tuple[tuple[str, ...], dict[str, Any] | None]:
+    """Evaluate both raw review rows and the importer's normalized private peer rows."""
+    staged = dict(staged)
+    if str(staged.get("source", "")).strip().casefold() in _NULL_MARKERS:
+        staged["source"] = None
+    invalid = []
+    try:
+        staged["as_of_date"] = _peer_source_date(staged.get("as_of_date"))
+    except InvalidImportCSV:
+        invalid.append("invalid_as_of_date")
+    if saved is not None:
+        try:
+            saved = {**saved, "as_of_date": _peer_source_date(saved.get("as_of_date"), saved=True)}
+        except InvalidImportCSV:
+            invalid.append("invalid_saved_as_of_date")
+    fields = _changed_import_fields(
+        staged, {} if saved is None else saved, LOCAL_DATASET_SCHEMAS["peers"].optional_columns,
+    )
+    if invalid:
+        return fields, {"ticker": staged["ticker"], "peer_ticker": staged["peer_ticker"], "reasons": invalid}
+    if saved is not None and not fields:
+        return (), None
+    return fields, _peer_hold(staged, saved, today)
+
+
+def _peer_hold(staged: Mapping[str, Any], saved: Mapping[str, Any] | None, today: date) -> dict[str, Any] | None:
     """A changed pair cannot reuse an earlier source's review or valuation decision."""
     previous = {} if saved is None else saved
     reasons = []
@@ -320,8 +447,9 @@ def _validated_staging(
     overall_status = "valid"
     private = _personal_data(data_path, base_dir)
     for entry in entries:
+        date_issues: dict[str, list[str]] = {}
         validation, frame = _validate_staged_dataset(
-            entry["dataset_name"], entry["staged_path"], ticker_filter, private=private,
+            entry["dataset_name"], entry["staged_path"], ticker_filter, private=private, date_issues=date_issues,
         )
         frames[entry["file_name"]] = frame
         symbols = set(frame["ticker"].dropna()) if "ticker" in frame else set()
@@ -340,6 +468,7 @@ def _validated_staging(
                 "canonical_path": str(entry["canonical_path"]),
                 "ticker_count": ticker_count,
                 "validation": validation.to_dict(),
+                "date_issues": date_issues,
             }
         )
     if ticker_filter and (missing := ticker_filter - seen):
@@ -417,7 +546,8 @@ def _prepare_merge(
             "warnings": list(staged_validation["warnings"]),
             "dropped_unknown_columns": list(staged_validation["unknown_columns"]),
         }
-        if staged_validation["status"] == "invalid":
+        # Keep row-specific date failures visible alongside other holds.
+        if staged_validation["status"] == "invalid" and not item["date_issues"]:
             preview_rows.append(preview)
             continue
 
@@ -430,15 +560,6 @@ def _prepare_merge(
             preview["warnings"].append(f"Fix missing or duplicate staged ticker keys before merging {dataset_name}.")
             preview_rows.append(preview)
             continue
-        if (
-            private and dataset_name == "peers" and "candidate_state" in staged_frame
-            and staged_frame["candidate_state"].map(_has_import_value).any()
-        ):
-            overall_status = preview["status"] = "invalid"
-            preview["warnings"].append("Keep peer candidates in peer_candidates.csv until each relationship is reviewed.")
-            preview_rows.append(preview)
-            continue
-
         if staged_normalized.empty:
             preview_rows.append(preview)
             continue
@@ -448,8 +569,23 @@ def _prepare_merge(
         canonical_raw = pd.DataFrame()
         canonical_normalized = pd.DataFrame()
         if canonical_path.exists():
-            canonical_raw = _read_import_csv(canonical_path)
-            canonical_result, canonical_frame = validate_local_dataframe(dataset_name, canonical_path, canonical_raw.copy())
+            try:
+                canonical_raw = _read_import_csv(canonical_path)
+                comparison = canonical_raw.copy()
+                if check_evidence:
+                    comparison.columns = normalize_columns(list(comparison.columns))
+                    if dataset_name == "fundamentals" and _fundamentals_dates(comparison):
+                        raise InvalidImportCSV(SAVED_DATE_ERROR)
+                    if dataset_name == "peers" and "as_of_date" in comparison:
+                        comparison["as_of_date"] = comparison["as_of_date"].map(
+                            lambda value: _peer_source_date(value, saved=True)
+                        )
+            except InvalidImportCSV as exc:
+                overall_status = preview["status"] = "invalid"
+                preview["warnings"].append(str(exc))
+                preview_rows.append(preview)
+                continue
+            canonical_result, canonical_frame = validate_local_dataframe(dataset_name, canonical_path, comparison)
             canonical_normalized, _, skipped = _normalize_merge_frame(dataset_name, canonical_frame)
             if canonical_result.status == "invalid" or skipped:
                 overall_status = preview["status"] = "invalid"
@@ -471,29 +607,33 @@ def _prepare_merge(
 
         canonical_lookup = canonical_normalized.assign(_merge_key=canonical_keys).set_index("_merge_key") if not canonical_normalized.empty else pd.DataFrame()
         allowed_columns = _dataset_allowed_columns(dataset_name)
-        compare_columns = [
+        compare_columns = tuple(
             column
             for column in allowed_columns
             if column not in {*merge_keys, "updated_at"} and column in staged_normalized.columns
-        ]
+        )
 
         changed_indices = []
         for idx, staged_row in staged_normalized.assign(_merge_key=staged_keys).iterrows():
             merge_key = staged_row["_merge_key"]
             key_text = ", ".join(f"{key}={staged_row[key]}" for key in merge_keys)
             saved = canonical_lookup.loc[merge_key] if merge_key in canonical_lookup.index else None
-            if saved is not None and not any(
-                _has_import_value(staged_row.get(column)) and not _values_match(staged_row.get(column), saved.get(column))
-                for column in compare_columns
-            ):
-                preview["unchanged_rows"] += 1
-                continue
-            if check_evidence:
-                assess = _peer_hold if dataset_name == "peers" else _fundamentals_hold
-                hold = assess(staged_row, saved, today)
-                if hold is not None:
-                    preview["holds"].append(hold)
+            hold = None
+            if check_evidence and dataset_name == "peers":
+                fields, hold = peer_patch_review(staged_row, saved, today)
+                if saved is not None and not fields and hold is None:
+                    preview["unchanged_rows"] += 1
                     continue
+            else:
+                invalid_dates = item["date_issues"].get(staged_row["ticker"], [])
+                if saved is not None and not invalid_dates and not _changed_import_fields(staged_row, saved, compare_columns):
+                    preview["unchanged_rows"] += 1
+                    continue
+                if check_evidence:
+                    hold = _fundamentals_hold(staged_row, saved, today, invalid_dates)
+            if hold is not None:
+                preview["holds"].append(hold)
+                continue
             changed_indices.append(idx)
             if saved is None:
                 preview["new_rows"] += 1

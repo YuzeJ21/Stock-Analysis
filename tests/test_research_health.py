@@ -760,3 +760,17 @@ def test_research_health_warnings_recommend_price_history_proof_queue_before_dry
     assert rendered.index("make price-history-proof-queue TOP_N=25") < rendered.index("make price-refresh-loop DRY_RUN=1")
     assert "make price-worklist TOP_N=25" not in rendered
     assert "make price-refresh TOP_N=25" not in rendered
+
+
+def test_correlation_excludes_both_intervals_around_a_missing_price():
+    dates = pd.date_range("2025-05-01", periods=22, freq="B")
+    prices = pd.DataFrame(
+        [
+            {"date": day, "ticker": ticker, "close": 10 + number, "volume": 10}
+            for number, day in enumerate(dates)
+            for ticker in ("AAA", "BBB") if ticker == "AAA" or number != 5
+        ]
+    )
+    frame = build_correlation_risk(prices, min_overlap_days=20)
+    assert frame["OverlapDays"].tolist() == [19, 19]
+    assert frame["Correlation"].isna().all()

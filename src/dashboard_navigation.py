@@ -219,9 +219,9 @@ def canonical_workspace_query(
             if key == "section" and retained[key] not in {"overview", "financials", "valuation", "notes", "sources"}:
                 continue
             if key == "sec_pair" and normalized_page == "Company Workbench":
-                from src.sec_review_disposition import SUPPORTED_DISPOSITION_COMPANIES
+                from src.sec_review_disposition import valid_pair_route
 
-                if retained.get("ticker") not in SUPPORTED_DISPOSITION_COMPANIES or retained.get("section") != "notes":
+                if retained.get("section") != "notes" or not valid_pair_route(retained.get("ticker"), retained.get("notes_cik")):
                     continue
             if key == "sec_ticker" and "sec_pair" not in retained:
                 continue
@@ -248,10 +248,10 @@ def canonical_workspace_query(
         elif not valid_baseline:
             canonical.pop(baseline_key, None)
     if normalized_page == "Monitor" and "sec_pair" in canonical:
-        from src.sec_review_disposition import SUPPORTED_DISPOSITION_COMPANIES
+        from src.sec_review_disposition import valid_pair_route
 
         pinned_ticker = canonical.get("sec_ticker", "NEM")
-        if pinned_ticker not in SUPPORTED_DISPOSITION_COMPANIES or canonical.get("return_ticker") != pinned_ticker:
+        if not valid_pair_route(pinned_ticker, canonical.get("return_notes_cik")) or canonical.get("return_ticker") != pinned_ticker:
             canonical.pop("return_ticker", None)
             canonical.pop("return_notes_cik", None)
         canonical.pop("return_online", None)

@@ -99,6 +99,8 @@ def _trusted_edge(
     peer = _text(row.get("peer_ticker")).upper()
     overlap = _business_overlap(row)
     quality = assess_peer_evidence(row)
+    if quality.relationship_state == "candidate_context_only":
+        return _candidate_edge(ticker=ticker, row=row)
     relationship_ready = _relationship_source_ready(row)
     result = row.get("peer_result") if isinstance(row.get("peer_result"), Mapping) else {}
     result = result or {}
@@ -151,7 +153,8 @@ def _trusted_edge(
 
 
 def _candidate_edge(*, ticker: str, row: Mapping[str, object]) -> PeerReadThroughEdge:
-    quality = assess_peer_evidence(row)
+    # Membership in the candidate list is sufficient, even for unlabeled legacy rows.
+    quality = assess_peer_evidence({**row, "relationship_evidence_state": "candidate_context_only"})
     return PeerReadThroughEdge(
         subject_ticker=ticker,
         peer_ticker=_text(row.get("peer_ticker")).upper(),

@@ -35,7 +35,14 @@ JOURNAL_COLUMNS = (
     "review_due_date",
     "supersedes_entry_id",
 )
-ENTRY_TYPES = {"thesis", "evidence", "catalyst", "risk", "invalidation", "confidence", "review"}
+ENTRY_TYPES = {"thesis", "evidence", "catalyst", "risk", "invalidation", "confidence", "review",
+               "counter_thesis", "assumption"}
+# The existing direction column records an owner's judgment only on review rows.
+# Evidence records retain their separate, narrower vocabulary and counts.
+THESIS_DISPOSITIONS = {
+    "supported": "Supported", "requires_review": "Requires review",
+    "challenged": "Challenged", "insufficient_evidence": "Insufficient evidence",
+}
 EVIDENCE_DIRECTIONS = {"supporting", "conflicting", "context"}
 PROVENANCE_REQUIRED_TYPES = {"evidence", "catalyst", "risk", "invalidation"}
 
@@ -80,6 +87,105 @@ class JournalState:
     latest_reviewed_at: str
     review_due_date: str
     overdue: bool
+
+    @property
+    def latest_thesis_review(self) -> JournalEntry | None:
+        """An earlier thesis revision's conclusion never applies to its successor."""
+        if self.current_thesis is None:
+            return None
+        for row in reversed(self.entries):
+            if row.entry_id == self.current_thesis.entry_id:
+                break
+            if (row.entry_type == "review" and row.thesis_id == self.current_thesis.thesis_id
+                    and _parse_timestamp("recorded_at", row.recorded_at) <= _parse_timestamp("as_of", self.as_of)):
+                return row
+        return None
+
+    @property
+    def thesis_disposition(self) -> str:
+        decision = self.latest_thesis_review
+        return THESIS_DISPOSITIONS.get(decision.evidence_direction, "") if decision else ""
+
+    @property
+    def review_prompt(self) -> str:
+        """Separate new contrary evidence from a deferred review with a future reminder."""
+        if self.current_thesis is None:
+            return ""
+        decision = self.latest_thesis_review
+        baseline = _parse_timestamp("recorded_at", (decision or self.current_thesis).recorded_at)
+        observed = _parse_timestamp("as_of", self.as_of)
+        if any(row.thesis_id == self.current_thesis.thesis_id and
+               baseline < _parse_timestamp("recorded_at", row.recorded_at) <= observed
+               for row in self.conflicting_evidence):
+            return "Conflicting evidence added since your last thesis entry"
+        if (decision and not self.review_due_date
+                and decision.evidence_direction in {"requires_review", "insufficient_evidence"}):
+            return "Open thesis review · " + self.thesis_disposition
+        return ""
+
+
+@dataclass(frozen=True)
+class ReviewSchedule:
+    completed: int = 0
+    late: int = 0  # Subset of completed.
+    deferred: int = 0
+    replaced: int = 0
+    open: int = 0
+    upcoming: int = 0
+
+    @property
+    def due(self) -> int:
+        return self.completed + self.deferred + self.replaced + self.open
+
+
+def review_schedule(state: JournalState) -> ReviewSchedule | None:
+    """Replay one validated thesis lineage's reminders using UTC record dates.
+
+    The journal has one reminder at a time. A structured assessment replaces
+    or clears it. Only dates still scheduled when their day arrives count.
+    Tied schedule updates have no reliable order in a derived journal.
+    """
+    if state.current_thesis is None:
+        return ReviewSchedule()
+    cutoff = _parse_timestamp("as_of", state.as_of).astimezone(UTC)
+    active = None
+    previous = None
+    started = False
+    completed = late = deferred = replaced = 0
+    for row in state.entries:
+        if row.thesis_id != state.current_thesis.thesis_id:
+            continue
+        when = _parse_timestamp("recorded_at", row.recorded_at).astimezone(UTC)
+        if when > cutoff:
+            break
+        if row.entry_type == "thesis":
+            started = True
+        assessment = row.entry_type == "review" and row.evidence_direction in THESIS_DISPOSITIONS
+        if not started or not (row.review_due_date or assessment):
+            continue
+        if previous == when:
+            return None
+        previous = when
+        day = when.date()
+        next_due = _parse_date("review_due_date", row.review_due_date) if row.review_due_date else None
+        if active and active == next_due and not assessment:
+            continue  # A revision can repeat an existing date, even when overdue.
+        if active and active <= day:
+            if not assessment:
+                replaced += 1
+            elif row.evidence_direction in {"supported", "challenged"}:
+                # Journal validation requires a reason, reviewer and source reference.
+                completed += 1
+                late += int(active < day)
+            else:
+                deferred += 1
+        active = next_due if next_due and next_due > day else None
+
+    return ReviewSchedule(
+        completed=completed, late=late, deferred=deferred, replaced=replaced,
+        open=int(active is not None and active <= cutoff.date()),
+        upcoming=int(active is not None and active > cutoff.date()),
+    )
 
 
 def _parse_timestamp(field: str, value: str) -> datetime:
@@ -132,7 +238,13 @@ def validate_journal_entry(entry: JournalEntry, *, existing_entries: Iterable[Jo
             raise ValueError(f"{field} is required")
     if entry.entry_type not in ENTRY_TYPES:
         raise ValueError(f"Unsupported entry_type: {entry.entry_type!r}")
-    if entry.evidence_direction and entry.evidence_direction not in EVIDENCE_DIRECTIONS:
+    decision = entry.entry_type == "review" and entry.evidence_direction in THESIS_DISPOSITIONS
+    if decision:
+        if entry.evidence_direction in {"supported", "challenged"} and not (entry.source.strip() and entry.source_ref.strip()):
+            raise ValueError("A supported or challenged review requires a source and source reference")
+        if bool(entry.source.strip()) != bool(entry.source_ref.strip()):
+            raise ValueError("Provide both source and source reference or leave both blank for an open question")
+    elif entry.evidence_direction and entry.evidence_direction not in EVIDENCE_DIRECTIONS:
         raise ValueError(f"Unsupported evidence_direction: {entry.evidence_direction!r}")
     if entry.entry_type == "evidence" and entry.evidence_direction not in EVIDENCE_DIRECTIONS:
         raise ValueError("evidence_direction is required for evidence entries")
@@ -193,6 +305,11 @@ def validate_journal_entry(entry: JournalEntry, *, existing_entries: Iterable[Jo
             raise ValueError(
                 f"a thesis revision must preserve the active thesis_id: {active.thesis_id}"
             )
+    if decision or entry.entry_type in {"counter_thesis", "assumption"}:
+        if not active_theses or active_theses[0].thesis_id != entry.thesis_id:
+            raise ValueError("This note requires the active thesis in this company and profile")
+        if _parse_timestamp("recorded_at", active_theses[0].recorded_at) > recorded_at:
+            raise ValueError("This note cannot predate the active thesis")
     if entry.supersedes_entry_id and target is not None and target.thesis_id != entry.thesis_id:
         raise ValueError(
             "a thesis revision must supersede an entry for the same profile, ticker, and thesis"
@@ -270,8 +387,13 @@ def derive_journal_state(
     invalidations = tuple(row for row in scoped if row.entry_type == "invalidation")
     due_date = ""
     for row in reversed(scoped):
+        if _parse_timestamp("recorded_at", row.recorded_at) > as_of_dt:
+            continue
         if row.review_due_date:
-            due_date = row.review_due_date
+            due_date = _parse_date("review_due_date", row.review_due_date).isoformat()
+            break
+        if row.entry_type == "review" and row.evidence_direction in THESIS_DISPOSITIONS:
+            # A completed owner review with no next date explicitly clears the reminder.
             break
     overdue = bool(due_date and _parse_date("review_due_date", due_date) < as_of_dt.date())
     if current_thesis is None:

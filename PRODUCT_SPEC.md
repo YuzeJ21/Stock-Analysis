@@ -8,6 +8,14 @@ The product is not a trading bot. It does not place orders, connect to brokers, 
 
 The supported workflow is `Research Desk -> Discover -> Company Workbench -> Monitor`. Operator-only legacy compatibility utilities are retained for deterministic regression and historical file contracts, not as current investing capability.
 
+## Private daily research
+
+The Mac launcher resumes a verified local list in Monitor. Discover is the entry point for an empty list. A shortlist is optional, owner-provided configuration. Only an explicit check and confirmation can turn a proposed match into a tracked issuer. The application must keep profile, CIK and ticker together throughout the workflow.
+
+Store each source’s attempt, successful observation and failure separately. Preserve verified evidence across a failed attempt, label older observations, and suppress changes when price history is incomplete or stale. Revalidate the list scope and prior file revision before publishing a check. Membership changes invalidate derived check history. No check may overwrite the canonical price series or a saved Workbench observation.
+
+Group local research activity by filing, save or journal date. Keep upcoming supported events and scheduled reviews separate. A thesis review records the owner’s conclusion, rationale and next review. A contradiction can reopen the question without changing the conclusion. Forecasts require independent time-qualified evidence. Personal notes and market observations have separate export rules.
+
 ## In-App Reviewed Research Records
 
 The valuation section also supports an explicit online annual diluted P/E comparison for Personal Research. It requires source-bound issuer/class identity, a completed matched price, directly filed annual GAAP EPS and at least three references passing the disclosed industry and fiscal-calendar rules. Actual dates, field definitions and exclusion reasons remain visible; no saved readiness or record is promoted. See [Online Peer Valuation](docs/ONLINE_PEER_VALUATION.md).

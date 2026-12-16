@@ -365,6 +365,7 @@ class LocalCSVMarketDataProvider(MarketDataProvider):
                     for key in (
                         "ticker",
                         "peer_ticker",
+                        "candidate_state",
                         "peer_group",
                         "sector",
                         "industry",

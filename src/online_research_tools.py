@@ -6,7 +6,7 @@ the caller. Annual, direct-quarter and cumulative observations keep their scopes
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import asdict, fields, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -568,22 +568,7 @@ def build_online_research_context(financial, prices, peers=None, association=Non
         selected_net = {row['kind']: net[row['kind']] for _, row in native_periods if row['kind'] in net}
         if selected_net:
             trend['ase_net_ppe_payments'] = _json(selected_net)
-    base = dict(status='withheld', reason='validated_current_annual_revenue_required', revenue=None,
-        currency=None, period_start=None, period_end=None, source_refs=[])
-    current = coverage.get('structured_annual', coverage.get('current', {}).get('annual', {}))
-    annual_rows = [p for p in trend['periods'] if p['kind']=='annual']
-    latest = annual_rows[-1] if annual_rows else None
-    if latest and latest['status']=='available' and current.get('status')=='corroborated' and latest['current']:
-        revenue = latest['fields'].get('revenue')
-        if revenue and _finite(revenue['value']) and revenue['value']>0:
-            base.update(status='available', reason=None, revenue=revenue['value'], currency=revenue['unit'],
-                period_start=latest['period_start'], period_end=latest['period_end'], source_refs=[_ref(revenue)])
-    issuer = inventory.get('issuer', {})
-    sic, entity_type = issuer.get('sic'), issuer.get('entity_type')
-    if str(sic or '').startswith('6'):
-        base.update(status='excluded', reason='financial_sector_operating_company_dcf_excluded', revenue=None)
-    elif entity_type not in {'operating', 'operating_company'} or not isinstance(sic, str) or not re.fullmatch(r'\d{4}', sic):
-        base.update(status='withheld', reason='operating_company_classification_required', revenue=None)
+    base = _scenario_base(trend, coverage, inventory)
     price_history = validated_online_price_history(prices, ticker=ticker)
     price = dict(status='withheld', reason=prices.get('reason') or 'validated_price_observation_unavailable')
     if price_history and _fresh(price_history.get('observed_at'), now):
@@ -598,6 +583,9 @@ def build_online_research_context(financial, prices, peers=None, association=Non
     notes_value, notes_summary, decision = _notes_context(notes, ticker=ticker, cik=cik, profile_key=profile_key, now=now)
     earnings = _validated_earnings_components(financial.get('earnings_components'), ticker=ticker,
         cik=cik, inventory=inventory, identity=identity if identity_valid else {}, now=now)
+    if identity_valid and (annual or quarterly) and financial.get('reported_earnings'):
+        from src.reported_earnings import attach_reported_earnings
+        attach_reported_earnings(trend, financial['reported_earnings'], identity, earnings)
     link = validated_price_filing_association(association)
     receipts = _receipt_rows(financial, prices, inventory, peer)
     if archive:
@@ -691,7 +679,102 @@ def build_online_research_context(financial, prices, peers=None, association=Non
         saved_readiness_promoted=False, commercial_eligible=False, boundary=BOUNDARY))
 
 
-def run_online_scenario(context, parameters, *, assumed_net_debt=None, assumed_shares=None, capital_structure_basis=None):
+def _scenario_base(trend, coverage, inventory):
+    base = dict(status='withheld', reason='validated_current_annual_revenue_required', revenue=None,
+        currency=None, period_start=None, period_end=None, source_refs=[])
+    current = coverage.get('structured_annual', coverage.get('current', {}).get('annual', {}))
+    annual_rows = [p for p in trend['periods'] if p['kind']=='annual']
+    latest = annual_rows[-1] if annual_rows else None
+    if latest and latest['status']=='available' and current.get('status')=='corroborated' and latest['current']:
+        revenue = latest['fields'].get('revenue')
+        if revenue and _finite(revenue['value']) and revenue['value']>0:
+            base.update(status='available', reason=None, revenue=revenue['value'], currency=revenue['unit'],
+                period_start=latest['period_start'], period_end=latest['period_end'], source_refs=[_ref(revenue)])
+    issuer = inventory.get('issuer', {})
+    sic, entity_type = issuer.get('sic'), issuer.get('entity_type')
+    if str(sic or '').startswith('6'):
+        base.update(status='excluded', reason='financial_sector_operating_company_dcf_excluded', revenue=None)
+    elif entity_type not in {'operating', 'operating_company'} or not isinstance(sic, str) or not re.fullmatch(r'\d{4}', sic):
+        base.update(status='withheld', reason='operating_company_classification_required', revenue=None)
+    return base
+
+
+def _matches_annual_basis(context, base):
+    """Require the same filing and issuer when reopening an existing calculation."""
+    try:
+        inventory = context['filing_inventory']
+        return (all(isinstance(context.get(key), str) and context[key]
+                    for key in ('ticker', 'sec_cik', 'profile_key', 'source_revision'))
+                and all(inventory[key] == context[key] for key in ('ticker', 'sec_cik'))
+                and base == _scenario_base(context['business_trend'], context['filing_coverage'], inventory)
+                and bool(base['source_refs'][0]['source_ref']))
+    except (KeyError, IndexError, AttributeError, TypeError):
+        return False
+
+
+def saved_scenario_inputs(context):
+    """Only disclose owner inputs bound to a verified annual calculation in this snapshot."""
+    parameter_names = tuple(field.name for field in fields(ScenarioParameters))
+    try:
+        base, scenario, inputs = context["scenario_base"], context["scenario"], context["assumptions"]
+        keys = ("profile_key", "ticker", "sec_cik", "source_revision")
+        identity = {key: context[key] for key in keys}
+        if (context["status"] != "inspection_only" or not _matches_annual_basis(context, base)
+                or base["status"] != "available" or scenario["currency"] != base["currency"]
+                or scenario["schema_version"] != SCENARIO_SCHEMA or scenario["status"] != "calculated"
+                or any(scenario[key] != identity[key] for key in keys)
+                or scenario["assumptions"] != inputs or inputs["basis"] != "user_hypothetical"
+                or inputs["cash_flow_basis"] != "assumed_unlevered_FCFF_margin"
+                or any(inputs["source_" + field] != base[field] for field in ("period_start", "period_end", "revenue"))
+                or scenario["input_identity"] != _digest(dict(identity, assumptions=inputs))
+                or type(inputs["forecast_years"]) is not int
+                or not all(_finite(inputs[field]) for field in parameter_names)):
+            return None
+        validate_scenario_parameters(ScenarioParameters(**{field: inputs[field] for field in parameter_names}))
+        return inputs
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _operating_grid(source, assumptions):
+    """Vary both the initial and normalized growth inputs, exactly as in the main model."""
+    growth, margin = assumptions.revenue_growth, assumptions.fcf_margin
+    rates = sorted({max(-.50, growth-.02), growth, min(assumptions.max_start_growth, growth+.02)})
+    margins = sorted({max(-.50, margin-.02), margin, min(assumptions.max_fcf_margin, margin+.02)})
+    grid, paths = [], []
+    for rate in rates:
+        row = []
+        for m in margins:
+            trial = calculate_dcf(source, replace(assumptions,
+                revenue_growth=rate, observed_revenue_growth=rate, normalized_growth_target=rate,
+                fcf_margin=m, observed_fcf_margin=m))
+            if not row:
+                paths.append(trial.assumptions['applied_growth_by_year'])
+            row.append(trial.enterprise_value if trial.status == 'calculated' else None)
+        grid.append(row)
+    return dict(growth=rates, growth_paths=paths, margin=margins, enterprise_value_grid=grid)
+
+
+def _reverse_margin(source, assumptions, target):
+    """With growth and discounting fixed, FCFF and EV scale linearly with margin."""
+    held = dict(status='withheld', reason='unable_to_verify_implied_margin',
+                required_fcff_margin=None, checked_enterprise_value=None)
+    cap = assumptions.max_fcf_margin
+    ceiling = calculate_dcf(source, replace(assumptions, fcf_margin=cap, observed_fcf_margin=cap))
+    if ceiling.status != 'calculated' or not _finite(ceiling.enterprise_value) or ceiling.enterprise_value <= 0:
+        return held
+    if target > ceiling.enterprise_value:
+        return dict(held, reason='required_margin_exceeds_limit', margin_limit=cap)
+    implied = (target / ceiling.enterprise_value) * cap
+    check = calculate_dcf(source, replace(assumptions, fcf_margin=implied, observed_fcf_margin=implied))
+    if (check.status != 'calculated' or not _finite(check.enterprise_value)
+            or not math.isclose(check.enterprise_value, target, rel_tol=1e-10)):
+        return held
+    return dict(status='calculated', required_fcff_margin=implied, checked_enterprise_value=check.enterprise_value)
+
+
+def run_online_scenario(context, parameters, *, assumed_net_debt=None, assumed_shares=None,
+                        capital_structure_basis=None, assumed_enterprise_value=None):
     """Calculate enterprise-value assumptions over a validated annual revenue base."""
     context = context if isinstance(context, Mapping) else {}
     result = dict(schema_version=SCENARIO_SCHEMA, status='withheld', reason='validated_annual_context_required',
@@ -701,10 +784,12 @@ def run_online_scenario(context, parameters, *, assumed_net_debt=None, assumed_s
         projected_fcfs=[], discounted_fcfs=[], sensitivity=None, assumptions=None,
         market_price_comparison=None, gaps=[], saved_readiness_promoted=False, commercial_eligible=False,
         boundary='Hypothetical FCFF-margin enterprise-value math; capital structure and share counts are user assumptions, not reported facts.')
-    base = context.get('scenario_base', {})
+    base = context.get('scenario_base')
+    if not isinstance(base, Mapping):
+        return result
     if (context.get('schema_version') != SCHEMA or context.get('status') != 'inspection_only'
         or context.get('saved_readiness_promoted') is not False or context.get('commercial_eligible') is not False
-        or not isinstance(base, Mapping) or base.get('status') != 'available'
+        or base.get('status') != 'available' or not _matches_annual_basis(context, base)
         or not _finite(base.get('revenue')) or base['revenue'] <= 0):
         result.update(status='excluded' if base.get('status')=='excluded' else 'withheld', reason=base.get('reason') or result['reason'])
         return result
@@ -714,6 +799,8 @@ def run_online_scenario(context, parameters, *, assumed_net_debt=None, assumed_s
         if any(not _finite(getattr(parameters, name)) for name in ('revenue_growth', 'fcf_margin', 'wacc', 'terminal_growth')) or type(parameters.forecast_years) is not int:
             raise ValueError('Assumptions must be finite numbers and forecast years a whole number.')
         validate_scenario_parameters(parameters)
+        if assumed_enterprise_value is not None and (not _finite(assumed_enterprise_value) or assumed_enterprise_value <= 0):
+            raise ValueError('Enter a positive, finite enterprise value in the revenue currency.')
         if assumed_net_debt is not None and not _finite(assumed_net_debt):
             raise ValueError('Assumed net debt must be finite.')
         if assumed_shares is not None and (not _finite(assumed_shares) or assumed_shares <= 0):
@@ -747,6 +834,9 @@ def run_online_scenario(context, parameters, *, assumed_net_debt=None, assumed_s
         source_period_start=base['period_start'], source_period_end=base['period_end'],
         growth_path=calculated.assumptions['applied_growth_by_year'],
         kernel_normalization_warnings=calculated.warnings)
+    if assumed_enterprise_value is not None:
+        explicit['assumed_enterprise_value'] = assumed_enterprise_value
+        result['reverse_dcf'] = _reverse_margin(source, assumptions, assumed_enterprise_value)
     waccs = sorted({max(.05, parameters.wacc-.01), parameters.wacc, min(.2, parameters.wacc+.01)})
     terminal = sorted({max(-.02, parameters.terminal_growth-.01), parameters.terminal_growth, min(.05, parameters.terminal_growth+.01)})
     grid, share_grid = [], []
@@ -769,7 +859,8 @@ def run_online_scenario(context, parameters, *, assumed_net_debt=None, assumed_s
         discounted_terminal_value=calculated.discounted_terminal_value,
         terminal_value_contribution=calculated.discounted_terminal_value/calculated.enterprise_value if calculated.enterprise_value else None,
         sensitivity=dict(wacc_values=waccs, terminal_growth_values=terminal, enterprise_value_grid=grid,
-            value_per_assumed_share_grid=share_grid), assumptions=explicit, gaps=gaps,
+            value_per_assumed_share_grid=share_grid, operating=_operating_grid(source, assumptions)),
+        assumptions=explicit, gaps=gaps,
         input_identity=_digest(dict(ticker=context['ticker'], sec_cik=context['sec_cik'], profile_key=context['profile_key'],
             source_revision=context['source_revision'], assumptions=explicit)))
     return _json(result)

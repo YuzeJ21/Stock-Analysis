@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from math import isnan
 from typing import Mapping
 
 
@@ -40,6 +41,13 @@ def _text(value: object) -> str:
     return "" if text.startswith("<") and text.endswith(">") else text
 
 
+def has_peer_candidate_state(value: object) -> bool:
+    """Only genuinely empty cells are absent. Literal placeholders still flag candidates."""
+    if value is None or (isinstance(value, float) and isnan(value)):
+        return False
+    return bool(str(value).strip())
+
+
 def assess_peer_evidence(row: Mapping[str, object]) -> PeerEvidenceQuality:
     """Classify one relationship without inferring missing review evidence."""
 
@@ -49,9 +57,10 @@ def assess_peer_evidence(row: Mapping[str, object]) -> PeerEvidenceQuality:
     rationale = _text(row.get("relationship_rationale"))
     comparability_basis = _text(row.get("comparability_basis"))
     anchor_decision = _text(row.get("valuation_anchor_eligible")).lower()
-    candidate_state = _text(row.get("candidate_state")).lower()
 
-    if candidate_state:
+    if has_peer_candidate_state(row.get("candidate_state")) or (
+        _text(row.get("relationship_evidence_state")) == "candidate_context_only"
+    ):
         return PeerEvidenceQuality(
             peer_role=role or "unreviewed",
             relationship_state="candidate_context_only",

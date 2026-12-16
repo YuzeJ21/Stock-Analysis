@@ -156,3 +156,12 @@ def test_identity_is_deterministic_and_rows_keep_trust_boundary():
     assert rows[0]["Valuation Anchor"] == "Eligible"
     assert rows[1]["Relationship"] == "Candidate context only"
     assert all("buy" not in str(row).lower() for row in rows)
+
+
+def test_candidate_container_blocks_even_a_complete_relationship_without_a_marker():
+    payload = _payload()
+    summary = payload["valuation_readiness"]["peer_summary"]
+    summary["candidate_relationships"] = [summary["trusted_relationships"].pop()]
+    result = build_peer_read_through_map(payload, profile_key="local")
+    assert result.edges[0].valuation_anchor_state == "withheld"
+    assert result.edges[0].evidence_quality_blockers == ("candidate_context_not_trusted",)

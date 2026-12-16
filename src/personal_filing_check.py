@@ -2,9 +2,10 @@
 
 from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from src.company_sec_online_preview import _utc_timestamp
+from src.company_sec_online_preview import _iso_date, _utc_timestamp
+from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_company_identity import _mode_reason, match_current_price_listing, present_sec_company_profile
 from src.online_company_prices import fetch_online_company_prices
 from src.online_filing_context import _CURRENT_FORMS, build_filing_inventory, same_filing_metadata
@@ -14,6 +15,7 @@ from src.personal_research_list import (
     CurrentReport, FilingSource, FilingUpdates, MAX_TRACKED_ISSUERS, SavedFilingInventory, latest_saved_filing_inventory,
     personal_research_list_enabled,
 )
+from src.personal_refresh_store import RefreshConflict, load_refresh, quote_evidence, record_attempt, save_refresh
 from src.sec_research_review import compare_reviews, list_reviews
 from src.source_request_status import source_request_message
 
@@ -122,7 +124,7 @@ def _recent_current_reports(inventory, saved):
     return reports, len(withheld)
 
 
-def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused):
+def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused, result):
     profile = present_sec_company_profile(sec_receipt, issuer.sec_cik)
     symbol = issuer.ticker.replace('.', '-')
     if (profile['status'] != 'inspection_only' or len(profile['exchanges']) != 1
@@ -130,10 +132,12 @@ def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused):
         return dict(message="The current SEC ticker and exchange could not be verified."), paused
 
     venue = profile['exchanges'][0]
+    result["_current_listing"] = profile
     if paused:
         return dict(message="Price check deferred after a preceding Yahoo request failed.",
                     interrupted=paused in _TEMPORARY_FAILURES, venue=venue), paused
 
+    result['price_attempted_at'] = _attempt_time(observed_at)
     prices = fetch_online_company_prices(issuer.ticker, fetcher=fetcher, observed_at=observed_at,
                                          include_verified_session_close=True)
     if prices['status'] != 'inspection_only':
@@ -150,6 +154,7 @@ def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused):
     match = match_current_price_listing(issuer.ticker, issuer.sec_cik, prices, profile)
     if match['status'] != 'matched_current_listing':
         return dict(message="Yahoo’s symbol and exchange could not be matched to the current SEC listing."), None
+    result['_quote'] = quote_evidence(profile, prices)
     bar = prices['bars'][-1]
     return dict(date=bar['date'], close=bar['close'], observed_at=prices['observed_at'],
                 source_url=prices['source_url'], stale=prices['observation_state'] == 'stale_observation', venue=venue), None
@@ -196,8 +201,12 @@ def _compare_checked_inventory(result, baseline, *, profile_key, project_root):
                 filings=filings, _saved_baseline=baseline_state)
 
 
+def _attempt_time(observed_at):
+    return (observed_at or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=None, fetcher=None,
-                            observed_at=None, include_prices=False, price_fetcher=None, saved_inventories=None):
+                            observed_at=None, include_prices=False, price_fetcher=None, saved_inventories=None, retry_scope=None):
     """Check filings and optionally match dated closes using one SEC response per issuer."""
     if not personal_research_list_enabled(profile_key) or _mode_reason("research"):
         raise ValueError("Live filing checks require the local personal research profile")
@@ -209,7 +218,12 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
     symbols = Counter(issuer.ticker.replace('.', '-') for issuer in tracked) if include_prices else {}
     for issuer in tracked:
         ticker, cik = issuer.ticker, issuer.sec_cik
+        # Keep duplicate-price-symbol checks scoped to the whole list during a partial retry.
+        if retry_scope is not None and (ticker, cik) not in retry_scope:
+            continue
+        now = observed_at or datetime.now(timezone.utc)
         result = dict(ticker=ticker, sec_cik=cik, status="unavailable", message=None,
+                      attempted_at=_attempt_time(now),
                       observed_at=None, source_url=None, filings=[], current_reports=[], current_reports_withheld=0)
         if include_prices:
             result['price'] = dict(message="Price check deferred because the current SEC listing was unavailable.")
@@ -219,7 +233,6 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
                           filings_interrupted=source_paused in _TEMPORARY_FAILURES)
             continue
 
-        now = observed_at or datetime.now(timezone.utc)
         url = f"https://data.sec.gov/submissions/CIK{cik}.json"
         receipt = fetch_sec_json_receipt(url, user_agent=user_agent, fetcher=fetcher, observed_at=now)
         if receipt["status"] != "ready":
@@ -243,7 +256,7 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
                 result['price'] = dict(message="Multiple tracked issuers share this price-provider symbol.")
             else:
                 result['price'], prices_paused = _check_listing_close(
-                    issuer, receipt, fetcher=price_fetcher, observed_at=observed_at, paused=prices_paused)
+                    issuer, receipt, fetcher=price_fetcher, observed_at=observed_at, paused=prices_paused, result=result)
 
         inventory = build_filing_inventory(receipt, ticker=ticker, expected_cik=cik, as_of=now)
         if inventory["status"] != "inspection_only":
@@ -379,6 +392,106 @@ def _filing_updates(result):
     return FilingUpdates(periodic, reports)
 
 
+def latest_refresh_status(session_state, profile_key):
+    """Private dashboard summary. Only a currently eligible or explicitly retained quote can appear."""
+    if not personal_research_list_enabled(profile_key) or _mode_reason("research"):
+        return {}
+    key = f"personal-sec-filings:{profile_key}"
+    stored = session_state[key] if key in session_state else None
+    if not stored:
+        return {}
+    statuses = {}
+    today = datetime.now(timezone.utc).date()
+    for row in stored[1]:
+        if not row.get("_history"):
+            continue
+        status = dict(row["_history"][-1])
+        price = row.get("previous_price") or row.get("price", {})
+        if status["price_status"] == "checked" and (today - _iso_date(price["date"])).days > CURRENT_MAX_AGE_DAYS:
+            status["price_status"] = "stale"
+        closes = ()
+        if "date" in price:
+            closes = tuple((item["date"], item["close"]) for item in row["_last_quote"]["prices"]["bars"])
+        status.update(close=price.get("close"), close_date=price.get("date"), price_url=price.get("source_url"),
+                      price_source="Yahoo", currency="USD", closes=closes, filing_message=row["message"])
+        statuses[row["ticker"], row["sec_cik"]] = status
+    return statuses
+
+
+def _review_cached_filings(results, tracked, profile_key, project_root, saved_inventories):
+    by_issuer = {(item.ticker, item.sec_cik): item for item in tracked}
+    for index, row in enumerate(results):
+        if row["status"] != "checked":
+            continue
+        scope = row["ticker"], row["sec_cik"]
+        baseline = (saved_inventories[scope] if saved_inventories is not None else
+                    _load_saved_inventory(by_issuer[scope], profile_key=profile_key,
+                                          project_root=project_root, as_of=datetime.now(timezone.utc)))
+        results[index] = _compare_checked_inventory(row, baseline, profile_key=profile_key, project_root=project_root)
+
+
+def incomplete_issuer_scope(results):
+    return {(row["ticker"], row["sec_cik"]) for row in results
+            if row["status"] != "checked" or "date" not in row.get("price", {})}
+
+
+def refresh_tracked(tracked, previous, *, profile_key, project_root, user_agent, saved_inventories=None,
+                    retry_scope=None):
+    """Run one explicit check. Leave unselected issuers and their source timestamps alone."""
+    checked = check_latest_sec_filings(tracked, profile_key=profile_key, user_agent=user_agent,
+        project_root=project_root, include_prices=True, saved_inventories=saved_inventories, retry_scope=retry_scope)
+    _retain_previous_checks(checked, previous)
+    by_issuer = {(row["ticker"], row["sec_cik"]): row for row in previous}
+    for row in checked:
+        identity = row["ticker"], row["sec_cik"]
+        record_attempt(row, by_issuer.get(identity, {}))
+        by_issuer[identity] = row
+    return [by_issuer[issuer.ticker, issuer.sec_cik] for issuer in tracked]
+
+
+def _source_check_caption(label, statuses):
+    """Use the provider outcome at check time, independent of today's observation age."""
+    counts = Counter(statuses)
+    attempted = counts["checked"] + counts["stale"] + counts["unavailable"]
+    rate = f"{counts['checked'] / attempted:.2%}" if attempted else "No attempts"
+    return (f"{label} · {rate} · {counts['checked']} verified of {attempted} attempted · "
+            f"{counts['stale']} older · {counts['unavailable']} unavailable · "
+            f"{counts['not_attempted']} deferred")
+
+
+def _render_history(st, results, profile_key):
+    attempts = [
+        {"Company": row["ticker"], "Check (UTC)": entry["last_attempt_at"],
+         "SEC filings": entry["filing_status"].replace("_", " ").capitalize(),
+         "Yahoo close": entry["price_status"].replace("_", " ").capitalize(),
+         "Details": " · ".join(filter(None, (entry["filing_message"], entry["price_message"])))}
+        for row in results for entry in row["_history"]
+    ]
+    if attempts:
+        st.caption(f"Last check · {max(item['Check (UTC)'] for item in attempts)} (UTC). "
+                   "Opening Monitor makes no new requests.")
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        older = [row["ticker"] for row in results
+                 if row.get("observed_at") and _utc_timestamp(row["observed_at"]) < cutoff]
+        if older:
+            st.caption(f"SEC checks older than 24 hours · {', '.join(older)}. Refresh to look for newer filings.")
+        with st.expander("Recent refresh attempts", key=f"monitor-history:{profile_key}", on_change="rerun") as history:
+            if history.open:
+                st.caption("Latest 40 checks per company, including retries. The 95% target applies to each source. "
+                           "Only results verified at check time count as successes. Older and unavailable results "
+                           "count as attempts. Deferred checks are excluded.")
+                for label, field in (("SEC filings", "filing_status"), ("Yahoo close", "price_status")):
+                    statuses = (entry[field] for row in results for entry in row["_history"])
+                    st.caption(_source_check_caption(label, statuses))
+                st.dataframe(sorted(attempts, key=lambda row: row["Check (UTC)"], reverse=True), hide_index=True)
+                for row in results:
+                    source = row["_history"][-1]
+                    for source_key, label in (("filing", "SEC filings"), ("price", "Yahoo close")):
+                        checked = source[source_key + "_attempt_at"] or "None"
+                        success = source[source_key + "_success_at"] or "None"
+                        st.caption(f"{row['ticker']} · {label} · Last attempted {checked} · Last verified {success}")
+
+
 def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, saved_inventories=None):
     """Render explicit refresh results and reconcile them with current saved evidence."""
     if not tracked or not personal_research_list_enabled(profile_key) or _mode_reason('research'):
@@ -389,26 +502,61 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
     key = f"personal-sec-filings:{profile_key}"
     scope = tuple((entry.ticker, entry.sec_cik) for entry in tracked)
     stored = st.session_state.get(key)
-    if stored and (stored[0] != scope or any(result['status'] == 'checked' and '_filing_inventory' not in result
-                                            for result in stored[1])):
+    if stored and (stored[0] != scope or len(stored) != 3):
         clear_latest_sec_filing_check(st.session_state, profile_key)
         stored = None
+    revision = stored[2] if stored else None
     results = stored[1] if stored else []
+    try:
+        revision, reopened = load_refresh(profile_key, tracked, project_root=project_root, known_revision=revision)
+    except RefreshConflict:
+        clear_latest_sec_filing_check(st.session_state, profile_key)
+        st.warning("The tracked list changed. Reopen Monitor before checking it again.")
+        return {}
+    except (OSError, ValueError):
+        clear_latest_sec_filing_check(st.session_state, profile_key)
+        st.warning("Local refresh history could not be verified. Restore the private backup or edit the tracked "
+                   "list to clear its cache. New checks will only appear on this screen.")
+        results, revision = [], None
+    else:
+        if reopened is not None:
+            results = reopened
+            clear_latest_sec_filing_check(st.session_state, profile_key)
     with st.expander("Latest filings and prices"):
         st.caption("Check SEC filing dates and completed Yahoo closes for your tracked companies. Open the Workbench to update reported figures.")
+        if revision:
+            st.caption("Checks are saved privately on this Mac until the tracked list changes.")
         user_agent = sec_request_identification(st, show_input=True)
-        if st.button("Refresh tracked filings and prices", key=f"{key}:check"):
+        refresh = st.button("Refresh tracked filings and prices", key=f"{key}:check")
+        retry_scope = incomplete_issuer_scope(results)
+        # Consume the click before drawing the control so it reflects this run's outcome.
+        retry = bool(retry_scope and st.session_state.get(f"{key}:retry", False))
+        if (refresh or retry) and (not user_agent or not user_agent.strip() or any(c in user_agent for c in "\r\n")):
+            st.warning("Enter SEC request identification to refresh. Previous checks are unchanged.")
+            refresh = retry = False
+        if refresh or retry:
             with st.spinner("Checking SEC filings and Yahoo closes…"):
-                checked = check_latest_sec_filings(tracked, profile_key=profile_key, user_agent=user_agent,
-                    project_root=project_root, include_prices=True, saved_inventories=saved_inventories)
-            _retain_previous_checks(checked, results)
-            results = checked
-            st.session_state[key] = (scope, results)
-        elif saved_inventories is not None and results:
-            results = [_compare_checked_inventory(result, saved_inventories[(result['ticker'], result['sec_cik'])],
-                           profile_key=profile_key, project_root=project_root)
-                       if result['status'] == 'checked' else result for result in results]
-            st.session_state[key] = (scope, results)
+                results = refresh_tracked(tracked, results, profile_key=profile_key, user_agent=user_agent,
+                    project_root=project_root, saved_inventories=saved_inventories,
+                    retry_scope=retry_scope if retry else None)
+            if revision:
+                try:
+                    revision = save_refresh(profile_key, tracked, results, project_root=project_root, revision=revision)
+                except RefreshConflict:
+                    clear_latest_sec_filing_check(st.session_state, profile_key)
+                    st.warning("Another check or list edit finished first. Reopen Monitor for those results.")
+                    return {}
+                except (OSError, ValueError):
+                    st.warning("These checks could not be saved. "
+                               "Reopen Monitor to verify the tracked list.")
+        if incomplete_issuer_scope(results):
+            st.button("Retry incomplete checks", key=f"{key}:retry",
+                      help="Only affected companies are checked. Each price needs a new SEC listing check.")
+        if results and not refresh:
+            _review_cached_filings(results, tracked, profile_key, project_root, saved_inventories)
+        if results:
+            st.session_state[key] = (scope, results, revision)
+            _render_history(st, results, profile_key)
         if not results:
             return {}
         st.table([_overview_row(result) for result in results], hide_index=True)

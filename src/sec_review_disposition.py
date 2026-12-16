@@ -15,10 +15,11 @@ import stat
 import unicodedata
 from uuid import uuid4
 
+from src.company_research_notes import valid_notes_cik
 from src.company_sec_online_preview import _utc_timestamp
 from src.hosted_access_control import WorkspaceAction, WorkspaceResource
 from src.sec_association_receipt import _json_object
-from src.sec_research_review import CIK, COMPANY_SCHEMA, MAX_RECEIPTS, _hex, _validate, list_reviews
+from src.sec_research_review import CIK, COMPANY_SCHEMA, MAX_RECEIPTS, _hex, _ticker, _validate, list_reviews
 from src.workspace_authorization import require_workspace_access, workspace_storage_root
 
 
@@ -26,14 +27,27 @@ DISPOSITION_STATUSES = ("reviewed", "still_open")
 MAX_REASON_LENGTH = 500
 _MAX_RECORD_BYTES = 4096
 _SCHEMA = "sec-review-disposition-v1"
+# Legacy links and decisions pin these historical identities without a CIK query.
 SUPPORTED_DISPOSITION_COMPANIES = {"NEM": CIK, "AMD": "0000002488", "DUK": "0001326160"}
+
+
+def valid_disposition_scope(ticker, sec_cik):
+    """Check the scope before resolving both exact receipts. Never infer a new CIK from a symbol."""
+    return (_ticker(ticker) and valid_notes_cik(sec_cik)
+            and SUPPORTED_DISPOSITION_COMPANIES.get(ticker, sec_cik) == sec_cik)
+
+
+def valid_pair_route(ticker, sec_cik):
+    if sec_cik is None:
+        return _ticker(ticker) and ticker in SUPPORTED_DISPOSITION_COMPANIES
+    return valid_disposition_scope(ticker, sec_cik)
 
 
 def resolve_pair(
     packets: Sequence[dict], before_id: str, after_id: str, *, ticker: str = "NEM",
 ) -> tuple[dict, dict]:
     """Resolve full IDs in an ordered list of validated saved receipts."""
-    if ticker not in SUPPORTED_DISPOSITION_COMPANIES:
+    if not _ticker(ticker):
         raise ValueError("unsupported_disposition_company")
     if not _hex(before_id) or not _hex(after_id) or before_id == after_id:
         raise ValueError("invalid_disposition_pair_ids")
@@ -49,20 +63,21 @@ def resolve_pair(
     if before_at is None or after_at is None or (before_at, before_id) >= (after_at, after_id):
         raise ValueError("disposition_pair_unavailable_or_unordered")
     profile = before.get("profile_key")
+    sec_cik = before.get("sec_cik")
     if (
         not isinstance(profile, str) or not profile or profile != after.get("profile_key")
+        or not valid_disposition_scope(ticker, sec_cik)
         or any(
             packet.get("ticker") != ticker
-            or packet.get("sec_cik") != SUPPORTED_DISPOSITION_COMPANIES[ticker]
+            or packet.get("sec_cik") != sec_cik
             for packet in matches
         )
     ):
         raise ValueError("invalid_disposition_pair_scope")
-    if ticker != "NEM":
-        for packet in matches:
-            if packet.get("schema_version") != COMPANY_SCHEMA:
-                raise ValueError("unsupported_disposition_receipt_schema")
-            _validate(packet)
+    for packet in matches:
+        if ticker != "NEM" and packet.get("schema_version") != COMPANY_SCHEMA:
+            raise ValueError("unsupported_disposition_receipt_schema")
+        _validate(packet)
     return before, after
 
 
@@ -80,31 +95,33 @@ def _validate_reason(status: str, reason: str) -> str:
 
 
 def _scope(root: Path, profile_key: str, before_id: str, after_id: str, *, ticker: str = "NEM") -> dict:
-    if ticker not in SUPPORTED_DISPOSITION_COMPANIES:
+    if not _ticker(ticker):
         raise ValueError("unsupported_disposition_company")
-    resolve_pair(list_reviews(root, profile_key, ticker), before_id, after_id, ticker=ticker)
-    return _pair_scope(profile_key, ticker, before_id, after_id)
+    before, _ = resolve_pair(list_reviews(root, profile_key, ticker), before_id, after_id, ticker=ticker)
+    return _pair_scope(profile_key, ticker, before["sec_cik"], before_id, after_id)
 
 
-def _pair_scope(profile_key, ticker, before_id, after_id):
+def _pair_scope(profile_key, ticker, sec_cik, before_id, after_id):
     return dict(schema_version=_SCHEMA, profile_key=profile_key, ticker=ticker,
-                sec_cik=SUPPORTED_DISPOSITION_COMPANIES[ticker],
+                sec_cik=sec_cik,
                 before_id=before_id, after_id=after_id)
 
 
 @contextmanager
-def _directory(root: Path, profile_key: str, *, ticker: str = "NEM", create: bool = False):
+def _directory(root: Path, profile_key: str, *, ticker: str, sec_cik: str, create: bool = False):
     # Walk through pinned directory descriptors so none of the components can redirect via symlink.
     require_workspace_access(profile_key, WorkspaceAction.UPDATE if create else WorkspaceAction.READ,
                              WorkspaceResource.SAVED_WORKSPACE_STATE)
     root = Path(workspace_storage_root(root)).resolve()
-    if ticker not in SUPPORTED_DISPOSITION_COMPANIES:
-        raise ValueError("unsupported_disposition_company")
+    if not valid_disposition_scope(ticker, sec_cik):
+        raise ValueError("invalid_disposition_pair_scope")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(root, flags)
     parts = ("outputs", "local", "sec-review-dispositions", hashlib.sha256(profile_key.encode()).hexdigest())
     if ticker != "NEM":
         parts += (ticker,)
+    if ticker not in SUPPORTED_DISPOSITION_COMPANIES:
+        parts += (sec_cik,)
     try:
         for name in parts:
             if create:
@@ -168,17 +185,17 @@ def load_disposition(
     require_workspace_access(profile_key, WorkspaceAction.READ, WorkspaceResource.SAVED_WORKSPACE_STATE)
     root = Path(workspace_storage_root(root)).resolve()
     scope = _scope(root, profile_key, before_id, after_id, ticker=ticker)
-    with _directory(root, profile_key, ticker=ticker) as directory:
+    with _directory(root, profile_key, ticker=ticker, sec_cik=scope["sec_cik"]) as directory:
         return _read(directory, scope) if directory is not None else None
 
 
 def list_open_dispositions(root, profile_key, *, ticker, sec_cik):
     """Read validated open decisions only for an exact issuer and its retained pairs."""
-    if ticker not in SUPPORTED_DISPOSITION_COMPANIES or SUPPORTED_DISPOSITION_COMPANIES[ticker] != sec_cik:
+    if not valid_disposition_scope(ticker, sec_cik):
         raise ValueError("invalid_disposition_pair_scope")
     root = Path(workspace_storage_root(root)).resolve()
     max_pairs = MAX_RECEIPTS * (MAX_RECEIPTS - 1) // 2
-    with _directory(root, profile_key, ticker=ticker) as directory:
+    with _directory(root, profile_key, ticker=ticker, sec_cik=sec_cik) as directory:
         if directory is None:
             return (), False
         with os.scandir(directory) as entries:
@@ -195,7 +212,7 @@ def list_open_dispositions(root, profile_key, *, ticker, sec_cik):
             before_id, _, after_id = name[:-5].partition('-')
             try:
                 before, after = resolve_pair((receipts[before_id], receipts[after_id]), before_id, after_id, ticker=ticker)
-                record = _read(directory, _pair_scope(profile_key, ticker, before_id, after_id))
+                record = _read(directory, _pair_scope(profile_key, ticker, sec_cik, before_id, after_id))
             except (KeyError, OSError, ValueError):
                 index_has_gaps = True
             else:
@@ -215,7 +232,7 @@ def save_disposition(
     require_workspace_access(profile_key, WorkspaceAction.UPDATE, WorkspaceResource.SAVED_WORKSPACE_STATE)
     root = Path(workspace_storage_root(root)).resolve()
     scope = _scope(root, profile_key, before_id, after_id, ticker=ticker)
-    with _directory(root, profile_key, ticker=ticker, create=True) as directory:
+    with _directory(root, profile_key, ticker=ticker, sec_cik=scope["sec_cik"], create=True) as directory:
         # Serializes retries and updates for this profile across local processes.
         fcntl.flock(directory, fcntl.LOCK_EX)
         existing = _read(directory, scope)

@@ -97,7 +97,11 @@ scope and must not present an unverified figure as reported.
 Offer one explicit check for SEC filing dates and dated Yahoo closes for up to
 ten tracked issuers. Reuse each SEC submissions response to confirm the current
 ticker and exchange. Withhold prices when listings conflict, and show filing and
-price outcomes separately. Keep the results in the local browser session.
+price outcomes separately. Preserve verified observations and the latest 40
+attempts per company in the private profile. Use atomic replacement with a
+revision check so a slower request cannot overwrite newer work. Editing the
+tracked list invalidates these checks. Keep the local command read-only by
+default and require an explicit refresh or retry action for any provider call.
 
 Verify the empty list, completed closes, individual holds, provider failures,
 and results after a change to the tracked list. Check that opening Monitor and
@@ -107,7 +111,7 @@ research and canonical data.
 ## Make the watchlist easy to scan during outages
 
 Show one row per issuer with the latest completed close and SEC filing dates.
-Keep detailed evidence links accessible. In the same session, show the original
+Keep detailed evidence links accessible. Across restarts, show the original
 dates of the last verified observations during temporary provider failures.
 Require current SEC listing confirmation before showing an earlier close, and
 clear prior results on evidence conflicts and changes to the tracked list.
@@ -182,3 +186,14 @@ Workbench. Revalidate that exact issuer and snapshot on selection, add only
 to the current profile's watchlist, and preserve the open filing pair and
 section. Verify the owner action offline. Keep tracking unavailable when issuer
 identity fails verification or the workspace allows retained evidence only.
+
+## Daily use targets
+
+The active delivery target is the private Mac workflow. Verify the launcher, saved research, tracked checks and recovery together before considering hosted access. The hosted stages below remain conditional on an actual access need, approval and source permissions. No scheduler is installed by the application.
+
+| Private milestone | Current implementation | Evidence still needed |
+| --- | --- | --- |
+| Source reliability | Import validation, peer review consistency, dated checks, partial retries and offline reopening | Check four explicitly verified companies over ten sessions. Target 38 of 40 eligible checks per source. Report failures, older data and deferrals separately. |
+| Daily research | Local shortlist, watchlist, dated briefs, issuer notes search, thesis deadlines and review history | Complete at least eight of ten scheduled owner reviews, with a median under two active minutes. Count interrupted attempts and measure provider wait separately. |
+| Company research | Reported earnings, operating drivers, annual thresholds, historical comparisons, scenario sensitivities and reverse DCF | Confirm each additional field and comparison against issuer filings. Keep missing tags and incompatible definitions withheld. |
+| Release and recovery | Isolated tests for restarts, list changes, exact replay and recovery | Verify cold start, reopening, occupied port, real desktop and phone journeys and backup recovery on the intended Mac. |

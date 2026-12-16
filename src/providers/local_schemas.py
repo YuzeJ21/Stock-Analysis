@@ -395,6 +395,11 @@ def validate_local_dataframe(
     return result, frame
 
 
+def read_peer_csv(path: Path) -> pd.DataFrame:
+    """Preserve explicit candidate markers such as NA and null on every valuation path."""
+    return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+
+
 def validate_local_dataset(dataset_name: str, file_path: Path | None) -> tuple[LocalSchemaValidationResult, pd.DataFrame | None]:
     schema = LOCAL_DATASET_SCHEMAS.get(dataset_name)
     if file_path is None or not file_path.exists():
@@ -417,4 +422,5 @@ def validate_local_dataset(dataset_name: str, file_path: Path | None) -> tuple[L
         )
         return result, None
 
-    return validate_local_dataframe(dataset_name, file_path, pd.read_csv(file_path))
+    frame = read_peer_csv(file_path) if dataset_name == "peers" else pd.read_csv(file_path)
+    return validate_local_dataframe(dataset_name, file_path, frame)

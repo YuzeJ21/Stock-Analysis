@@ -236,6 +236,20 @@ def _start(checkout, runtime, port, environment, *, source_fingerprint, supervis
             _stop_child(process)
 
 
+def _start_page(checkout):
+    """Use only the verified Local Research list for a personalized return visit."""
+    if not (checkout / "outputs/local/personal-research-lists/local.json").is_file():
+        return DISCOVER
+    try:
+        from src.personal_research_list import load_research_list
+        if load_research_list("local", project_root=checkout):
+            return "/?mode=research&page=monitor"
+    except (ValueError, ImportError, OSError):
+        # Discover keeps recovery and company search available for an unreadable list.
+        pass
+    return DISCOVER
+
+
 def _open_discover(url):
     try:
         subprocess.run(["/usr/bin/open", url], check=True, timeout=10)
@@ -275,7 +289,7 @@ def main(*, open_browser=True, foreground=False):
                 _check_installation(checkout, environment)
                 process = _start(checkout, runtime, port, environment, source_fingerprint=source_fingerprint,
                                  supervision=supervision if foreground else None)
-        url = f"http://{HOST}:{port}{DISCOVER}"
+        url = f"http://{HOST}:{port}{_start_page(checkout)}"
         print(f"Stock Analysis is ready at {url}", flush=True)
         if open_browser:
             try:
@@ -293,6 +307,7 @@ def main(*, open_browser=True, foreground=False):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-open", action="store_true", help="Wait for health and print the URL without opening a browser.")
     mode = parser.add_mutually_exclusive_group()

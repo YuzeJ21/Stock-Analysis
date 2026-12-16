@@ -44,7 +44,7 @@ The full local workspace follows **Research Desk → Discover → Company Workbe
 | **Research Desk** | Search for a company online, resume saved SEC research, or open Monitor. |
 | **Discover** | Search companies online, revisit saved companies, and inspect dated listing evidence or the twelve-company self-service study. |
 | **Company Workbench** | Review one company through five connected sections, with financial, price, and source context. |
-| **Monitor** | Revisit saved questions and evidence changes: User-authored follow-ups for notes, saved SEC comparisons, and the Follow-up Queue for legacy process items. Return to the company or exact pair. |
+| **Monitor** | [Check a private watchlist, saved questions and evidence changes](docs/SELF_SERVICE_COMPANY_RESEARCH.md#daily-research). Open User-authored follow-ups for notes, saved SEC comparisons, and the Follow-up Queue for legacy process items. Return to the company or exact pair. |
 
 Company search accepts a name or ticker, including companies absent from local CSVs. Press **Research company** to collect online SEC financials, check the latest annual and quarterly filings, load dated prices and attempt the existing peer comparison. The company rail keeps five sections beside a focused analysis area, with a stacked layout on phones. Separate refresh options remain available; changing sections reuses loaded observations without new requests. **No coding session or prepared company CSVs are required for the supported online workflow.**
 
@@ -84,7 +84,7 @@ MRVL's **Valuation & Peers** section explains the reported annual denominator, b
 
 ### Saved SEC evidence review
 
-For **NEM, AMD, and DUK**, reopen an exact ordered pair from Monitor after two qualified annual SEC observations have been saved in the selected local profile. Real receipts stay private under ignored `outputs/local/`. Capture or import your own qualified observations when starting from a fresh clone.
+For **NEM, AMD, and DUK** and additional issuers with two verified version-three receipts, reopen an exact ordered pair from Monitor after two qualified annual SEC observations have been saved in the selected local profile. Real receipts stay private under ignored `outputs/local/`. Capture or import your own qualified observations when starting from a fresh clone.
 
 - Compare supported fields and source-review metadata.
 - Identical supported facts and source-review inputs show **Unchanged**. Source-review metadata changes are labelled separately. Incompatible identities, periods, units, or concepts retain their specific gaps.
@@ -103,7 +103,7 @@ export SEC_USER_AGENT="Your Name your.email@example.com"
 make dashboard
 ```
 
-For the Personal Research workspace, use the address Streamlit prints, usually [http://localhost:8501/](http://localhost:8501/). On a Mac set up with the Local Research profile, double-click `Open-Stock-Analysis.command`, or run `python3 -B scripts/launch_personal_dashboard.py --foreground` from the checkout if the shortcut has not been set up. The launcher opens Discover on the loopback address it prints in Terminal and can use another port when the preferred one is occupied. Keep that Terminal window open while using the app. A second launch reopens the running instance if the code is unchanged and starts a fresh instance if the code has changed.
+For the Personal Research workspace, use the address Streamlit prints, usually [http://localhost:8501/](http://localhost:8501/). On a Mac set up with the Local Research profile, double-click `Open-Stock-Analysis.command`, or run `python3 -B scripts/launch_personal_dashboard.py --foreground` from the checkout if the shortcut has not been set up. The launcher opens Discover for first use and Monitor when a verified local research list is present. It prints the loopback address in Terminal and can use another port when the preferred one is occupied. Keep that Terminal window open while using the app. A second launch reopens the running instance if the code is unchanged and starts a fresh instance if the code has changed.
 
 Financial and price refreshes require network access. **SEC access** in company search accepts session-only request identification when `SEC_USER_AGENT` is unset. Unsupported custom/non-XBRL definitions, tax reconciliations, consensus and current share-class capital structure retain visible gaps. [Self-service method and boundaries](docs/SELF_SERVICE_COMPANY_RESEARCH.md) · [Bank peer evidence](docs/BANK_PEER_EVIDENCE_RELEASE.md) · [Bank snapshots](docs/BANK_RESEARCH_SNAPSHOT_RELEASE.md)
 
@@ -142,7 +142,7 @@ The supported workflow is research-only. Investment advice, broker account actio
 
 | Stage | Current focus |
 | --- | --- |
-| **Available today** | A local research beta with online filing checks, financial trends, peer valuation, scenarios, and notes. Workbench and Monitor support saved SEC reviews for NEM, AMD, and DUK. Discover includes five dated venue reviews and a separate twelve-company capability study. |
+| **Available today** | A local research beta with online filing checks, financial trends, peer valuation, scenarios, and notes. Workbench and Monitor support exact saved SEC reviews for NEM, AMD, and DUK and other issuers with verified matching receipts. Discover includes five dated venue reviews and a separate twelve-company capability study. |
 | **Verified release** | GitHub Pages serves the static public demo and dated AMD filing case. The retained-evidence release is integrated, with a verified full engineering suite, six mandatory desktop and phone journeys, and six research route renders. [Release evidence](docs/goals/RELEASE_AND_HOSTED_STAGES_GOAL.md#stage-1--release-preparation) |
 | **Next** | Verify the separate private Mac checkpoint, including startup, saved filing replay, the tracked list and local profile recovery. [Mac verification goals](docs/goals/LOCAL_RESEARCH_WORKFLOW_GOAL.md#owner-only-stabilization) |
 | **Later gates** | Hosted full-workspace operation starts with an owner-only trial on an approved host. The trial requires real authentication and private workspaces, persistent storage, hosted audit continuity and retention, and source permission for retained artifacts. Interactive research requires operated data rights and provider reliability. Broader rollout depends on independent user evidence and commercial validation. External feedback remains deferred. [Hosted goals](docs/goals/RELEASE_AND_HOSTED_STAGES_GOAL.md#stage-2--owner-only-hosted-trial) |

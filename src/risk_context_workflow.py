@@ -15,9 +15,15 @@ def split_risk_context_by_price_ready(frame: pd.DataFrame | None, unavailable_st
         return pd.DataFrame(), pd.DataFrame()
     status_column = next((column for column in ["LiquidityStatus", "CorrelationStatus"] if column in frame.columns), "")
     if not status_column:
-        return frame.copy(), pd.DataFrame(columns=frame.columns)
+        return frame.iloc[0:0].copy(), frame.copy()
     status = frame[status_column].fillna("").astype(str).str.strip().str.lower()
     unavailable = status.isin({value.lower() for value in unavailable_statuses})
+    if status_column == "CorrelationStatus":
+        # A deferred computation can have hundreds of price rows and no pair result.
+        unavailable |= ~status.isin({"ready", "high co-movement", "moderate co-movement", "low co-movement"})
+        if "Correlation" in frame:
+            values = pd.to_numeric(frame["Correlation"], errors="coerce")
+            unavailable |= ~values.between(-1, 1).fillna(False)
     return frame.loc[~unavailable].copy(), frame.loc[unavailable].copy()
 
 
@@ -48,6 +54,10 @@ def data_health_risk_context_cards(
 
     liquidity_total = 0 if liquidity_frame is None else len(liquidity_frame)
     correlation_total = 0 if correlation_frame is None else len(correlation_frame)
+    deferred = int(
+        correlation_unavailable.get("CorrelationStatus", pd.Series(dtype=str))
+        .fillna("").astype(str).str.strip().str.lower().eq("deferred - bounded queue").sum()
+    )
     proxy_count = 0
     if liquidity_frame is not None and not liquidity_frame.empty:
         proxy_columns = [column for column in ["LiquidityInputsUsed", "Reason", "LiquidityBlindSpots"] if column in liquidity_frame.columns]
@@ -73,7 +83,8 @@ def data_health_risk_context_cards(
             "kicker": "CORRELATION READINESS",
             "title": f"{len(correlation_ready):,} ready / {correlation_total:,} rows",
             "body": (
-                f"{len(correlation_unavailable):,} row(s) need enough overlapping local return history before correlation context is shown. "
+                f"{deferred:,} deferred by the comparison limit · "
+                f"{len(correlation_unavailable) - deferred:,} without a usable correlation. "
                 "Correlation is a concentration review signal, not a research conclusion."
                 f"{correlation_example_sentence}"
             ),

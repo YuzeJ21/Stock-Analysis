@@ -214,3 +214,37 @@ def test_unreadable_saved_prices_expose_no_partial_result_or_private_contents(ch
     app.button[0].click().run()
     assert not app.exception and app.error and not app.dataframe
     assert "private_content" not in app.error[0].value
+
+
+def test_return_comparison_only_reads_after_submit_and_requires_new_selection_review(checkout, monkeypatch):
+    from src import price_export_review_ui as ui
+
+    prices = checkout / "data/local/prices.csv"
+    rows = ["date,ticker,open,high,low,close,adj_close,volume\n"]
+    for index in range(25):
+        for ticker in ("AAA", "BBB"):
+            rows.append(f"2025-04-{index + 1:02d},{ticker},10,11,8,10,{50 + index},100\n")
+    prices.write_text("".join(rows))
+    before = _files(checkout)
+    calls = []
+    compare = ui.compare_saved_returns
+
+    def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return compare(*args, **kwargs)
+
+    monkeypatch.setattr(ui, "compare_saved_returns", capture)
+    app = _app(checkout)
+    assert not calls and not app.dataframe
+    app.multiselect[0].set_value(["AAA", "BBB"]).run()
+    assert not app.exception and not calls
+    app.date_input[0].set_value(datetime(2025, 4, 24).date()).run()
+    next(button for button in app.button if button.label == "Compare returns").click().run()
+    assert not app.exception and len(calls) == 1
+    assert app.dataframe[0].value["Matched"].tolist() == [23]
+    assert app.dataframe[0].value["Last return"].tolist() == ["2025-04-24"]
+    assert any("Historical" in item.value for item in app.caption)
+    assert "2025-04-24" in app.dataframe[1].value.index
+    app.multiselect[0].set_value(["AAA"]).run()
+    assert not app.dataframe and len(calls) == 1
+    assert _files(checkout) == before

@@ -7,6 +7,7 @@ from pathlib import Path
 from src.company_research_notes import CompanyNotesScope, load_company_notes, valid_notes_cik
 from src.online_peer_sources import SESSION_KEY as PEER_SESSION_KEY
 from src.online_research_tools import build_online_research_context, run_online_scenario
+from src.online_scenario_ui import render_calculation, render_cases, same_source
 from src.online_company_identity import _mode_reason
 from src.sec_online_quarter_view import ase_net_ppe_html, nee_quarter_cash_html
 
@@ -184,8 +185,9 @@ def _scenario_result(st, result):
     if per_share is not None:
         st.metric('Hypothetical value per assumed share', f"{result.get('currency')} {per_share:,.2f}")
     st.caption('An assumption exercise, not a price target. Enterprise value does not establish value for the selected traded share class.')
-    with st.expander('Scenario assumptions, projected cash flows and sensitivity', expanded=False):
-        _evidence(st, {key: result.get(key) for key in ('assumptions', 'projected_fcfs', 'discounted_fcfs', 'sensitivity', 'gaps', 'input_identity')})
+    render_calculation(st, result)
+    with st.expander('Calculation details and input references', expanded=False):
+        _evidence(st, {key: result.get(key) for key in ('assumptions', 'projected_fcfs', 'discounted_fcfs', 'sensitivity', 'reverse_dcf', 'gaps', 'input_identity')})
 
 
 def _scenario(st, context, prefix):
@@ -195,6 +197,13 @@ def _scenario(st, context, prefix):
         st.caption('Results use the last calculated assumptions. Recalculate after editing the controls.')
         st.caption(f"Revenue basis: {base['period_start']} to {base['period_end']} · {base['currency']}" if base.get('status') == 'available'
             else 'Revenue basis unavailable: ' + _label(base.get('reason')))
+        if base.get('status') == 'available' and base.get('source_refs') and isinstance(base['source_refs'][0], Mapping):
+            from src.online_peer_valuation_ui import _link
+            filing = base['source_refs'][0]
+            link = _link(filing.get('source_ref'), 'Reported revenue')
+            st.markdown(f"{link} · {escape(base['currency'])} {base['revenue']:,.2f} · "
+                        f"filed {escape(str(filing.get('filed') or 'unavailable'))} · {escape(str(filing.get('accession') or ''))}",
+                        unsafe_allow_html=True)
         parameters = {}
         controls = (
             ('revenue_growth', 'Revenue growth assumption (%)', -50., 40., 8.),
@@ -210,6 +219,14 @@ def _scenario(st, context, prefix):
         year_key = prefix + ':input:forecast_years'
         parameters['forecast_years'] = st.number_input('Forecast years', min_value=1, max_value=10,
             step=1, key=year_key, **({} if year_key in st.session_state else {'value':5}))
+        assumed_ev = None
+        if base.get('status') == 'available':
+            assumed_ev = st.number_input(
+                f"Reverse DCF · assumed enterprise value ({base['currency']})", value=None,
+                min_value=0., step=1e6, placeholder='Optional',
+                key=prefix + ':input:enterprise_value:' + context['source_revision'],
+                help='Enter a positive amount in full currency units to solve for the required FCFF margin. '
+                     'Use enterprise value, which is distinct from equity value and share price.')
         debt = shares = basis = None
         if st.checkbox('Add explicit capital structure assumptions', key=prefix + ':input:capital'):
             debt = st.number_input('Assumed net debt (source currency; negative means net cash)',
@@ -221,15 +238,19 @@ def _scenario(st, context, prefix):
         if st.button('Calculate hypothetical enterprise value', key=prefix + ':run'):
             st.session_state[prefix + ':result'] = run_online_scenario(
                 context, parameters, assumed_net_debt=debt, assumed_shares=shares,
-                capital_structure_basis=basis,
+                capital_structure_basis=basis, assumed_enterprise_value=assumed_ev,
             )
             st.rerun()
         result = st.session_state.get(prefix + ':result')
         if isinstance(result, Mapping):
-            if result.get('source_revision') != context.get('source_revision'):
+            if not same_source(context, result):
                 st.warning('Online inputs changed. Rerun the scenario using the new source evidence; your draft assumptions are retained.')
             else:
                 _scenario_result(st, result)
+                if result.get('status') == 'calculated':
+                    draft = dict(parameters, assumed_net_debt=debt, assumed_shares=shares,
+                                 capital_structure_basis=basis, assumed_enterprise_value=assumed_ev)
+                    render_cases(st, prefix, context, result, draft)
         elif base.get('reason'):
             st.info('Scenario base gap: ' + _label(base['reason']))
     peers = context.get('peer_read_through') or {}

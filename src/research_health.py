@@ -593,7 +593,7 @@ def build_correlation_risk(
         )
 
     pivot = normalized.loc[normalized["ticker"].isin(target_tickers)].pivot(index="date", columns="ticker", values="close").sort_index()
-    returns = pivot.pct_change().dropna(how="all")
+    returns = pivot.pct_change(fill_method=None).dropna(how="all")
     return_counts = returns.count()
     non_flat_return_tickers = {
         ticker

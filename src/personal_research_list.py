@@ -23,10 +23,12 @@ from src.online_research_context_store import (
     find_saved_filing_pair, list_research_context_scopes, list_research_contexts, load_research_context,
 )
 from src.providers.sec_submissions import sec_filing_index_url
-from src.research_thesis_journal import derive_journal_state
+from src.research_thesis_journal import JournalState, derive_journal_state
 from src.sec_association_receipt import _json_object
 from src.sec_research_review import FIELDS, _ticker, compare_reviews, list_reviews
-from src.sec_review_disposition import SUPPORTED_DISPOSITION_COMPANIES, list_open_dispositions, resolve_pair
+from src.sec_review_disposition import (
+    SUPPORTED_DISPOSITION_COMPANIES, list_open_dispositions, resolve_pair, valid_disposition_scope,
+)
 from src.workspace_authorization import protected_workspace_mode
 
 
@@ -108,12 +110,22 @@ class FilingFollowUps:
     note_status: str = "empty"
     journal_due: str = ""
     journal_overdue: bool = False
+    journal: JournalState | None = field(default=None, repr=False)
+    catalysts: tuple = field(default=(), repr=False)
+    outcomes: tuple = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
 class SavedFilingInventory:
     inventory: dict | None = None
     unavailable: bool = False
+
+
+@dataclass(frozen=True)
+class SavedValuation:
+    label: str
+    saved_on: str
+    query: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -125,6 +137,7 @@ class FilingInboxRow:
     workbench_query: dict[str, str] | None = None
     comparison: FilingComparison | None = None
     saved_inventory: SavedFilingInventory = field(default_factory=SavedFilingInventory, compare=False, repr=False)
+    valuation: SavedValuation | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +166,10 @@ class FilingReviewItem:
     open_question_count: int
     latest_question: OpenFilingQuestion | None
     updates: FilingUpdates
+    journal_due: str = ""
+    journal_overdue: bool = False
+    journal_query: dict[str, str] | None = None
+    journal_reason: str = ""
 
 
 def personal_research_list_enabled(profile_key):
@@ -239,8 +256,16 @@ def _publish_list(directory, profile_key, rows):
     raw = _json(dict(data, sha256=sha256(_json(data)).hexdigest())) + b"\n"
     if len(raw) > _MAX_LIST_BYTES:
         raise ValueError("Personal research list file is too large")
+    _publish_private_file(directory, f"{profile_key}.json", raw)
+
+
+def _monitor_cache_name(profile_key):
+    return f"{profile_key}.monitor.json.gz"
+
+
+def _publish_private_file(directory, destination, raw):
+    """Atomically publish a list or its derived Monitor cache under the same lock."""
     pending = f".research-list-{uuid4().hex}.tmp"
-    destination = f"{profile_key}.json"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     descriptor = os.open(pending, flags, 0o600, dir_fd=directory)
     try:
@@ -256,6 +281,18 @@ def _publish_list(directory, profile_key, rows):
             os.unlink(pending, dir_fd=directory)
         except FileNotFoundError:
             pass
+
+
+def _publish_membership(directory, profile_key, updated):
+    """Publish a changed list under its exclusive lock and invalidate prior checks."""
+    _publish_list(directory, profile_key, updated)
+    # Even an identical re-add is a new scope. Never restore an old issuer's check.
+    try:
+        os.unlink(_monitor_cache_name(profile_key), dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    else:
+        os.fsync(directory)
 
 
 def _change_list(profile_key, sec_cik, issuer=None, *, project_root):
@@ -278,7 +315,7 @@ def _change_list(profile_key, sec_cik, issuer=None, *, project_root):
             if matching is None:
                 return current
             updated = tuple(row for row in current if row.sec_cik != sec_cik)
-        _publish_list(directory, profile_key, updated)
+        _publish_membership(directory, profile_key, updated)
         return updated
 
 
@@ -549,7 +586,7 @@ def _saved_annual_row(profile_key, issuer, project_root):
             status = "later_saved_filing"
         else:
             status = "ordering_unverified"
-        if SUPPORTED_DISPOSITION_COMPANIES.get(issuer.ticker) == issuer.sec_cik:
+        if valid_disposition_scope(issuer.ticker, issuer.sec_cik):
             ids = (earlier["receipt_id"], later["receipt_id"])
             resolve_pair(saved, *ids, ticker=issuer.ticker)
             query = _workbench_query(issuer, review_ids=ids)
@@ -571,8 +608,24 @@ def _historical_pair_link(issuer, snapshots):
     return FilingInboxRow(issuer, "historical_pair", workbench_query=_workbench_query(issuer, after, before))
 
 
+def _saved_valuation(issuer, latest):
+    """Offer the exact historical route without evaluating a multiple on the watchlist."""
+    from src.online_research_tools import saved_scenario_inputs
+
+    context = latest["context"]
+    peer = context.get("peer_read_through")
+    if saved_scenario_inputs(context):
+        label = "Saved scenario"
+    elif isinstance(peer, dict) and peer.get("status") in {"research_comparison", "withheld"}:
+        label = "Peer comparison held" if peer["status"] == "withheld" else "Saved peer review"
+    else:
+        return None
+    return SavedValuation(label, latest["saved_at"][:10], _workbench_query(issuer, latest, section="valuation"))
+
+
 def _inbox_row(profile_key, issuer, project_root):
     historical = None
+    valuation = None
     try:
         snapshots = list_research_contexts(profile_key=profile_key, ticker=issuer.ticker,
             sec_cik=issuer.sec_cik, project_root=project_root, limit=_SAVED_SNAPSHOT_LIMIT)
@@ -583,19 +636,21 @@ def _inbox_row(profile_key, issuer, project_root):
         if snapshot is None and index is not None and index > 0:
             # Never skip a newer verified inventory in search of a more complete pair.
             historical = _historical_pair_link(issuer, snapshots[index:])
+        if snapshots:
+            valuation = _saved_valuation(issuer, snapshots[0])
     except (OSError, ValueError, TypeError):
         snapshot = FilingInboxRow(issuer, "unavailable")
         baseline = SavedFilingInventory(unavailable=True)
     if snapshot is not None and snapshot.comparison is not None and snapshot.comparison.has_figures:
-        return replace(snapshot, saved_inventory=baseline)
+        return replace(snapshot, saved_inventory=baseline, valuation=valuation)
     try:
         annual = _saved_annual_row(profile_key, issuer, project_root)
     except (OSError, ValueError, TypeError):
         annual = FilingInboxRow(issuer, "unavailable")
     if annual is not None and annual.comparison is not None and annual.comparison.has_figures:
-        return replace(annual, saved_inventory=baseline)
+        return replace(annual, saved_inventory=baseline, valuation=valuation)
     row = snapshot or annual or historical or FilingInboxRow(issuer, "no_saved_filing")
-    return replace(row, saved_inventory=baseline)
+    return replace(row, saved_inventory=baseline, valuation=valuation)
 
 
 def load_filing_follow_ups(profile_key, issuer, *, project_root):
@@ -603,7 +658,7 @@ def load_filing_follow_ups(profile_key, issuer, *, project_root):
     _require_local(profile_key)
     questions = ()
     question_status = "unsupported"
-    if SUPPORTED_DISPOSITION_COMPANIES.get(issuer.ticker) == issuer.sec_cik:
+    if valid_disposition_scope(issuer.ticker, issuer.sec_cik):
         try:
             matches, has_gaps = list_open_dispositions(project_root, profile_key, ticker=issuer.ticker,
                                                        sec_cik=issuer.sec_cik)
@@ -624,7 +679,7 @@ def load_filing_follow_ups(profile_key, issuer, *, project_root):
     except (OSError, ValueError):
         return FilingFollowUps(questions, question_status, "unavailable")
     return FilingFollowUps(questions, question_status, "available" if notes.record_count else "empty",
-                           journal.review_due_date, journal.overdue)
+                           journal.review_due_date, journal.overdue, journal, notes.catalysts, notes.outcomes)
 
 
 def check_saved_filing_inbox(profile_key, *, project_root):
@@ -648,10 +703,17 @@ def filing_review_item(issuer, evidence, follow_ups, *, updates=FilingUpdates())
     has_evidence = bool(new_filing or changed or held or hold_status)
     questions = follow_ups.open_questions
     newer_sec_filing = updates.periodic
-    if not has_evidence and not questions and newer_sec_filing is None and not updates.current_reports:
+    journal = follow_ups.journal
+    due = follow_ups.journal_due
+    due_now = bool(due and (follow_ups.journal_overdue or (journal and due == journal.as_of[:10])))
+    journal_reason = journal.review_prompt if journal else ""
+    if not any((has_evidence, questions, newer_sec_filing, updates.current_reports, due_now, journal_reason)):
         return None
     if (new_filing and newer_sec_filing and new_filing.accession == newer_sec_filing.accession):
         new_filing = None
     return FilingReviewItem(issuer, new_filing, changed, held, hold_status,
                             evidence.workbench_query if has_evidence else None,
-                            len(questions), questions[0] if questions else None, updates)
+                            len(questions), questions[0] if questions else None, updates,
+                            journal_due=due if due_now else "", journal_overdue=follow_ups.journal_overdue,
+                            journal_query=_workbench_query(issuer) if due_now or journal_reason else None,
+                            journal_reason=journal_reason)

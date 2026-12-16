@@ -16,6 +16,8 @@ from src.accessibility_bridge import (
 )
 from src.research_record_authoring import (
     AuthoringPaths,
+    JOURNAL_KINDS,
+    THESIS_FOLLOW_UPS,
     AuthoringPreview,
     authoring_draft_digest,
     build_authoring_draft,
@@ -30,7 +32,7 @@ from src.research_state_accessibility import (
     research_state_message_html,
     research_state_transition_key,
 )
-from src.research_thesis_journal import JournalEntry, load_journal_entries
+from src.research_thesis_journal import JournalEntry, THESIS_DISPOSITIONS, load_journal_entries
 
 
 FIELD_CONTRACTS = {
@@ -79,6 +81,13 @@ FIELD_CONTRACTS = {
         "source_published_at",
         "learning",
     ),
+    "review": ("thesis_id", "review_disposition", "summary", "reviewer", "confidence",
+               "review_due_date", "source", "source_ref"),
+    "counter_thesis": ("thesis_id", "summary", "reviewer"),
+    "assumption": ("thesis_id", "summary", "reviewer", "annual_metric",
+                   "annual_period_end", "annual_test", "annual_usd"),
+    "risk": ("thesis_id", "summary", "reviewer", "source", "source_ref", "source_published_at"),
+    "invalidation": ("thesis_id", "summary", "reviewer", "source", "source_ref", "source_published_at"),
 }
 
 SELECT_OPTIONS = {
@@ -217,6 +226,23 @@ def _render_field(
         profile_key, ticker, f"field:{kind}:{name}", identity_scope=identity_scope
     )
     label = _field_label(name)
+    if name == "annual_metric":
+        from src.sec_research_review import FIELDS
+        from src.sec_research_review_ui import LABELS
+        return st_api.selectbox("Optional SEC annual check", ("", *FIELDS), key=key,
+                                format_func=lambda field: LABELS[field] if field else "Note only")
+    if name == "annual_test":
+        from src.thesis_annual_assumptions import DIRECTIONS
+        return st_api.selectbox("Comparison", tuple(DIRECTIONS), key=key, format_func=DIRECTIONS.get)
+    if name == "annual_period_end":
+        return st_api.text_input("Fiscal year end (YYYY-MM-DD)", key=key)
+    if name == "annual_usd":
+        return st_api.text_input("Threshold in USD (full dollars)", key=key)
+    if name == "review_disposition":
+        return st_api.selectbox("Thesis disposition", tuple(THESIS_DISPOSITIONS), index=None,
+                                format_func=THESIS_DISPOSITIONS.get, key=key)
+    if name == "thesis_id" and kind in THESIS_FOLLOW_UPS:
+        return active_thesis.thesis_id
     if name == "thesis_id" and kind == "thesis" and active_thesis is not None:
         return st_api.text_input(
             label,
@@ -318,7 +344,7 @@ def _show_reloaded_save_receipt(
     record_kind = str(receipt.get("record_kind") or "").strip().lower()
     record_id = str(receipt.get("record_id") or "").strip()
     try:
-        if record_kind in {"thesis", "evidence"}:
+        if record_kind in JOURNAL_KINDS:
             record_reloaded = any(
                 entry.entry_id == record_id
                 and entry.profile_key == profile_key
@@ -372,6 +398,27 @@ def _show_reloaded_save_receipt(
     )
 
 
+def _selected_pair_source(st_api, profile_key, ticker, identity_scope, session_key):
+    """Offer only the exact annual pair displayed for this saved issuer on this rerun."""
+    token = st_api.query_params.get("sec_pair")
+    if not token or not identity_scope or st_api.query_params.get("online") == "1":
+        return {}
+    from src.sec_research_review_ui import _pinned_pair
+    from src.sec_research_review import compare_reviews
+    try:
+        before, after = _pinned_pair(profile_key, ticker, token, expected_cik=identity_scope)
+        if any(g["reason"] == "rights_policy_changed" for g in compare_reviews(before, after)["gaps"]):
+            return {}
+    except (OSError, ValueError):
+        return {}
+    if not st_api.checkbox("Cite the two selected SEC observations", key=session_key("cite:" + token)):
+        return {}
+    source = f"SEC Companyfacts · {before['accession']} → {after['accession']}"
+    st_api.text(source)
+    st_api.caption("This preserves the exact evidence IDs. Any reporting gaps still apply.")
+    return {"source": source, "source_ref": "sec-pair:" + token}
+
+
 def render_research_record_authoring(
     *,
     st_api: Any,
@@ -406,12 +453,12 @@ def render_research_record_authoring(
         kind = st_api.selectbox(
             "Record type",
             tuple(FIELD_CONTRACTS),
-            format_func=str.title,
+            format_func=lambda value: value.replace("_", " ").title(),
             key=session_key("kind"),
         )
         thesis_options: tuple[tuple[str, str], ...] = ()
         active_thesis: JournalEntry | None = None
-        if kind in {"thesis", "evidence", "outcome"}:
+        if kind in JOURNAL_KINDS or kind == "outcome":
             try:
                 scoped_theses = _scoped_theses(paths, profile_key, symbol)
                 thesis_options = tuple(
@@ -422,7 +469,7 @@ def render_research_record_authoring(
                 st_api.error(f"Thesis references could not be loaded; no record can be saved: {exc}")
                 render_authoring_error_binding(None)
                 return
-        if kind in {"evidence", "outcome"} and not thesis_options:
+        if kind not in {"thesis", "catalyst"} and not thesis_options:
             st_api.warning(
                 "This record type requires an existing thesis in this locked profile and ticker. "
                 "Add and confirm a thesis first."
@@ -441,7 +488,19 @@ def render_research_record_authoring(
             )
 
         fields: dict[str, str] = {}
+        if kind in THESIS_FOLLOW_UPS:
+            st_api.caption("Active thesis · " + active_thesis.recorded_at)
+            st_api.text(active_thesis.summary)
+        if kind == "review":
+            st_api.caption("Explain your conclusion in Summary. Cite a source for Supported or Challenged. "
+                           "Confidence is optional (0 to 1). Enter the next review date as YYYY-MM-DD "
+                           "or leave it blank to clear the previous reminder.")
+            fields.update(_selected_pair_source(st_api, profile_key, symbol, identity_scope, session_key))
         for name in authoring_field_contract(kind):
+            if name in fields:
+                continue
+            if name in {"annual_period_end", "annual_test", "annual_usd"} and not fields.get("annual_metric"):
+                continue
             fields[name] = _render_field(
                 st_api,
                 name=name,

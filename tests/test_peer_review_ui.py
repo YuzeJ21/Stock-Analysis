@@ -149,6 +149,10 @@ def test_changed_peer_review_shows_earlier_source_and_changed_valuation_choice(l
     app = _render(local_review, focus="AAA")
     comparison = next(item.value for item in app.dataframe if "Needs review" in item.value)
     assert "older source date" in comparison["Needs review"].iloc[0]
+    assert comparison["Change"].tolist() == ["Held"]
+    assert "source date" in comparison["Changed fields"].iloc[0]
+    assert "valuation use" in comparison["Changed fields"].iloc[0]
+    assert "older source date" in comparison["Import hold"].iloc[0]
     assert comparison["Staged valuation use"].tolist() == ["no"]
     assert comparison["Saved valuation use"].tolist() == ["yes"]
     assert not app.button and not app.text_input
@@ -161,3 +165,21 @@ def test_staged_changes_never_appear_in_other_workspaces(local_review, monkeypat
     monkeypatch.setenv("STOCK_RESEARCH_ACCESS_MODE", mode)
     app = _render(local_review, focus="BBB")
     assert not app.selectbox and not app.dataframe and not app.expander
+
+def test_staged_peers_show_unchanged_count_and_exclusion_reasons(local_review):
+    data = local_review / "data/local"
+    (data / "reports/ticker_readiness_report.csv").write_text("ticker\nAAA\nBBB\nCCC\nDDD\n")
+    (data / "imports/peers.csv").write_text(
+        "ticker,peer_ticker,source,candidate_state\n"
+        "AAA,BBB,https://example.test/b,\n"
+        "AAA,AAA,test,\n"
+        "AAA,CCC,test,<candidate>\n"
+        "AAA,OTHER,test,\n"
+    )
+    app = _render(local_review)
+    captions = " ".join(x.value for x in app.caption)
+    assert "1 unchanged" in captions
+    assert "1 self comparison" in captions
+    assert "1 candidate relationship" in captions
+    assert "1 unverified company" in captions
+    assert all(item.label != "Company with staged changes" for item in app.selectbox)

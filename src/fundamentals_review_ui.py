@@ -10,7 +10,10 @@ import pandas as pd
 
 from src.dashboard_navigation import RESEARCH_MODE
 from src.paths import resolve_data_profile
-from src.providers.local_importer import _validate_staged_dataset, preview_import_merge
+from src.providers.local_importer import (
+    DUPLICATE_HEADERS, MALFORMED_CSV, SAVED_DATE_ERROR, InvalidImportCSV,
+    _read_import_csv, _validate_staged_dataset, preview_import_merge,
+)
 from src.workspace_authorization import MODE_ENV, protected_workspace_mode
 
 
@@ -40,7 +43,10 @@ def _version(path: Path) -> tuple[int, ...] | None:
 
 
 def _saved_readiness(path: Path) -> dict[str, str]:
-    report = pd.read_csv(path, dtype=str, keep_default_na=False, usecols=["ticker", "fundamentals_ready"])
+    try:
+        report = _read_import_csv(path)
+    except InvalidImportCSV as exc:
+        raise _ReviewUnavailable(str(exc)) from exc
     symbols = report["ticker"].str.strip().str.upper()
     labels = report["fundamentals_ready"].str.strip().str.lower().map({"true": "Ready", "false": "Incomplete"})
     if report.empty or symbols.duplicated().any() or symbols.eq("").any() or labels.isna().any():
@@ -61,6 +67,8 @@ def _missing_inputs(row: dict) -> str:
 
 
 def _reason(code: str) -> str:
+    if code == "conflicting_free_cash_flow":
+        return "free_cash_flow and fcf would disagree"
     return (
         code.replace("sec_filed_date", "filing date").replace("sec_cik", "SEC CIK")
         .replace("sec_accession", "SEC accession").replace("sec_form", "SEC form").replace("_", " ")
@@ -83,8 +91,11 @@ def review_staged_fundamentals(data_dir: Path, *, focus: str = "") -> Fundamenta
         raise _ReviewUnavailable("The staged fundamentals could not be checked. Review the file and try again.")
     item = result["preview"][0]
     if item["status"] == "invalid" and not item["holds"]:
+        for message in (DUPLICATE_HEADERS, MALFORMED_CSV, SAVED_DATE_ERROR):
+            if message in item["warnings"]:
+                raise _ReviewUnavailable(message)
         raise _ReviewUnavailable("Check the saved and staged fundamentals for missing or duplicate ticker keys.")
-    _, frame = _validate_staged_dataset("fundamentals", staged, None)
+    _, frame = _validate_staged_dataset("fundamentals", staged, None, private=True)
     saved_dates = {}
     if before[2] is not None and item["updated_rows"]:
         _, original = _validate_staged_dataset("fundamentals", paths[2], None)
@@ -155,7 +166,7 @@ def render_fundamentals_review(st, root: Path, *, focus: str, workspace_mode: st
         )
         if review.held:
             st.warning(
-                "The full import is blocked. Check older dates and missing source details. Mixed evidence means "
+                "The full import is blocked. Check for invalid or older dates and missing source details. Mixed evidence means "
                 "a different source or filing would inherit the listed fields from the saved record."
             )
         if review.details.empty:

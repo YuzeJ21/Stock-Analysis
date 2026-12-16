@@ -1,6 +1,6 @@
 """Read-only daily price comparisons in the owner's local Data Health view."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ from src.observation_recency import tracked_price_symbols
 from src.paths import resolve_data_profile
 from src.price_export_review import MAX_EXPORT_BYTES, PriceExportReview, review_price_export
 from src.saved_price_quality import check_saved_price_bars
+from src.saved_return_comparison import INTERVALS, MAX_SYMBOLS, MIN_MATCHES, compare_saved_returns
 from src.workspace_authorization import MODE_ENV, protected_workspace_mode
 
 
@@ -18,10 +19,16 @@ def render_price_export_review(st, root: Path, *, workspace_mode: str, focus: st
     if workspace_mode != RESEARCH_MODE or os.getenv(MODE_ENV) != "local" or protected_workspace_mode():
         return
     profile = resolve_data_profile(project_root=root)
-    if profile.name != "local":
+    if profile.name != "local" or profile.data_dir != root.resolve() / "data/local":
         return
     profile_id = sha256(os.fsencode(profile.data_dir)).hexdigest()
-    _render_chooser(st, profile.data_dir, profile_id, focus, expanded)
+    roster = profile.data_dir / "reports/ticker_readiness_report.csv"
+    symbols = tracked_price_symbols(roster) if roster.resolve() == roster else ()
+    choices = [s for s in symbols if re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,19}", s)]
+    if choices:
+        _render_chooser(st, profile.data_dir, profile_id, focus, expanded, choices)
+    if len(choices) >= 2:
+        _render_return_comparison(st, profile.data_dir, profile_id, focus, choices)
     with st.expander("Check saved daily prices"):
         st.caption("Check daily price ranges, adjusted closes and volume on this Mac. No files will change.")
         if not st.button("Check saved prices", key=f"price-check-{profile_id}"):
@@ -47,12 +54,60 @@ def render_price_export_review(st, root: Path, *, workspace_mode: str, focus: st
             st.caption(f"{passed} passed the daily value checks. Check price age separately.")
 
 
-def _render_chooser(st, data_dir: Path, profile_id: str, focus: str, expanded: bool) -> None:
-    symbols = tracked_price_symbols(data_dir / "reports/ticker_readiness_report.csv")
-    choices = [symbol for symbol in symbols if re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,19}", symbol)]
-    if not choices:
-        return
+def _render_return_comparison(st, data_dir: Path, profile_id: str, focus: str, choices: list[str]) -> None:
+    with st.expander("Compare saved returns"):
+        st.caption(
+            f"Choose 2 to {MAX_SYMBOLS} symbols to see how their adjusted prices moved together. "
+            "Prices come from the local prices.csv file."
+        )
+        selected = st.multiselect(
+            "Symbols to compare", choices, default=[focus] if focus in choices else [],
+            max_selections=MAX_SYMBOLS, key=f"return-symbols-{profile_id}-{focus}",
+        )
+        if len(selected) < 2:
+            return
+        yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
+        through = st.date_input(
+            "Include saved dates through", value=yesterday, max_value=yesterday, key=f"return-end-{profile_id}",
+        )
+        request = f"{profile_id}-{'_'.join(selected)}-{through}"
+        if not st.button("Compare returns", key=f"return-compare-{request}"):
+            return
+        if through is None or through > yesterday or not set(selected).issubset(choices):
+            st.warning("Check the selected symbols and date.")
+            return
+        try:
+            with st.spinner("Matching saved return intervals…"):
+                result = compare_saved_returns(data_dir / "prices.csv", selected, through=through)
+        except ValueError as exc:
+            st.warning(str(exc))
+            return
+        dates = result.closes.index
+        st.caption(
+            f"Historical comparison · {dates[0]} to {dates[-1]} · {len(dates) - 1} intervals. "
+            "Adjustments may have been revised since then."
+        )
+        last = result.pairs["Last return"].dropna()
+        if not last.empty and last.max() < dates[-1]:
+            st.caption(f"The most recent matching return ended on {last.max()}. Later dates lack a complete pair.")
+        st.dataframe(
+            result.pairs, hide_index=True, width="stretch",
+            column_config={"Correlation": st.column_config.NumberColumn(format="%.3f")},
+        )
+        st.caption(
+            f"Pearson correlation uses at least {MIN_MATCHES} matching intervals from the last {INTERVALS} "
+            "across the selected symbols. Positive values indicate similar movement, negative values the opposite. "
+            "“Both fell” counts matching intervals when both returns were negative."
+        )
+        with st.expander("Inspect saved adjusted closes"):
+            st.caption(
+                "Each return is the adjusted close divided by the previous row’s adjusted close, minus one. "
+                "Missing, duplicate or invalid prices leave gaps. Only intervals with both endpoints for both symbols count."
+            )
+            st.dataframe(result.closes, width="stretch")
 
+
+def _render_chooser(st, data_dir: Path, profile_id: str, focus: str, expanded: bool, choices: list[str]) -> None:
     with st.expander("Preview a daily price CSV", expanded=expanded):
         st.caption("Compare one company with saved prices on this Mac. Nothing is staged or saved.")
         ticker = st.selectbox(

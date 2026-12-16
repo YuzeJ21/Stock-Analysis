@@ -60,6 +60,35 @@ def _prepare_tracked_search(session_state, ticker):
     session_state.pop(ONLINE_COMPANY_SESSION_KEY, None)
 
 
+def _start_filing_search(st, issuer, profile_key, project_root):
+    """Recheck membership on click. Only fill the form, never submit it."""
+    try:
+        if issuer not in load_research_list(profile_key, project_root=project_root):
+            st.info("Your research list changed. Choose a tracked company again.")
+            return
+    except (OSError, ValueError):
+        st.warning("Your research list could not be verified.")
+        return
+    _prepare_tracked_search(st.session_state, issuer.ticker)
+    st.query_params.from_dict(dict(mode="research", page="discover"))
+
+
+def _render_baseline_search(st, saved_rows, profile_key, project_root):
+    pending = [row.issuer for row in saved_rows if row.status == "no_saved_filing"]
+    if not pending:
+        return
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        if len(pending) > 1:
+            issuer = st.selectbox("Company without a saved filing", pending, format_func=_name,
+                                  key="baseline-company:" + profile_key)
+        else:
+            issuer = pending[0]
+        st.button(f"Find {issuer.ticker} in Discover", key="baseline-search:" + profile_key,
+                  on_click=_start_filing_search, args=(st, issuer, profile_key, project_root))
+    st.caption(f"Select Search company, confirm CIK {issuer.sec_cik}, then save a Workbench snapshot "
+               "with the filing to compare future changes.")
+
+
 def _render_tracked_research(st, issuer, access):
     with st.container(border=True):
         summary, actions = st.columns((3, 2), gap="small")
@@ -147,6 +176,8 @@ def render_personal_research_list(st, profile_key, *, project_root):
             st.warning("Your research list could not be read.")
             return
 
+        from src.personal_setup import render_personal_setup
+        render_personal_setup(st, profile_key, project_root=project_root, tracked=tracked)
         if tracked:
             has_search_handoff = False
             for issuer in tracked:
@@ -157,6 +188,8 @@ def render_personal_research_list(st, profile_key, *, project_root):
                 st.caption("After filling the search, select Search company above and confirm the result matches the tracked CIK.")
         else:
             st.caption("Your research list is empty.")
+            st.caption("Search by company or ticker above, confirm the SEC identity and select Track company. "
+                       "Save your first Workbench observation to compare the next filing in Monitor.")
 
         if len(tracked) < MAX_TRACKED_ISSUERS:
             try:
@@ -302,6 +335,11 @@ def _render_review_queue(st, rows, *, newer_filings):
             summary, actions = st.columns((3, 2), gap="small")
             with summary:
                 st.text(_name(item.issuer), width="stretch")
+                if item.journal_reason:
+                    st.caption(item.journal_reason)
+                if item.journal_due:
+                    status = "Journal review overdue" if item.journal_overdue else "Journal review due today"
+                    st.caption(f"{status} · {item.journal_due}")
                 if item.updates.periodic:
                     filing = item.updates.periodic
                     st.caption(f"Newer SEC filing · {filing.form} filed {filing.filed} · Observed {filing.observed_at}")
@@ -321,6 +359,9 @@ def _render_review_queue(st, rows, *, newer_filings):
                     label = "open filing question" if item.open_question_count == 1 else "open filing questions"
                     st.caption(f"{item.open_question_count} {label}")
             with actions:
+                if item.journal_query:
+                    st.button(f"Review {item.issuer.ticker} journal", key="filing-review-journal:" + item.issuer.sec_cik,
+                              on_click=st.query_params.from_dict, args=(item.journal_query,))
                 if item.updates.periodic:
                     st.link_button(f"Open {item.issuer.ticker} SEC filing", item.updates.periodic.source_url)
                 question_query = item.latest_question.workbench_query if item.latest_question else None
@@ -339,6 +380,7 @@ def render_filing_inbox(st, profile_key, *, project_root):
     if not personal_research_list_enabled(profile_key):
         return
     with st.container(key="personal-filing-inbox"):
+        brief = st.container()
         st.markdown("## Filing review queue")
         try:
             saved_rows = check_saved_filing_inbox(profile_key, project_root=project_root)
@@ -349,6 +391,8 @@ def render_filing_inbox(st, profile_key, *, project_root):
         if not saved_rows:
             clear_latest_sec_filing_check(st.session_state, profile_key)
             st.caption("Track a company under Saved research below, or find one in Discover.")
+            st.caption("Save your first company observation in Workbench. Return here to check filings, "
+                       "compare changes and review your notes.")
             st.button("Open Discover", key="personal-filing-inbox-discover:" + profile_key,
                       on_click=st.query_params.from_dict, args=(dict(mode="research", page="discover"),))
             return
@@ -360,7 +404,13 @@ def render_filing_inbox(st, profile_key, *, project_root):
                                                        project_root=project_root, saved_inventories=saved_inventories)
         rows = [(row.issuer, row, load_filing_follow_ups(profile_key, row.issuer, project_root=project_root))
                 for row in saved_rows]
+        from src.monitor_brief_ui import render_brief
+        from src.personal_filing_check import latest_refresh_status
+        with brief:
+            render_brief(st, rows, newer_filings, latest_refresh_status(st.session_state, profile_key),
+                         profile_key=profile_key, project_root=project_root)
         with queue:
+            _render_baseline_search(st, saved_rows, profile_key, project_root)
             _render_review_queue(st, rows, newer_filings=newer_filings)
         with st.expander("Saved filing figures, sources, and questions", key="filing-inbox-evidence-details",
                          on_change="rerun") as details:

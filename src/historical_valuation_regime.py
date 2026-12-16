@@ -6,6 +6,7 @@ import csv
 import math
 from dataclasses import dataclass
 from datetime import date
+from itertools import groupby
 from pathlib import Path
 from statistics import median
 from typing import Iterable, Mapping
@@ -92,10 +93,18 @@ def _validate_observation(row: ValuationObservation, *, as_of: str) -> str | Non
         return "ticker, metric, and definition_id are required"
     if not row.source.strip() or not row.source_ref.strip():
         return "source and source_ref are required"
-    if not math.isfinite(row.numerator) or not math.isfinite(row.denominator):
+    try:
+        valid = all(type(n) in {int, float} and math.isfinite(n) for n in (row.numerator, row.denominator))
+    except OverflowError:
+        valid = False
+    if not valid:
         return "numerator and denominator must be finite"
     if row.denominator == 0:
         return "denominator cannot be zero"
+    if not math.isfinite(row.numerator / row.denominator):
+        return "multiple must be finite"
+    if row.metric.strip().lower() == "price_to_fcf_per_share" and (row.numerator <= 0 or row.denominator <= 0):
+        return "price and free cash flow per share must be positive for a P/FCF history"
     period_end = str(row.denominator_period_end or "").strip()
     try:
         if date.fromisoformat(period_end).isoformat() != period_end:
@@ -141,25 +150,46 @@ def build_valuation_regime(
             rejected.append(reason)
         else:
             accepted.append(row)
-    segments: dict[str, list[ValuationObservation]] = {}
-    for row in accepted:
-        segments.setdefault(row.definition_id, []).append(row)
-    if not segments:
+    # The most recent uninterrupted definition is the comparison basis. A
+    # second receipt of one close does not create a second observation.
+    def price_time(row):
+        return parse_utc_timestamp(row.numerator_as_of)
+
+    active: list[ValuationObservation] = []
+    receipts: list[ValuationObservation] = []
+    segments = 0
+    for _, group in groupby(sorted(accepted, key=price_time), key=price_time):
+        records = list(group)
+        signatures = {
+            (r.definition_id, r.numerator, r.denominator, r.denominator_period_end,
+             parse_utc_timestamp(r.denominator_available_at))
+            for r in records
+        }
+        if len(signatures) != 1:
+            rejected.extend(["conflicting observations at the same price timestamp"] * len(records))
+            active.clear()
+            receipts.clear()
+            continue
+        observation = min(records, key=lambda r: (parse_utc_timestamp(r.retrieved_at), r.source, r.source_ref))
+        if not active or active[-1].definition_id != observation.definition_id:
+            segments += 1
+            active.clear()
+            receipts.clear()
+        active.append(observation)
+        receipts.extend(records)
+        rejected.extend(["duplicate observation at the same price timestamp"] * (len(records) - 1))
+    if not active:
         return ValuationRegimePacket(
-            symbol, metric_name, "insufficient_history", "", 0, len(rejected), 0,
+            symbol, metric_name, "insufficient_history", "", 0, len(rejected), segments,
             None, None, None, None, None, "stale_or_unknown", tuple(rejected), (),
             0, (),
             "Historical valuation is withheld until aligned point-in-time observations exist; current denominators are never backfilled over old prices.",
         )
-    latest_definition = max(
-        segments,
-        key=lambda definition: max(parse_utc_timestamp(row.numerator_as_of) for row in segments[definition]),
-    )
-    active = sorted(segments[latest_definition], key=lambda row: parse_utc_timestamp(row.numerator_as_of))
+    latest_definition = active[-1].definition_id
     commercial_blockers: list[str] = []
     if commercial_mode:
         registry = rights_registry if rights_registry is not None else load_source_rights_registry()
-        for row in active:
+        for row in receipts:
             review = review_commercial_field_scope(
                 registry, row.source, ("valuation_history",)
             )
@@ -172,7 +202,7 @@ def build_valuation_regime(
     if commercial_blockers:
         return ValuationRegimePacket(
             symbol, metric_name, "commercial_evidence_blocked", latest_definition,
-            0, len(rejected), len(segments), None, None, None, None, None,
+            0, len(rejected), segments, None, None, None, None, None,
             "stale_or_unknown", tuple(rejected), (), len(commercial_blockers),
             tuple(commercial_blockers),
             "Historical valuation is withheld until every used row has approved exact-source rights and registered valuation_history scope.",
@@ -190,12 +220,12 @@ def build_valuation_regime(
         definition_id=latest_definition,
         observation_count=len(active),
         rejected_count=len(rejected),
-        segment_count=len(segments),
+        segment_count=segments,
         latest_multiple=round(latest, 6),
         minimum_multiple=round(min(multiples), 6),
         median_multiple=round(median(multiples), 6),
         maximum_multiple=round(max(multiples), 6),
-        percentile_rank=percentile,
+        percentile_rank=percentile if state == 'ready' else None,
         freshness_state="current" if age_days <= stale_after_days else "stale",
         rejected_reasons=tuple(rejected),
         source_refs=tuple(row.source_ref for row in active),
@@ -221,8 +251,10 @@ def valuation_regime_cards(packet: ValuationRegimePacket) -> list[dict[str, obje
     else:
         title = f"Historical {packet.metric.replace('_', ' ')} regime is reviewable"
         body = (
-            f"Latest {packet.latest_multiple:.2f}; observed range {packet.minimum_multiple:.2f} to {packet.maximum_multiple:.2f}; "
-            f"latest observation percentile {packet.percentile_rank:.0f}. {packet.boundary}"
+            f"Latest {packet.latest_multiple:.2f}× across {packet.observation_count} distinct observations. "
+            f"Median {packet.median_multiple:.2f}× with a range of {packet.minimum_multiple:.2f}× to "
+            f"{packet.maximum_multiple:.2f}×. Latest observation percentile {packet.percentile_rank:.0f}. "
+            f"{packet.boundary}"
         )
     return [{
         "kicker": "VALUATION HISTORY",

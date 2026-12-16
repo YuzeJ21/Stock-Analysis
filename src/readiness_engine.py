@@ -19,6 +19,7 @@ from src.company_analysis_scope import excludes_company_dcf_for_inputs as compan
 from src.loader import normalize_columns
 from src.paths import PROJECT_ROOT, resolve_data_dir, resolve_outputs_dir, resolve_project_root
 from src.peer_evidence_quality import assess_peer_evidence
+from src.providers.local_schemas import read_peer_csv
 from src.readiness_source_boundary import (
     ReadinessSourceBoundaryError,
     readiness_input_identity,
@@ -206,7 +207,7 @@ def _now() -> str:
 def _read_csv(path: Path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
-    frame = pd.read_csv(path)
+    frame = read_peer_csv(path) if path.name == "peers.csv" else pd.read_csv(path)
     frame.columns = normalize_columns(list(frame.columns))
     if "ticker" in frame.columns:
         frame["ticker"] = frame["ticker"].astype("string").str.upper().str.strip()
