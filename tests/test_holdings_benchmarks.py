@@ -1,0 +1,215 @@
+"""Private ETF comparisons use completed USD sessions and never contact a live provider."""
+
+from datetime import date, datetime, timezone
+import json
+from urllib.error import HTTPError
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from src import holdings_benchmarks as funds
+from src import online_company_prices as prices
+
+
+NOW = datetime(2026, 10, 30, 21, tzinfo=timezone.utc)
+SOURCE = "https://stockanalysis.com/etf/qqq/history/?p=daily"
+CSV = b"ticker,date,close\nQQQ,2026-10-28,100\nQQQ,2026-10-29,105.25\n"
+
+
+def _chart(symbol):
+    stamps = [int(NOW.replace(day=day, hour=13, minute=30).timestamp()) for day in (27, 28, 29, 30)]
+    end = int(NOW.replace(hour=20).timestamp())
+    code, exchange = ("PCX", "NYSEArca") if symbol == "SPY" else ("NGM", "NasdaqGM")
+    return dict(meta=dict(symbol=symbol, currency="USD", instrumentType="ETF", exchangeName=code,
+                         fullExchangeName=exchange, exchangeTimezoneName="America/New_York",
+                         currentTradingPeriod=dict(regular=dict(start=stamps[-1], end=end)),
+                         regularMarketTime=end, regularMarketPrice=13),
+                timestamp=stamps, indicators=dict(quote=[dict(open=[10] * 4, high=[15] * 4,
+                low=[9] * 4, close=[10, 11, 12, 13], volume=[100] * 4)]))
+
+
+def _response(chart, url):
+    return json.dumps(dict(chart=dict(result=[chart], error=None))).encode(), url
+
+
+@pytest.fixture
+def scope(tmp_path, monkeypatch):
+    monkeypatch.setattr(funds, "_now", lambda: NOW)
+    return dict(profile_key="local", project_root=tmp_path, today=NOW.date())
+
+
+def test_price_entry_points_keep_equities_and_funds_separate():
+    def fetch(url):
+        return _response(_chart("SPY"), url)
+
+    assert prices.fetch_online_company_prices("SPY", fetcher=fetch, observed_at=NOW)["status"] == "unavailable"
+    assert prices.fetch_benchmark_prices("SPY", fetcher=fetch, observed_at=NOW)["instrument_type"] == "ETF"
+    assert prices.fetch_benchmark_prices("OTHER", fetcher=lambda _: pytest.fail(), observed_at=NOW)["status"] == "unavailable"
+
+
+def test_limited_history_preserves_split_and_session_proof_on_reopen(scope, tmp_path):
+    def fetch(url):
+        ticker = "SPY" if "SPY" in url else "QQQ"
+        row = _chart(ticker)
+        if ticker == "SPY":
+            row["events"] = dict(splits={"1": dict(date=row["timestamp"][2], numerator=2, denominator=1)})
+        else:
+            row["meta"]["regularMarketPrice"] = 12
+        return _response(row, url)
+
+    assert funds.load_benchmarks(**scope) == {} and not list(tmp_path.iterdir())
+    assert funds.refresh_benchmarks(**scope, fetcher=fetch) == {}
+    result = funds.load_benchmarks(**scope)
+    assert result["SPY"] == (("2026-10-29", 12), ("2026-10-30", 13))
+    assert result["QQQ"][-1] == ("2026-10-29", 12)
+    assert not funds.load_benchmarks(**dict(scope, today=date(2026, 11, 7)))
+    assert not (tmp_path / "data").exists()
+    for cache in tmp_path.rglob("*.json"):
+        assert (cache.stat().st_mode & 0o777) == 0o600
+        assert b"indicators" not in cache.read_bytes()
+
+
+@pytest.mark.parametrize("change", ["symbol", "currency", "instrumentType", "exchangeName", "fullExchangeName",
+                                     "exchangeTimezoneName", "outage", "redirect"])
+def test_provider_failure_isolated_and_prior_success_keeps_original_date(scope, change):
+    assert not funds.refresh_benchmarks(**scope, fetcher=lambda url: _response(
+        _chart("SPY" if "SPY" in url else "QQQ"), url))
+    previous = funds.load_benchmarks(**scope)
+
+    def fetch(url):
+        if "SPY" in url:
+            if change == "outage":
+                raise OSError("private diagnostic")
+            if change == "redirect":
+                return _response(_chart("SPY"), "https://example.invalid")
+            row = _chart("SPY")
+            row["meta"][change] = "OTHER"
+        else:
+            row = _chart("QQQ")
+            row["indicators"]["quote"][0]["close"][1] = 10.5
+        return _response(row, url)
+
+    failures = funds.refresh_benchmarks(**scope, fetcher=fetch)
+    assert list(failures) == ["SPY"] and "private" not in failures["SPY"]
+    current = funds.load_benchmarks(**scope)
+    assert current["SPY"] == previous["SPY"]
+    assert current["QQQ"] != previous["QQQ"]
+
+
+@pytest.mark.parametrize("profile,mode", [("default", None), ("local", "commercial"), ("local", "hosted")])
+def test_profiles_and_permission_boundaries_block_reads_and_requests(scope, monkeypatch, profile, mode):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    scope["profile_key"] = profile
+    if mode == "commercial":
+        monkeypatch.setenv("COMMERCIAL_RESEARCH_MODE", "true")
+    if mode == "hosted":
+        monkeypatch.setenv("STOCK_RESEARCH_ACCESS_MODE", "workspace")
+    assert not funds.load_benchmarks(**scope)
+    with pytest.raises(ValueError):
+        funds.refresh_benchmarks(**scope, fetcher=lambda _: pytest.fail())
+    with pytest.raises(ValueError):
+        funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+
+
+def test_provider_rate_limit_defers_next_request_but_retains_import(scope):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    calls = []
+
+    def denied(url):
+        calls.append(url)
+        raise HTTPError(url, 429, "private detail", None, None)
+
+    failures = funds.refresh_benchmarks(**scope, fetcher=denied)
+    assert calls == [prices.price_source_url("SPY")]
+    assert "rate limiting" in failures["SPY"] and "Deferred" in failures["QQQ"]
+    assert "QQQ" in funds.load_benchmarks(**scope)
+
+
+def test_external_series_cannot_claim_a_same_day_price_before_the_close(scope, monkeypatch):
+    monkeypatch.setattr(funds, "_now", lambda: NOW.replace(hour=18))
+    with pytest.raises(ValueError):
+        funds.import_benchmark_csv("QQQ", CSV.replace(b"10-29", b"10-30"), source_url=SOURCE, **scope)
+
+
+def test_older_delivery_cannot_overwrite_a_current_same_source_series(scope):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    older = CSV.replace(b"10-28", b"10-27").replace(b"10-29", b"10-28")
+    with pytest.raises(ValueError):
+        funds.import_benchmark_csv("QQQ", older, source_url=SOURCE, **scope)
+    assert funds.load_benchmarks(**scope)["QQQ"][-1] == ("2026-10-29", 105.25)
+
+
+def test_external_close_history_keeps_distinct_provenance_and_cannot_override_newer_provider(scope, tmp_path):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    assert funds.load_benchmarks(**scope) == {"QQQ": (("2026-10-28", 100), ("2026-10-29", 105.25))}
+    cache, = tmp_path.rglob("*.json")
+    data = cache.read_text()
+    assert SOURCE in data and "2026-10-30" in data and "yahoo" not in data.lower()
+    funds.refresh_benchmarks(**scope, fetcher=lambda url: _response(_chart("QQQ"), url))
+    assert funds.load_benchmarks(**scope)["QQQ"][-1] == ("2026-10-30", 13)
+    assert cache.read_text() == data
+
+
+@pytest.mark.parametrize("bad", [b"ticker,date,close\n", CSV.replace(b"QQQ", b"SPY", 1),
+    CSV.replace(b"10-28", b"10-29"), CSV.replace(b"10-29", b"11-02"), CSV.replace(b"10-28", b"10-25"),
+    CSV.replace(b"105.25", b"nan"), CSV.replace(b"100", b"0"), CSV.replace(b"date", b"ticker")])
+def test_manual_prices_cannot_silently_change_symbol_or_invent_usable_closes(scope, bad):
+    with pytest.raises(ValueError):
+        funds.import_benchmark_csv("QQQ", bad, source_url=SOURCE, **scope)
+    assert not funds.load_benchmarks(**scope)
+
+
+def test_untrusted_source_or_corrupt_file_is_withheld(scope, tmp_path):
+    with pytest.raises(ValueError):
+        funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE.replace("qqq", "spy"), **scope)
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    cache, = tmp_path.rglob("*.json")
+    cache.write_bytes(cache.read_bytes().replace(b"105.25", b"105.75"))
+    assert not funds.load_benchmarks(**scope)
+    cache.unlink()
+    other = tmp_path / "unchanged"
+    other.write_bytes(b"link")
+    cache.symlink_to(other)
+    with pytest.raises((ValueError, OSError)):
+        funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    assert other.read_bytes() == b"link" and cache.is_symlink()
+
+
+def _view():
+    import streamlit as st
+    from src.holdings_benchmarks import render_benchmarks
+
+    st.session_state["result"] = render_benchmarks(st, **st.session_state["scope"])
+
+
+def test_only_an_explicit_refresh_calls_provider(scope, monkeypatch):
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return _response(_chart("SPY" if "SPY" in url else "QQQ"), url)
+
+    monkeypatch.setattr(prices, "_raw_fetch", fetch)
+    app = AppTest.from_function(_view)
+    app.session_state["scope"] = scope
+    app.run()
+    assert not app.exception and not calls
+    app.button(key="holdings-refresh-benchmarks").click().run()
+    assert not app.exception and len(calls) == 2
+    app.run()
+    assert set(app.session_state["result"]) == {"SPY", "QQQ"} and len(calls) == 2
+
+
+def test_external_import_requires_explicit_save_and_remains_labelled(scope, monkeypatch):
+    monkeypatch.setattr(prices, "_raw_fetch", lambda _: pytest.fail("Unexpected benchmark request"))
+    app = AppTest.from_function(_view)
+    app.session_state["scope"] = scope
+    app.run()
+    app.checkbox(key="benchmark-import").check().run()
+    app.selectbox(key="benchmark-import-ticker").select("QQQ").run()
+    app.file_uploader[0].set_value(("data.csv", CSV, "text/csv")).run()
+    assert not app.session_state["result"]
+    app.button(key="save-benchmark-import").click().run()
+    assert not app.exception and app.session_state["result"]["QQQ"][-1][1] == 105.25
+    app.checkbox(key="benchmark-import").uncheck().run()
+    assert any("External history import" in row.value and "unverified" in row.value for row in app.caption)

@@ -1,4 +1,4 @@
-"""Session-only Yahoo chart inspection for Personal Research, without data apply.
+"""Yahoo chart inspection for Personal Research, without canonical data apply.
 
 This exact endpoint is not registered for commercial distribution. It does not
 inherit the yfinance registry entry and never establishes a SEC issuer join.
@@ -80,6 +80,23 @@ def fetch_online_company_prices(
     fetcher: Callable[[str], tuple[bytes, str]] | None = None, workspace_mode: str = "research",
     history_range: str = '1y', include_verified_session_close: bool = False,
 ) -> dict[str, Any]:
+    return _fetch_daily_prices(ticker, observed_at=observed_at, fetcher=fetcher, workspace_mode=workspace_mode,
+                               history_range=history_range, include_verified_session_close=include_verified_session_close,
+                               instrument_type="EQUITY")
+
+
+def fetch_benchmark_prices(ticker: str, *, observed_at=None, fetcher=None) -> dict[str, Any]:
+    """Separate ETF scope. These observations cannot satisfy a company listing check."""
+    from src.workspace_authorization import protected_workspace_mode
+
+    if ticker not in ("SPY", "QQQ") or protected_workspace_mode():
+        return _held("", "unsupported_benchmark")
+    return _fetch_daily_prices(ticker, observed_at=observed_at, fetcher=fetcher, workspace_mode="research",
+                               history_range="1y", include_verified_session_close=True, instrument_type="ETF")
+
+
+def _fetch_daily_prices(ticker, *, observed_at, fetcher, workspace_mode, history_range,
+                        include_verified_session_close, instrument_type):
     ticker = ticker.strip().upper() if isinstance(ticker, str) else ""
     reason = _scope(workspace_mode)
     if reason:
@@ -112,8 +129,9 @@ def fetch_online_company_prices(
             return {**_held(ticker, "price_source_unavailable"), "transport_status": "resource_not_found"}
         if error is not None or not isinstance(results, list) or len(results) != 1:
             return _held(ticker, "price_source_unavailable")
-        result = results[0]; meta = result["meta"]
-        if meta.get("symbol") != symbol or meta.get("instrumentType") != "EQUITY":
+        result = results[0]
+        meta = result["meta"]
+        if meta.get("symbol") != symbol or meta.get("instrumentType") != instrument_type:
             return _held(ticker, "price_symbol_or_security_type_mismatch")
         if meta.get("currency") != "USD":
             return _held(ticker, "unsupported_price_currency")
@@ -134,7 +152,11 @@ def fetch_online_company_prices(
         q = quotes[0]
         if any(not isinstance(q.get(k), list) or len(q[k]) != len(timestamps) for k in ("open", "high", "low", "close", "volume")):
             return _held(ticker, "invalid_price_schema")
-        bars = []; dates = set(); missing = 0; excluded = 0; previous = None
+        bars = []
+        dates = set()
+        missing = 0
+        excluded = 0
+        previous = None
         for index, stamp in enumerate(timestamps):
             if type(stamp) is not int or previous is not None and stamp <= previous:
                 return _held(ticker, "duplicate_or_unordered_price_timestamp")
@@ -183,7 +205,7 @@ def fetch_online_company_prices(
     return {
         "status": "inspection_only", "ticker": ticker, "provider_symbol": symbol,
         "currency": "USD", "source_id": "yahoo_chart", "source_url": url,
-        "instrument_type": "EQUITY", "exchange_code": _metadata_text(meta.get("exchangeName")),
+        "instrument_type": instrument_type, "exchange_code": _metadata_text(meta.get("exchangeName")),
         "full_exchange_name": _metadata_text(meta.get("fullExchangeName")), "provider_name": _metadata_text(meta.get("longName")),
         "observed_at": observed.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "payload_sha256": hashlib.sha256(raw).hexdigest(), "exchange_timezone": meta["exchangeTimezoneName"],
