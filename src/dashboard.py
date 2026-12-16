@@ -31496,7 +31496,9 @@ def render_online_company_search(
             st.session_state[ONLINE_COMPANY_SESSION_KEY] = result
         if result is not None:
             available = saved_tickers() if callable(saved_tickers) else saved_tickers
-            destination = discover_results if discover_results is not None else st
+            # Discover reserves one placeholder below both columns. Keep all rows
+            # and their navigation controls together so the last button cannot replace them.
+            destination = discover_results.container() if discover_results is not None else st
             destination.markdown(online_company_results_html(result, saved_tickers=available), unsafe_allow_html=True)
             routes = online_company_result_routes(result)
             if routes:
@@ -38256,14 +38258,14 @@ def _render_monitor_review(
                     notices.append("Saved model inputs need a freshness check.")
                 if queue.has_observation_attention:
                     if profile_observation is None or profile_observation.state == "unavailable":
-                        notices.append("No usable saved price date is available.")
+                        notices.append("The price archive has no usable date.")
                     elif profile_observation.state == "partial":
-                        notices.append(profile_observation.message)
+                        notices.append(f"Price archive · {profile_observation.message}")
                     elif profile_observation.state == "stale_review_only" and profile_observation.through_date:
-                        notices.append(f"The latest saved price in this profile is from {profile_observation.through_date}. "
-                                       "Historical use only.")
+                        notices.append(f"The price archive ends on {profile_observation.through_date}. Historical use only.")
                     else:
-                        notices.append("Market observation dates need a freshness check.")
+                        notices.append("Check the dates in the price archive.")
+                    notices.append("Watchlist closes are checked separately.")
                 st.markdown("<p class='company-scope-note research-monitor-freshness'>" + html.escape(" ".join(notices))
                             + " <a href='?mode=research&amp;page=data-health'>Review data dates</a></p>",
                             unsafe_allow_html=True)

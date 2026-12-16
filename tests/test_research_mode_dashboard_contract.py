@@ -1860,10 +1860,10 @@ def test_monitor_return_context_renders_once_without_changing_monitor_scope(monk
 
 
 @pytest.mark.parametrize(("price_state", "through_date", "notice"), [
-    ("stale", "", "Market observation dates need a freshness check."),
-    ("unavailable", "", "No usable saved price date is available."),
+    ("stale", "", "Check the dates in the price archive."),
+    ("unavailable", "", "The price archive has no usable date."),
     ("partial", "2026-08-03", "1/2 tracked tickers have a close within 7 days. 1 older · 0 unavailable."),
-    ("stale_review_only", "2026-07-06", "The latest saved price in this profile is from 2026-07-06. Historical use only."),
+    ("stale_review_only", "2026-07-06", "The price archive ends on 2026-07-06. Historical use only."),
 ])
 def test_monitor_freshness_attention_shows_price_scope_without_counting_a_follow_up(
     monkeypatch, tmp_path, price_state, through_date, notice,
@@ -1963,6 +1963,8 @@ def test_monitor_freshness_attention_shows_price_scope_without_counting_a_follow
     notes = [value for value in rendered if "research-monitor-freshness" in value]
     assert len(notes) == 1
     assert notice in notes[0]
+    assert "Watchlist closes are checked separately." in notes[0]
+    assert "latest saved price in this profile" not in notes[0]
     assert notes[0].count(">Review data dates</a>") == 1
     assert "?mode=research&amp;page=data-health" in notes[0]
     assert "data-sr-region" not in notes[0]

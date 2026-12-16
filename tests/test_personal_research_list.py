@@ -34,6 +34,36 @@ def _inbox_app():
     render_filing_inbox(st, profile_key, project_root=root)
 
 
+def _discover_app():
+    import streamlit as st
+    from src.dashboard import render_online_company_search
+
+    with st.container(key="discover-lookup"):
+        search, _ = st.columns((1.7, 1), gap="large")
+        results = st.empty()
+        with search:
+            render_online_company_search(saved_tickers=tuple, discover_results=results)
+
+
+def test_discover_keeps_exact_match_and_identity_when_other_companies_follow():
+    app = AppTest.from_function(_discover_app, default_timeout=20)
+    matches = search_session(("FICT", "0000001234", False), ("FICTB", "0000001234", False),
+                             ("HELD", "0000002345", True), ("OTHER", "0000009999", False))
+    app.session_state[ONLINE_COMPANY_SESSION_KEY] = dict(matches[ONLINE_COMPANY_SESSION_KEY], query="FICT")
+    app.run()
+    assert not app.exception
+    actions = [button for button in app.button if button.label.startswith("Open ")]
+    assert [button.label for button in actions] == [
+        "Open FICT company evidence", "Open FICTB company evidence", "Open OTHER company evidence",
+    ]
+    markup = "\n".join(row.value for row in app.markdown)
+    assert "SEC CIK 0000001234" in markup and "SEC CIK 0000009999" in markup
+    assert "Ambiguous SEC association" in markup
+    actions[0].click().run()
+    assert not app.exception
+    assert app.query_params == dict(mode=["research"], page=["company-workbench"], ticker=["FICT"], online=["1"])
+
+
 def _launchpad_app():
     from pathlib import Path
     from types import SimpleNamespace
