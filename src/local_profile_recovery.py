@@ -177,6 +177,24 @@ def backup_local_profile(root: Path, destination: Path) -> tuple[int, str]:
         return copied
 
 
+def _verify_positions(root):
+    """Exercise Monitor's private readers without rendering financial records."""
+    from src.holdings_profile import load_position_profile
+    from src.personal_refresh_store import load_refresh
+    from src.personal_research_list import load_research_list
+
+    tracked = load_research_list("local", project_root=root)
+    profile = load_position_profile("local", tracked, project_root=root)
+    if not profile.history:
+        raise ValueError("No saved position history")
+    if profile.unmatched:
+        raise ValueError("Unmatched latest sheet")
+    # Even after a list edit, the cache can hold split and filing restrictions.
+    # Monitor accepts a missing cache but must be able to reopen an existing one.
+    load_refresh("local", tracked, project_root=root)
+    return len(profile.history)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check Local Research recovery or create a verified private copy.", allow_abbrev=False,
@@ -192,6 +210,9 @@ def main(argv: list[str] | None = None) -> int:
              "This does not check encryption or a separate physical disk.",
     )
     parser.add_argument("--verify-restore", action="store_true", help="Also verify restored ownership and permissions.")
+    parser.add_argument("--verify-positions", action="store_true",
+                        help="With --verify-restore, check position history and any saved Monitor evidence "
+                             "against the tracked list.")
     args = parser.parse_args(argv)
     expected = args.expected_sha256
     if args.backup_to is not None and (args.verify_restore or args.source_root is not None or expected is not None):
@@ -200,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--expected-sha256 must contain 64 hexadecimal characters")
     if args.verify_restore and expected is None:
         parser.error("--verify-restore requires --expected-sha256")
+    if args.verify_positions and not args.verify_restore:
+        parser.error("--verify-positions requires --verify-restore")
     if args.source_root is not None and expected is None:
         parser.error("--source-root requires --expected-sha256")
 
@@ -225,6 +248,17 @@ def main(argv: list[str] | None = None) -> int:
     if expected is not None and expected.lower() != checksum:
         print("The local profile does not match the recorded fingerprint.", file=sys.stderr)
         return 1
+    if args.verify_positions:
+        try:
+            versions = _verify_positions(args.root)
+            if fingerprint_local_profile(args.root, verify_permissions=True,
+                                         source_root=args.source_root) != (count, checksum):
+                raise ValueError("Profile changed during position check")
+        except (OSError, ValueError):
+            print("Position recovery could not be verified. Check the saved versions, current tracked list, "
+                  "Monitor history and private permissions on a stable copy.", file=sys.stderr)
+            return 1
+        print(f"Position history verified · {versions} saved versions · latest sheet matches the tracked list.")
     print(f"{count} files | SHA-256 {checksum}")
     if args.source_root is not None or args.backup_to is not None:
         print("Separate copy verified. Encryption and physical storage were not checked.")

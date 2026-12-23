@@ -1,0 +1,94 @@
+"""One explicit, private Monitor action for the tracked list and two comparison funds."""
+
+from hashlib import sha256
+
+from src.holdings_benchmarks import BENCHMARK_TICKERS, refresh_benchmarks
+from src.holdings_profile import positions_enabled
+from src.personal_filing_check import clear_latest_sec_filing_check, refresh_tracked
+from src.personal_refresh_store import RefreshConflict, load_refresh, save_refresh
+
+
+_RESULT = "portfolio-price-check-result"
+_RETRY = "portfolio-price-check-retry"
+
+
+def check_funds(tickers, *, profile_key, project_root, today, company_results=()):
+    """Honor a Yahoo interruption in this batch, including on the final company."""
+    if any(row.get("_price_provider_paused") for row in company_results):
+        return (f"{' and '.join(tickers)} · Deferred after the Yahoo interruption.",), tickers
+    try:
+        failures = refresh_benchmarks(profile_key=profile_key, project_root=project_root, today=today, tickers=tickers)
+    except (OSError, ValueError):
+        return (f"{' and '.join(tickers)} · Check failed.",), tickers
+    lines = tuple(f"{ticker} · " + failures.get(ticker, "Yahoo history saved.") for ticker in tickers)
+    return lines, tuple(ticker for ticker in tickers if ticker in failures)
+
+
+def _refresh(tracked, *, profile_key, project_root, today, user_agent):
+    if not positions_enabled(profile_key) or not tracked:
+        raise ValueError("Private Monitor required")
+    if not isinstance(user_agent, str) or not user_agent.strip() or not user_agent.isprintable():
+        raise ValueError("SEC request identification required")
+    scope = dict(profile_key=profile_key, project_root=project_root)
+    # load_refresh checks the complete persisted list, including order and issuer identity.
+    revision, previous = load_refresh(tracked=tracked, **scope)
+    if not revision:
+        raise RefreshConflict("Tracked list unavailable")
+    results = refresh_tracked(tracked, previous or (), **scope, user_agent=user_agent)
+    save_refresh(tracked=tracked, results=results, revision=revision, **scope)
+    lines = []
+    for row in results:
+        attempt = row["_history"][-1]
+        filing, price = (attempt[key].replace("_", " ") for key in ("filing_status", "price_status"))
+        close_date = row.get("price", {}).get("date")
+        suffix = f" · {close_date}" if close_date else ""
+        lines.append(f"{row['ticker']} · SEC {filing} · Yahoo {price}{suffix}")
+
+    funds, pending = check_funds(BENCHMARK_TICKERS, **scope, today=today, company_results=results)
+    if pending:
+        lines.append("Company results were saved.")
+    return (*lines, *funds), pending
+
+
+def render_price_refresh(st, tracked, *, profile_key, project_root, today):
+    """Update the earlier Monitor panels on a single rerun after an explicit check."""
+    from src.online_research_tools_ui import sec_request_identification
+
+    previous = st.session_state.pop(_RESULT, None)
+    retry = st.session_state.pop(_RETRY, None)
+    if not tracked or not positions_enabled(profile_key):
+        return
+    tracked = tuple(tracked)
+    key = "hp-refresh-" + sha256(repr((project_root, profile_key, tracked)).encode()).hexdigest()[:20]
+    if retry and retry[0] == key:
+        with st.spinner("Retrying benchmark prices…"):
+            previous = (key, *check_funds(retry[1], profile_key=profile_key, project_root=project_root, today=today))
+    if previous and previous[0] == key:
+        _, lines, pending = previous
+        for line in lines:
+            st.caption(line)
+        if pending:
+            st.button(f"Retry {' and '.join(pending)} only", key=key + "-retry-" + "-".join(pending),
+                      help="Request only these fund prices. Company checks and their history stay unchanged.",
+                      on_click=st.session_state.__setitem__, args=(_RETRY, (key, pending)))
+    st.caption(f"Check filings and closes for all {len(tracked)} tracked companies, including watchlist names, "
+               "plus SPY and QQQ. Share counts and costs stay on this Mac.")
+    if not st.button("Refresh tracked prices and benchmarks", key=key):
+        return
+    user_agent = sec_request_identification(st)
+    if not user_agent or not user_agent.strip() or not user_agent.isprintable():
+        st.warning("Enter SEC request identification in Latest filings and prices before refreshing.")
+        return
+    try:
+        with st.spinner("Checking tracked filings, closes and benchmarks…"):
+            lines, pending = _refresh(tracked, profile_key=profile_key, project_root=project_root,
+                                      today=today, user_agent=user_agent)
+    except RefreshConflict:
+        st.warning("Another check or list edit finished first. Reopen Monitor to see the latest results.")
+        return
+    except (OSError, ValueError):
+        st.warning("Could not verify or save the tracked checks. Check the private Monitor profile.")
+        return
+    clear_latest_sec_filing_check(st.session_state, profile_key)
+    st.session_state[_RESULT] = (key, lines, pending)
+    st.rerun()

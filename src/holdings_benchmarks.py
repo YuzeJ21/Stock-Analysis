@@ -24,6 +24,7 @@ _VENUES = {
     "SPY": {("PCX", "NYSEArca"), ("PCX", "NYSE Arca")},
     "QQQ": {("NMS", "NasdaqGS"), ("NGM", "NasdaqGM"), ("NMS", "Nasdaq"), ("NGM", "Nasdaq")},
 }
+BENCHMARK_TICKERS = tuple(_VENUES)
 _ET = ZoneInfo("America/New_York")
 _LIMIT = 35
 _MAX_BYTES = 16384
@@ -38,9 +39,12 @@ def _history_url(ticker):
     return f"https://stockanalysis.com/etf/{ticker.lower()}/history/"
 
 
-def _check_series(series, observed, today, proof):
-    if not isinstance(series, list) or not 2 <= len(series) <= 400:
+def _check_series(series, observed, today, proof, *, split=None):
+    # A verified split remains a restriction even before two new closes exist.
+    if not isinstance(series, list) or len(series) > 400 or (len(series) < 2 and not split):
         raise ValueError("Require at least two completed prices")
+    if not series:
+        return
     previous = None
     for item in series:
         if not isinstance(item, list) or len(item) != 2:
@@ -51,7 +55,7 @@ def _check_series(series, observed, today, proof):
             raise ValueError("Invalid session date or price")
         previous = day
     market = observed.astimezone(_ET)
-    if previous > market.date() or not 0 <= (today - previous).days <= CURRENT_MAX_AGE_DAYS:
+    if previous > market.date() or (today is not None and not 0 <= (today - previous).days <= CURRENT_MAX_AGE_DAYS):
         raise ValueError("Future or stale history")
     if previous == market.date():
         if proof is None:  # External daily history is eligible only after the regular close.
@@ -79,9 +83,11 @@ def _validate(record, ticker, source, today):
             raise ValueError("Unverified Yahoo source")
     elif record["source_url"] not in {_history_url(ticker) + suffix for suffix in ("", "?p=daily", "?page=1&period=daily")}:
         raise ValueError("Wrong historical source")
-    _check_series(record["closes"], observed, today, record.get("session"))
     split = record.get("last_split")
-    if split is not None and (not _iso_date(split) or split > record["closes"][0][0]):
+    if split is not None and (not _iso_date(split) or _iso_date(split) > observed.astimezone(_ET).date()):
+        raise ValueError("Invalid split boundary")
+    _check_series(record["closes"], observed, today, record.get("session"), split=split)
+    if split and record["closes"] and split > record["closes"][0][0]:
         raise ValueError("Split inside benchmark window")
 
 
@@ -112,21 +118,33 @@ def _save(record, project_root, today):
     ticker, source = record["ticker"], record["source"]
     _validate(record, ticker, source, today)
     record["closes"] = record["closes"][-_LIMIT:]
-    raw = _json(dict(record, sha256=sha256(_json(record)).hexdigest()))
-    if len(raw) > _MAX_BYTES:
-        raise ValueError("Oversized benchmark")
     with _list_directory(project_root, create=True) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         name = _filename(ticker, source)
         _file_revision(fd, name, _MAX_BYTES)
         try:
-            prior = _read(fd, ticker, source, today)
+            # An expired price cannot qualify for comparison, but its split still applies.
+            prior = _read(fd, ticker, source, today=None)
         except _ERRORS:
             prior = None
-        if prior and (record["closes"][-1][0] < prior["closes"][-1][0]
-                      or record["observed_at"] < prior["observed_at"]):
-            raise ValueError("Newer check already retained")
+        if prior:
+            if record["observed_at"] < prior["observed_at"]:
+                raise ValueError("Newer check already retained")
+            boundary = prior.get("last_split")
+            if boundary and boundary > (record.get("last_split") or ""):
+                record["last_split"] = boundary
+                record["closes"] = [row for row in record["closes"] if row[0] >= boundary]
+            # A newly disclosed split invalidates the older basis even when
+            # the newest response cannot yet verify the split-day close.
+            new_split = (record.get("last_split") or "") > (boundary or "")
+            if prior["closes"] and not new_split and (
+                    not record["closes"] or record["closes"][-1][0] < prior["closes"][-1][0]):
+                raise ValueError("Newer close already retained")
+        raw = _json(dict(record, sha256=sha256(_json(record)).hexdigest()))
+        if len(raw) > _MAX_BYTES:
+            raise ValueError("Oversized benchmark")
         _publish_private_file(fd, name, raw)
+    return record
 
 
 def import_benchmark_csv(ticker, raw, *, source_url, profile_key, project_root, today):
@@ -150,13 +168,15 @@ def import_benchmark_csv(ticker, raw, *, source_url, profile_key, project_root, 
                closes=series), project_root, today)
 
 
-def refresh_benchmarks(*, profile_key, project_root, today, fetcher=None):
+def refresh_benchmarks(*, profile_key, project_root, today, fetcher=None, tickers=BENCHMARK_TICKERS):
     """An explicit check never sends holdings. A rejected series cannot age forward the previous one."""
     if not positions_enabled(profile_key):
         raise ValueError("Local research required")
+    if not isinstance(tickers, tuple) or not tickers or tickers != tuple(t for t in BENCHMARK_TICKERS if t in tickers):
+        raise ValueError("Select SPY, QQQ or both")
     failures = {}
     paused = False
-    for ticker in _VENUES:
+    for ticker in tickers:
         if paused:
             failures[ticker] = "Deferred after Yahoo limited access."
             continue
@@ -173,33 +193,49 @@ def refresh_benchmarks(*, profile_key, project_root, today, fetcher=None):
                 raise ValueError("Unverified ETF")
             last_split = max((event["date"] for event in view["splits"]), default=None)
             series = [[bar["date"], bar["close"]] for bar in view["bars"] if not last_split or bar["date"] >= last_split]
-            _save(dict(schema="local-usd-etf-v1", ticker=ticker, source="yahoo", source_url=view["source_url"],
-                       observed_at=view["observed_at"], digest=view["payload_sha256"], closes=series,
-                       venue=[view["exchange_code"], view["full_exchange_name"]], last_split=last_split,
-                       session=view.get("completed_regular_session", {})), project_root, today)
+            record = dict(schema="local-usd-etf-v1", ticker=ticker, source="yahoo", source_url=view["source_url"],
+                          observed_at=view["observed_at"], digest=view["payload_sha256"], closes=series,
+                          venue=[view["exchange_code"], view["full_exchange_name"]], last_split=last_split,
+                          session=view.get("completed_regular_session", {}))
+            saved = _save(record, project_root, today)
+            if len(saved["closes"]) < 2:
+                failures[ticker] = f"Split on {saved['last_split']}. Waiting for two post-split closes."
         except _ERRORS:
             failures[ticker] = "Could not verify or save a recent history."
     return failures
 
 
 def _selected(profile_key, project_root, today):
-    ready = {}
+    ready, limits = {}, {}
     if not positions_enabled(profile_key):
-        return ready
+        return ready, limits
     with _list_directory(project_root) as fd:
         if fd is None:
-            return ready
+            return ready, limits
         fcntl.flock(fd, fcntl.LOCK_SH)
         for ticker in _VENUES:
-            for source in ("yahoo", "external"):
-                try:
-                    record = _read(fd, ticker, source, today)
-                except _ERRORS:
+            try:
+                yahoo = _read(fd, ticker, "yahoo", today=None)
+            except _ERRORS:
+                limits[ticker] = "Could not verify the saved Yahoo history. Refresh before comparing."
+                continue
+            split = (yahoo or {}).get("last_split")
+            if split:
+                limits[ticker] = f"Yahoo disclosed a split on {split}. Only closes from that date onward qualify."
+            try:
+                external = _read(fd, ticker, "external", today)
+            except _ERRORS:
+                external = None
+            for record in (yahoo, external):
+                if not record:
+                    continue
+                closes = [bar for bar in record["closes"] if not split or bar[0] >= split]
+                if len(closes) < 2 or not 0 <= (today - _iso_date(closes[-1][0])).days <= CURRENT_MAX_AGE_DAYS:
                     continue
                 # Prefer Yahoo for equal closing dates. Never splice two sources together.
-                if record and (ticker not in ready or record["closes"][-1][0] > ready[ticker]["closes"][-1][0]):
-                    ready[ticker] = record
-    return ready
+                if ticker not in ready or closes[-1][0] > ready[ticker]["closes"][-1][0]:
+                    ready[ticker] = dict(record, closes=closes)
+    return ready, limits
 
 
 def _series(records):
@@ -214,13 +250,14 @@ def load_benchmarks(*, profile_key, project_root, today):
 def benchmark_review(*, profile_key, project_root, today):
     """Keep the source of each history attached to the same read used for calculations."""
     try:
-        records = _selected(profile_key, project_root, today)
+        records, limits = _selected(profile_key, project_root, today)
     except _ERRORS:
         return {}, ()
     sources = []
     for ticker, row in records.items():
         label = "Yahoo" if row["source"] == "yahoo" else "Stock Analysis external import"
         sources.append(f"{ticker} · {label} · {row['closes'][0][0]} to {row['closes'][-1][0]} · {row['source_url']}")
+    sources.extend(f"{ticker} · {note}" for ticker, note in limits.items())
     return _series(records), tuple(sources)
 
 
@@ -255,12 +292,14 @@ def render_benchmarks(st, *, profile_key, project_root, today):
                 st.warning(f"{ticker} · {reason} Any usable saved series keeps its original date.")
         _render_import(st, scope)
         try:
-            records = _selected(**scope)
+            records, limits = _selected(**scope)
         except _ERRORS:
             st.warning("The private benchmark folder could not be verified.")
             return {}
         for ticker in _VENUES:
             row = records.get(ticker)
+            if ticker in limits:
+                st.caption(f"{ticker} · {limits[ticker]}")
             if row:
                 label = "Yahoo" if row["source"] == "yahoo" else "External history import"
                 st.caption(f"{ticker} · [{label}]({row['source_url']}) · {row['closes'][0][0]} to "

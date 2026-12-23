@@ -78,6 +78,20 @@ def test_superseded_disclosures_keep_original_earnings_but_hold_multiples(change
     assert "multiples withheld" in result["status"]
 
 
+@pytest.mark.parametrize("annual_end, held", [("2025-12-31", False), ("2026-03-31", True), ("2026-06-30", True)])
+def test_tied_annual_filings_do_not_restore_superseded_quarter_multiples(annual_end, held):
+    from test_online_filing_context import NOW, _filing, _inventory as build
+
+    quarter = _filing("2026-03-31", "2026-05-01", _packet()["accession"], "10-Q")
+    annuals = [_filing(annual_end, "2026-08-01", f"0000001234-26-00000{i}") for i in (4, 5)]
+    inventory = build([quarter, *annuals])
+    assert inventory["status"] == "inspection_only" and inventory["latest"]["annual"] is None
+    result = disclosure_summary(COMPANY, _packet(), today=NOW.date(), inventory=inventory)
+    assert result["total"] == 10 and result["adjusted"] == Decimal("7.5")
+    assert (result["pe"], result["adjusted_pe"]) == ((None, None) if held else (15, 20))
+    assert ("multiples withheld" in result["status"]) == held
+
+
 @pytest.mark.parametrize("field,value", [
     ("published", "2026-02-01"), ("published", "2026-06-11"), ("prior_end", "2024-03-31"),
     ("currency", "CAD"), ("revenue_m", False), ("revenue_m", float("nan")), ("prior_eps", float("inf")),

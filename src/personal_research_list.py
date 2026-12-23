@@ -20,12 +20,13 @@ from src.online_company_search import (
 )
 from src.online_filing_context import same_filing_metadata, validated_filing_inventory
 from src.online_research_context_store import (
+    MAX_SNAPSHOTS_PER_SCOPE,
     find_saved_filing_pair, list_research_context_scopes, list_research_contexts, load_research_context,
 )
 from src.providers.sec_submissions import sec_filing_index_url
 from src.research_thesis_journal import JournalState, derive_journal_state
 from src.sec_association_receipt import _json_object
-from src.sec_research_review import FIELDS, _ticker, compare_reviews, list_reviews
+from src.sec_research_review import FIELDS, _hex, _ticker, compare_reviews, list_reviews
 from src.sec_review_disposition import (
     SUPPORTED_DISPOSITION_COMPANIES, list_open_dispositions, resolve_pair, valid_disposition_scope,
 )
@@ -33,7 +34,7 @@ from src.workspace_authorization import protected_workspace_mode
 
 
 MAX_TRACKED_ISSUERS = 10
-_SAVED_SNAPSHOT_LIMIT = 10
+_COMPARISON_SNAPSHOT_LIMIT = 10
 _MAX_LIST_BYTES = 16 * 1024
 _SCHEMA = "personal-research-list-v1"
 _ORIGINS = {"sec_directory", "saved_research", "reviewed_identity"}
@@ -151,7 +152,7 @@ class CurrentReport:
 
 @dataclass(frozen=True)
 class FilingUpdates:
-    periodic: FilingSource | None = None
+    periodic: tuple[FilingSource, ...] = ()
     current_reports: tuple[CurrentReport, ...] = ()
 
 
@@ -283,12 +284,28 @@ def _publish_private_file(directory, destination, raw):
             pass
 
 
-def _publish_membership(directory, profile_key, updated):
+def _publish_membership(directory, profile_key, current, updated):
     """Publish a changed list under its exclusive lock and invalidate prior checks."""
+    from src.personal_refresh_store import membership_restrictions
+
+    retained = membership_restrictions(directory, profile_key, current, updated)
+    name = _monitor_cache_name(profile_key)
+    if retained:
+        previous = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        _publish_list(directory, profile_key, updated)
+        try:
+            _publish_private_file(directory, name, retained)
+        except OSError:
+            # A failed rename leaves the old cache in place. Restore its list
+            # under the same lock. A post-rename fsync failure already has a matching pair.
+            if os.path.samestat(previous, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                _publish_list(directory, profile_key, current)
+            raise
+        return
     _publish_list(directory, profile_key, updated)
     # Even an identical re-add is a new scope. Never restore an old issuer's check.
     try:
-        os.unlink(_monitor_cache_name(profile_key), dir_fd=directory)
+        os.unlink(name, dir_fd=directory)
     except FileNotFoundError:
         pass
     else:
@@ -315,7 +332,7 @@ def _change_list(profile_key, sec_cik, issuer=None, *, project_root):
             if matching is None:
                 return current
             updated = tuple(row for row in current if row.sec_cik != sec_cik)
-        _publish_membership(directory, profile_key, updated)
+        _publish_membership(directory, profile_key, current, updated)
         return updated
 
 
@@ -402,23 +419,45 @@ def _workbench_query(issuer, snapshot=None, baseline=None, *, review_ids=None, s
     return query
 
 
+def question_stamp(issuer, question, *, cutoff):
+    """Check the date and exact local route of a question from the verified disposition store."""
+    query = question.workbench_query
+    stamp = _utc_timestamp(question.recorded_at)
+    token = query.get("sec_pair") if isinstance(query, dict) else None
+    if not stamp or stamp > cutoff or not isinstance(token, str):
+        return None
+    before, _, after = token.partition(".")
+    if not _hex(before) or not _hex(after) or before == after:
+        return None
+    return stamp if query == _workbench_query(issuer, review_ids=(before, after)) else None
+
+
 def _inventory(snapshot, issuer, *, as_of=None):
     context = snapshot["context"]
     return validated_filing_inventory(context.get("filing_inventory"), ticker=issuer.ticker,
         expected_cik=issuer.sec_cik, as_of=as_of or _utc_timestamp(snapshot["observed_at"]), allow_historical=True)
 
 
-def _first_verified_inventory(snapshots, issuer, *, as_of=None):
+def _latest_verified_inventory(snapshots, issuer, *, as_of=None):
+    """Rank by filing observation and keep newest-save order for equal instants."""
+    candidates = []
     for index, snapshot in enumerate(snapshots):
-        inventory = _inventory(snapshot, issuer, as_of=as_of)
+        raw = snapshot["context"].get("filing_inventory")
+        observed = _utc_timestamp(raw.get("observed_at")) if isinstance(raw, Mapping) else None
+        captured = _utc_timestamp(snapshot["observed_at"])
+        if observed and captured and observed <= captured:
+            candidates.append((observed, index))
+    # Unverified timestamps only decide scan order. Stop at the first valid receipt.
+    for _, index in sorted(candidates, key=lambda item: item[0], reverse=True):
+        inventory = _inventory(snapshots[index], issuer, as_of=as_of)
         if inventory is not None:
             return index, inventory
     return None, None
 
 
 def latest_saved_filing_inventory(snapshots, issuer, *, as_of=None):
-    """Select the first verified submissions inventory from newest-first snapshots."""
-    return _first_verified_inventory(snapshots, issuer, as_of=as_of)[1]
+    """Select the most recently observed verified inventory from newest-save-first snapshots."""
+    return _latest_verified_inventory(snapshots, issuer, as_of=as_of)[1]
 
 
 def _inventory_source(inventory):
@@ -628,14 +667,19 @@ def _inbox_row(profile_key, issuer, project_root):
     valuation = None
     try:
         snapshots = list_research_contexts(profile_key=profile_key, ticker=issuer.ticker,
-            sec_cik=issuer.sec_cik, project_root=project_root, limit=_SAVED_SNAPSHOT_LIMIT)
-        index, inventory = _first_verified_inventory(snapshots, issuer)
+            sec_cik=issuer.sec_cik, project_root=project_root, limit=MAX_SNAPSHOTS_PER_SCOPE)
+        index, inventory = _latest_verified_inventory(snapshots, issuer)
         baseline = SavedFilingInventory(inventory)
-        latest_inventory = inventory if index == 0 else None
-        snapshot = _saved_snapshot_row(issuer, snapshots, latest_inventory) if snapshots else None
-        if snapshot is None and index is not None and index > 0:
-            # Never skip a newer verified inventory in search of a more complete pair.
-            historical = _historical_pair_link(issuer, snapshots[index:])
+        # All retained observations can restrict use. Only recent saves can supply a comparison.
+        recent = snapshots[:_COMPARISON_SNAPSHOT_LIMIT]
+        snapshot = _saved_snapshot_row(issuer, recent, inventory) if index == 0 else None
+        if index is not None and index > 0:
+            if _inventory(recent[0], issuer) is not None:
+                snapshot = FilingInboxRow(issuer, "ordering_unverified", workbench_query=_workbench_query(issuer, recent[0]))
+            elif index < len(recent):
+                historical = _historical_pair_link(issuer, recent[index:])
+            if snapshot is None and historical is None:
+                historical = FilingInboxRow(issuer, "withheld")
         if snapshots:
             valuation = _saved_valuation(issuer, snapshots[0])
     except (OSError, ValueError, TypeError):
@@ -689,7 +733,7 @@ def check_saved_filing_inbox(profile_key, *, project_root):
 
 
 def filing_review_item(issuer, evidence, follow_ups, *, updates=FilingUpdates()):
-    """Summarize one tracked issuer's saved evidence, open questions, and latest checked filing update."""
+    """Summarize one tracked issuer's saved evidence, open questions and checked filing changes."""
     if evidence is not None and evidence.issuer != issuer:
         evidence = None
     figures = evidence.comparison.figures if evidence and evidence.comparison is not None else ()
@@ -702,14 +746,13 @@ def filing_review_item(issuer, evidence, follow_ups, *, updates=FilingUpdates())
     } else None
     has_evidence = bool(new_filing or changed or held or hold_status)
     questions = follow_ups.open_questions
-    newer_sec_filing = updates.periodic
     journal = follow_ups.journal
     due = follow_ups.journal_due
     due_now = bool(due and (follow_ups.journal_overdue or (journal and due == journal.as_of[:10])))
     journal_reason = journal.review_prompt if journal else ""
-    if not any((has_evidence, questions, newer_sec_filing, updates.current_reports, due_now, journal_reason)):
+    if not any((has_evidence, questions, updates.periodic, updates.current_reports, due_now, journal_reason)):
         return None
-    if (new_filing and newer_sec_filing and new_filing.accession == newer_sec_filing.accession):
+    if new_filing and any(filing.accession == new_filing.accession for filing in updates.periodic):
         new_filing = None
     return FilingReviewItem(issuer, new_filing, changed, held, hold_status,
                             evidence.workbench_query if has_evidence else None,

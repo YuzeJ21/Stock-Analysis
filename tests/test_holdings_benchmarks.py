@@ -69,6 +69,85 @@ def test_limited_history_preserves_split_and_session_proof_on_reopen(scope, tmp_
         assert b"indicators" not in cache.read_bytes()
 
 
+def _split_fetch(index=None, *, before_close=False):
+    def fetch(url):
+        ticker = "SPY" if "SPY" in url else "QQQ"
+        chart = _chart(ticker)
+        if ticker == "QQQ":
+            if index is not None:
+                chart["events"] = dict(splits={"1": dict(date=chart["timestamp"][index], numerator=2, denominator=1)})
+            if before_close:
+                chart["meta"]["regularMarketPrice"] = 12
+        return _response(chart, url)
+    return fetch
+
+
+@pytest.mark.parametrize("next_event", [None, 0])
+def test_benchmark_never_reopens_prices_before_a_known_split(scope, next_event):
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(2))
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(next_event))
+    prices, sources = funds.benchmark_review(**scope)
+    assert prices["QQQ"] == (("2026-10-29", 12), ("2026-10-30", 13))
+    assert len(prices["SPY"]) == 4
+    assert any("QQQ" in line and "split on 2026-10-29" in line for line in sources)
+
+
+@pytest.mark.parametrize("before_close", [False, True])
+def test_new_split_with_too_few_prices_holds_both_sources_and_survives_omission(scope, before_close):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(before_close=before_close))
+    failures = funds.refresh_benchmarks(**scope, fetcher=_split_fetch(3, before_close=before_close))
+    assert "two post-split closes" in failures["QQQ"]
+    result, notes = funds.benchmark_review(**scope)
+    assert set(result) == {"SPY"} and any("split on 2026-10-30" in line for line in notes)
+    assert "QQQ" in funds.refresh_benchmarks(**scope, fetcher=_split_fetch())
+    assert "QQQ" not in funds.load_benchmarks(**scope)
+
+
+def test_new_split_overrides_prior_same_day_close_and_recovers_only_with_matching_dates(scope, monkeypatch):
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch())
+    failures = funds.refresh_benchmarks(**scope, fetcher=_split_fetch(3, before_close=True))
+    assert "QQQ" in failures and "QQQ" not in funds.load_benchmarks(**scope)
+    later = NOW.replace(month=11, day=2)
+    scope["today"] = later.date()
+
+    def recovered(url):
+        symbol = "SPY" if "SPY" in url else "QQQ"
+        chart = _chart(symbol)
+        chart["timestamp"] = chart["timestamp"][1:] + [int(later.replace(hour=14, minute=30).timestamp())]
+        end = int(later.replace(hour=21).timestamp())
+        chart["meta"].update(currentTradingPeriod=dict(regular=dict(start=chart["timestamp"][-1], end=end)),
+                             regularMarketTime=end)
+        return _response(chart, url)
+
+    monkeypatch.setattr(funds, "_now", lambda: later.replace(hour=22))
+    assert not funds.refresh_benchmarks(**scope, fetcher=recovered)
+    assert funds.load_benchmarks(**scope)["QQQ"] == (("2026-10-30", 12), ("2026-11-02", 13))
+
+
+def test_external_history_respects_expired_provider_split_without_splicing_or_rewriting(scope, tmp_path, monkeypatch):
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(2))
+    later = NOW.replace(month=11, day=12)
+    monkeypatch.setattr(funds, "_now", lambda: later)
+    scope["today"] = later.date()
+    raw = CSV + b"QQQ,2026-11-11,120\nQQQ,2026-11-12,121\n"
+    funds.import_benchmark_csv("QQQ", raw, source_url=SOURCE, **scope)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+    result, provenance = funds.benchmark_review(**scope)
+    assert result == {"QQQ": (("2026-10-29", 105.25), ("2026-11-11", 120), ("2026-11-12", 121))}
+    assert any("external import" in line and "2026-10-29 to 2026-11-12" in line for line in provenance)
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+
+
+def test_corrupt_split_proof_does_not_enable_an_external_fallback(scope, tmp_path):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(2))
+    target, = tmp_path.rglob("*.QQQ.yahoo.json")
+    target.write_bytes(b"bad")
+    result, notes = funds.benchmark_review(**scope)
+    assert set(result) == {"SPY"} and any("QQQ · Could not verify" in line for line in notes)
+
+
 @pytest.mark.parametrize("change", ["symbol", "currency", "instrumentType", "exchangeName", "fullExchangeName",
                                      "exchangeTimezoneName", "outage", "redirect"])
 def test_provider_failure_isolated_and_prior_success_keeps_original_date(scope, change):
@@ -109,6 +188,12 @@ def test_profiles_and_permission_boundaries_block_reads_and_requests(scope, monk
         funds.refresh_benchmarks(**scope, fetcher=lambda _: pytest.fail())
     with pytest.raises(ValueError):
         funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+
+
+@pytest.mark.parametrize("requested", [(), ("SPY", "OTHER"), ("QQQ", "QQQ"), "SPY", None])
+def test_invalid_retry_scope_is_rejected_before_any_fund_request(scope, requested):
+    with pytest.raises(ValueError):
+        funds.refresh_benchmarks(**scope, tickers=requested, fetcher=lambda _: pytest.fail("Unexpected request"))
 
 
 def test_provider_rate_limit_defers_next_request_but_retains_import(scope):

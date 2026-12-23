@@ -71,6 +71,17 @@ def test_checks_periodic_filing_changes_against_exact_saved_inventory_without_wr
     assert [row["status"] for row in alternate["filings"]] == ["baseline_missing", "baseline_missing"]
 
 
+def test_direct_check_keeps_verified_baseline_beyond_ten_later_saves(tmp_path):
+    annual = _filing()
+    inventory = build_filing_inventory(_receipt(_profile([annual])), ticker=FICT.ticker,
+                                       expected_cik=FICT.sec_cik, as_of=NOW)
+    save(context(**SCOPE, observed_at=inventory["observed_at"], filing_inventory=inventory), tmp_path, **SCOPE)
+    for index in range(10):
+        save(context(**SCOPE, filing_inventory=None, notes={"thesis": f"Later save {index}"}), tmp_path, **SCOPE)
+    result, = check(tmp_path, response([annual]), FICT)
+    assert result["filings"][0]["status"] == "same_as_saved"
+
+
 @pytest.mark.parametrize("saved_time, current_time, same_accession, expected", [
     ("12:00:00Z", "12:00:00.2Z", False, "newer_than_saved"),
     ("12:00:00+00:00", "12:00:00Z", False, "different_from_saved"),
@@ -261,6 +272,7 @@ def test_missing_chart_is_local_to_one_symbol_but_unknown_failures_pause_prices(
     assert first["status"] == second["status"] == "checked"
     assert "date" not in first["price"] and "private" not in str((first, second))
     if missing:
+        assert not any(row.get("_price_provider_paused") for row in (first, second))
         assert price_calls == [price_source_url(FICT.ticker), price_source_url(OTHER.ticker)]
         assert "no resource" in first["price"]["message"]
         assert second["price"]["date"] == "2026-11-10"
@@ -287,6 +299,7 @@ def test_yahoo_outage_defers_remaining_prices_and_preserves_all_filing_checks(tm
     assert requested_sec == [PROFILE, other_url] and requested_prices == [price_source_url(FICT.ticker)]
     assert all(row["status"] == "checked" and row["filings"][0]["current"] for row in (first, second))
     assert "rate limiting" in first["price"]["message"] and "deferred" in second["price"]["message"]
+    assert all(row["_price_provider_paused"] for row in (first, second))
     assert "private" not in str((first, second))
     assert not list(tmp_path.iterdir())
 
@@ -328,6 +341,13 @@ def _filing_check_app():
 def _run_with_filing_sources(tmp_path, monkeypatch, fetch_sec, fetch_price, observed_at):
     from src import personal_filing_check
 
+    class CheckClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return observed_at().astimezone(tz)
+
+    monkeypatch.setattr(personal_filing_check, "datetime", CheckClock)
+
     def check_at(tracked, **kwargs):
         return check_latest_sec_filings(tracked, **kwargs, observed_at=observed_at(),
                                         fetcher=fetch_sec, price_fetcher=fetch_price)
@@ -359,6 +379,7 @@ def test_display_binds_amount_to_completed_date_and_marks_old_observations(
     app.button(key="personal-sec-filings:local:check").click().run()
     assert not app.exception
     assert app.table[0].value.iloc[0]["Yahoo close"] == expected
+    assert any(b.label == "Retry incomplete checks" for b in app.button) == (observed_day == 19)
     assert any("adjustment basis" in node.value for node in app.caption)
     assert not list(tmp_path.iterdir())
 

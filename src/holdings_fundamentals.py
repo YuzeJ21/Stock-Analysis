@@ -199,7 +199,7 @@ _STYLE = """
 
 
 def render_holdings_fundamentals(st, issuers, snapshots, *, today, project_root=None,
-                                 profile_key="local", inventories=None):
+                                 profile_key="local", inventories=None, prior_checks=()):
     """Historical comparisons and driver prompts. No market requests or manual overrides."""
     if profile_key != "local" or not _private_evidence_available() or not issuers:
         return
@@ -247,7 +247,7 @@ def render_holdings_fundamentals(st, issuers, snapshots, *, today, project_root=
     parts = []
     for issuer, snapshot, _, inventory, issue, topics in reviews:
         prompts = escape(" · ".join(topics))
-        links = _sources(inventory)
+        links = "" if (issuer.ticker, issuer.sec_cik) in prior_checks else _sources(inventory)
         detail = f"<small>{escape(issue)}</small>" if issue and (snapshot or not (prompts or links)) else ""
         if links:
             detail += f"<small>Checked {inventory['observed_at'][:10]} · {links}</small>"

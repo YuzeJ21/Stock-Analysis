@@ -63,6 +63,24 @@ profile and keep the backup on storage the owner controls.
    `--source-root .` and keep the recorded fingerprint and `--verify-restore`.
    The check can then verify the restored contents and permissions only.
 
+   If the backup should contain a position sheet, add `--verify-positions` to
+   the restore command. This opens the dated versions through Monitor's reader,
+   checks that the current positions match the tracked issuers and reopens
+   any saved Monitor checks for that list. This includes split dates and filing
+   restrictions retained after a watchlist edit. A profile without saved checks
+   can pass. An unreadable cache or one for different issuers fails the check.
+   The command verifies the fingerprint again and prints only a version count
+   alongside the standard recovery result. A missing or unreadable sheet, a
+   mismatched current position or a concurrent change also fails the check.
+   Older saves can include removed issuers. A provisional sheet remains
+   provisional. No provider request is made.
+
+   If Monitor cannot verify an existing history, it withholds portfolio
+   prices, statement comparisons and filing-based valuations. A fresh quote
+   alone cannot establish which splits or amendments the history contained.
+   Open **Portfolio review → Thesis** for saved research while you verify
+   the recovery copy.
+
 2. From the separate checkout, use its configured Python to run
    `python3 -B scripts/launch_personal_dashboard.py --foreground --no-open`.
    Open the reported loopback URL and confirm the profile is **Local Research**.

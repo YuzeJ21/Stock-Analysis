@@ -9,6 +9,7 @@ from sys import float_info
 import pandas as pd
 
 from src.config import AppConfig
+from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holdings_profile import Position
 from src.monitor_brief import price_review
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
@@ -42,10 +43,55 @@ def _prices(bars, today):
     return pd.Series(prices, dtype=float) if prices else None
 
 
-def _checked_prices(position, status, today):
+def _split_problem(status, positions_as_of):
+    if pending := _iso_date(status.get("split_review_date")):
+        effective = _iso_date(positions_as_of)
+        review = " Review shares and cost per share in Setup." if not effective or effective < pending else ""
+        return f"A split was disclosed for {pending}. Refresh prices for a verified post-split close.{review}"
+    raw = status.get("last_split")
+    if raw is None:
+        return None
+    boundary = _iso_date(raw)
+    quote = _iso_date(status.get("close_date"))
+    if not boundary or not quote or boundary > quote:
+        return "The split date and closing price could not be reconciled. Refresh prices."
+    effective = _iso_date(positions_as_of)
+    if not effective or effective < boundary:
+        return (f"A split was disclosed for {boundary}. Review shares and cost per share in Setup "
+                "and confirm a sheet effective on or after the split.")
+    return None
+
+
+def historical_close_day(positions, checks, *, today, positions_as_of=None):
+    """Only offer the last common close when time alone expired all originally checked prices."""
+    common = None
+    effective = _iso_date(positions_as_of)
+    for position in positions:
+        status = checks.get(position.identity)
+        if not isinstance(status, Mapping) or _split_problem(status, positions_as_of):
+            return None
+        day = _iso_date(status.get("close_date"))
+        observed = _utc_timestamp(status.get("price_success_at"))
+        if (not day or not observed or observed.date() > today or (common and day != common)
+                or (positions_as_of is not None and (not effective or effective > day))
+                or not 0 <= (observed.date() - day).days <= CURRENT_MAX_AGE_DAYS
+                or (today - day).days <= CURRENT_MAX_AGE_DAYS
+                or status.get("price_status") != "stale" or status.get("original_price_status") != "checked"):
+            return None
+        common = day
+    return common
+
+
+def _checked_prices(position, status, today, *, historical=False, positions_as_of=None):
     if not isinstance(status, Mapping):
         return None, "No price check for this ticker and SEC issuer."
-    if status.get("price_status") != "checked":
+    if problem := _split_problem(status, positions_as_of):
+        return None, problem
+    if historical:
+        if (status.get("price_status") != "stale" or status.get("original_price_status") != "checked"
+                or status.get("close_date") != today.isoformat()):
+            return None, "No verified close for this historical review."
+    elif status.get("price_status") != "checked":
         return None, "Refresh this company's price. Earlier or deferred checks cannot value a holding."
     try:
         day = date.fromisoformat(status.get("close_date"))
@@ -62,6 +108,8 @@ def _checked_prices(position, status, today):
     prices = _prices(bars, today)
     if prices is None or tuple(bars[-1]) != (status["close_date"], status["close"]):
         return None, "The price history is incomplete or does not match the latest close."
+    if status.get("last_split") and prices.index[0] < status["last_split"]:
+        return None, "Price history crosses a disclosed split. Refresh prices before comparing periods."
     return prices, None
 
 
@@ -129,7 +177,7 @@ def _benchmark(prices, basket, values, reason):
     for ticker, series in values.items():
         gap_usd = float(series.iloc[-1] - series.iloc[0] * (1 + rate))
         contributions.append(dict(ticker=ticker, gap_usd=gap_usd, gap_pct=gap_usd / start * 100))
-    return dict(return_pct=rate * 100, gap_pct=float(gap * 100), gap_usd=float(gap * start),
+    return dict(closes=tuple(window), return_pct=rate * 100, gap_pct=float(gap * 100), gap_usd=float(gap * start),
                 volatility_pct=rolling_volatility(window) * 100 if len(window) == 22 else None,
                 drawdown_pct=max_drawdown(window) * 100 if len(window) == 22 else None,
                 contributions=contributions, reason=None)
@@ -146,7 +194,14 @@ def _horizon(rows, windows, benchmarks, reason):
             values = {row["ticker"]: windows[row["ticker"]] * row["shares"] for row in rows}
             basket = pd.DataFrame(values).sum(axis=1, skipna=False)
             start = float(basket.iloc[0])
-            result.update(start=basket.index[0], end=basket.index[-1], return_pct=_returns(basket) * 100,
+            # Keep only the prices that qualified for this interval, independent
+            # of later changes to the source lists used by the chart and opening mix.
+            result["holding_paths"] = {
+                row["ticker"]: dict(sec_cik=row["sec_cik"], shares=row["shares"], closes=tuple(windows[row["ticker"]]))
+                for row in rows
+            }
+            result.update(start=basket.index[0], end=basket.index[-1], dates=tuple(basket.index),
+                          return_pct=_returns(basket) * 100,
                           pnl=float(basket.iloc[-1]) - start)
             for ticker, series in values.items():
                 pnl = float(series.iloc[-1] - series.iloc[0])
@@ -157,7 +212,40 @@ def _horizon(rows, windows, benchmarks, reason):
     return result, basket
 
 
-def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20.0, config=None):
+def opening_return(sheet, result, period, checks, *, today):
+    """Price the opening sheet over exactly the same sessions as the latest fixed share basket."""
+    horizon = result["horizons"][period]
+    if not sheet or not sheet.positions or not horizon["start"] or sheet.as_of > horizon["start"]:
+        return None, "No opening holdings were recorded by the first close."
+    if not result["positions_as_of"] or result["positions_as_of"] > horizon["end"]:
+        return None, "The latest quantities are newer than the closing prices."
+    if result["unknown_splits"]:
+        return None, "Refresh prices to check split dates for the latest holdings."
+    if result["historical"]:
+        today = historical_close_day(sheet.positions, checks, today=today, positions_as_of=sheet.as_of)
+        if not today or today.isoformat() != horizon["end"]:
+            return None, "The opening holdings lack matching historical evidence."
+    opening = 0.0
+    closing = 0.0
+    for position in sheet.positions:
+        status = checks.get(position.identity)
+        prices, reason = _checked_prices(position, status, today, historical=result["historical"],
+                                        positions_as_of=sheet.as_of)
+        if reason or "last_split" not in status:
+            return None, "Verify the opening holdings, prices and split dates in Monitor."
+        sample = prices.loc[horizon["start"]:horizon["end"]]
+        if tuple(sample.index) != horizon["dates"]:
+            return None, "The opening holdings lack matching closes throughout the window."
+        path = horizon["holding_paths"].get(position.ticker)
+        if path and (path["sec_cik"] != position.sec_cik or path["closes"] != tuple(sample)):
+            return None, "The issuer or prices changed since the latest comparison. Refresh the review."
+        opening += position.shares * float(sample.iloc[0])
+        closing += position.shares * float(sample.iloc[-1])
+    return (closing / opening - 1) * 100, None
+
+
+def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20.0, config=None, historical=False,
+                     positions_as_of=None):
     """USD amounts, percentage points and decimal correlations, in input order.
 
     A missing or mismatched close withholds the basket, not other issuers.
@@ -168,6 +256,10 @@ def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20
     if type(today) is not date or type(shock_pct) not in (int, float) or not -100 <= shock_pct <= 1e20:
         raise ValueError("Invalid analysis date or price shock.")
     positions = tuple(Position(p.ticker, p.sec_cik, p.shares, p.cost_basis) for p in positions)
+    if historical:
+        today = historical_close_day(positions, checks, today=today, positions_as_of=positions_as_of)
+        if today is None:
+            raise ValueError("A historical review needs one originally verified close date.")
     if (len(positions) > MAX_TRACKED_ISSUERS
             or len({p.ticker.replace(".", "-") for p in positions}) != len(positions)
             or len({p.sec_cik for p in positions}) != len(positions)):
@@ -177,9 +269,15 @@ def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20
     threshold = config.get_pct("portfolio_rules", "classify_as_concentration_risk_if_position_pct_above", .2)
     if not (0 < limit <= 1 and 0 < threshold <= 1):
         raise ValueError("Check the configured concentration thresholds.")
-    history, rows = {}, []
+    history, rows, unknown_splits = {}, [], []
     for position in positions:
-        prices, reason = _checked_prices(position, checks.get(position.identity), today)
+        status = checks.get(position.identity)
+        prices, reason = _checked_prices(position, status, today, historical=historical,
+                                         positions_as_of=positions_as_of)
+        if prices is not None and "last_split" not in status:
+            unknown_splits.append(position.ticker)
+        if historical and reason:
+            raise ValueError("The saved price history could not be verified for this date.")
         history[position.ticker] = prices
         rows.append(_position(position, prices, reason, shock_pct / 100))
     reason, as_of = None, None
@@ -219,5 +317,7 @@ def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20
             totals["volatility_pct"] = rolling_volatility(basket) * 100
             totals["drawdown_pct"] = max_drawdown(basket) * 100
             correlations = _pairs(windows)
-    return dict(as_of=as_of, reason=reason, concentration_pct=min(limit, threshold) * 100, positions=rows,
+    return dict(as_of=as_of, historical=historical, reason=reason, positions_as_of=positions_as_of,
+                unknown_splits=unknown_splits,
+                concentration_pct=min(limit, threshold) * 100, positions=rows,
                 totals=totals, horizons=horizons, correlations=correlations)

@@ -1,0 +1,97 @@
+"""Verify offline restoration of a synthetic dated position history."""
+from pathlib import Path
+
+import pytest
+
+from src import local_profile_recovery as recovery
+from src import personal_refresh_store as monitor
+from src.personal_filing_check import refresh_tracked
+from src.personal_research_list import remove_research_issuer
+from test_holdings_profile import _add, _load, _path, _position, _save
+from test_personal_refresh_store import AGENT, OTHER, monitor_sources as monitor_sources
+
+
+def _build(root):
+    for name in ("outputs/local", "data/local"):
+        path = root / name
+        path.mkdir(parents=True)
+        path.chmod(0o700)
+    tracked = _add(root)
+    _save(root, tracked, [_position(tracked[0], 27.25, 18.125)], as_of="2025-06-02", confirmed=False)
+    _save(root, tracked, [_position(tracked[0], 30, 18.625)], as_of="2025-06-03")
+    return tracked
+
+
+def _args(root, digest):
+    return ["--root", str(root), "--expected-sha256", digest, "--verify-restore", "--verify-positions"]
+
+
+@pytest.mark.parametrize("cache", ["absent", "full", "restrictions"])
+def test_private_backup_reopens_both_versions_without_printing_holdings(tmp_path, capsys, sources, cache):
+    source = tmp_path / "original"
+    copy = Path(tmp_path).resolve() / "restored"
+    tracked = _build(source)
+    if cache != "absent":
+        sources["split_day"] = 9
+        scope = dict(profile_key="local", project_root=source)
+        revision, previous = monitor.load_refresh(tracked=tracked, **scope)
+        results = refresh_tracked(tracked, previous, user_agent=AGENT, **scope)
+        monitor.save_refresh(tracked=tracked, results=results, revision=revision, **scope)
+        if cache == "restrictions":
+            tracked = _add(source, OTHER.ticker, OTHER.sec_cik)
+        sources["calls"].clear()
+    count, checksum = recovery.backup_local_profile(source, copy)
+    assert recovery.main([*_args(copy, checksum), "--source-root", str(source)]) == 0
+    out, err = capsys.readouterr()
+    assert not err and "2 saved versions" in out
+    assert all(value not in out for value in ("FICT", "0000001234", "27.25", "18.625", "2025-06-03",
+                                               "2026-11-09", "2026-03-01", OTHER.ticker, AGENT))
+    _, rows = monitor.load_refresh("local", tracked, project_root=copy)
+    if cache == "absent":
+        assert not rows
+    else:
+        assert monitor.split_boundary(rows[0]) == "2026-11-09" and rows[0]["_last_inventory"]
+        assert bool(rows[0]["_history"]) == (cache == "full")
+    assert not sources["calls"]
+    assert _load(source, tracked).history == _load(copy, tracked).history
+    assert not _load(copy, tracked).history[0].confirmed
+    assert (count, checksum) == recovery.fingerprint_local_profile(copy)
+
+
+@pytest.mark.parametrize("problem", ["unreadable", "wrong_issuer"])
+def test_restore_rejects_invalid_monitor_evidence_even_with_matching_fingerprint(tmp_path, capsys, problem):
+    tracked = _build(tmp_path)
+    cache = _path(tmp_path).with_name("local.monitor.json.gz")
+    record = dict(ticker=tracked[0].ticker, sec_cik=OTHER.sec_cik, inventory=None, split="2025-06-04")
+    raw = b"truncated" if problem == "unreadable" else monitor._pack("local", monitor._RESTRICTIONS, [record])
+    cache.write_bytes(raw)
+    cache.chmod(0o600)
+    _, digest = recovery.fingerprint_local_profile(tmp_path)
+    assert recovery.main(_args(tmp_path, digest)) == 1
+    out, err = capsys.readouterr()
+    assert not out and "Position recovery could not be verified" in err
+    assert all(value not in err for value in (str(tmp_path), "FICT", OTHER.sec_cik, "2025-06-04", "27.25"))
+
+
+@pytest.mark.parametrize("problem", ["missing", "damaged", "unmatched", "changed"])
+def test_unusable_copy_fails_even_when_initial_fingerprint_matches(tmp_path, capsys, monkeypatch, problem):
+    tracked = _build(tmp_path)
+    if problem == "missing":
+        _path(tmp_path).unlink()
+    elif problem == "damaged":
+        _path(tmp_path).write_text("{}")
+    elif problem == "unmatched":
+        remove_research_issuer("local", tracked[0].sec_cik, project_root=tmp_path)
+    else:
+        original = recovery._verify_positions
+
+        def concurrent_edit(root):
+            result = original(root)
+            _path(root).write_text("{}")
+            return result
+
+        monkeypatch.setattr(recovery, "_verify_positions", concurrent_edit)
+    _, digest = recovery.fingerprint_local_profile(tmp_path)
+    assert recovery.main(_args(tmp_path, digest)) == 1
+    out, err = capsys.readouterr()
+    assert not out and "Position recovery could not be verified" in err and "FICT" not in err

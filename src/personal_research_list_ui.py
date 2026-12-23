@@ -336,9 +336,10 @@ def _render_inbox_row(st, issuer, row, follow_ups):
 
 
 def _render_review_queue(st, rows, *, newer_filings):
+    from src.monitor_brief import check_predates_baseline
     from src.sec_research_review_ui import LABELS
 
-    items = [item for issuer, evidence, follow_ups in rows
+    items = [(item, evidence) for issuer, evidence, follow_ups in rows
              if (item := filing_review_item(issuer, evidence, follow_ups,
                  updates=newer_filings.get((issuer.ticker, issuer.sec_cik), FilingUpdates()))) is not None]
     if not items:
@@ -348,7 +349,7 @@ def _render_review_queue(st, rows, *, newer_filings):
             st.caption("No filing reviews to act on in your saved evidence.")
         return
 
-    for item in items:
+    for item, evidence in items:
         with st.container(border=True):
             summary, actions = st.columns((3, 2), gap="small")
             with summary:
@@ -358,9 +359,15 @@ def _render_review_queue(st, rows, *, newer_filings):
                 if item.journal_due:
                     status = "Journal review overdue" if item.journal_overdue else "Journal review due today"
                     st.caption(f"{status} · {item.journal_due}")
-                if item.updates.periodic:
-                    filing = item.updates.periodic
-                    st.caption(f"Newer SEC filing · {filing.form} filed {filing.filed} · Observed {filing.observed_at}")
+                earlier_check = False
+                for filing in item.updates.periodic:
+                    earlier = check_predates_baseline(item.issuer, evidence, filing.observed_at)
+                    earlier_check |= earlier
+                    label = "Earlier SEC check" if earlier else "Newer SEC filing"
+                    st.caption(f"{label} · {filing.form} filed {filing.filed} · Observed {filing.observed_at}")
+                if earlier_check:
+                    st.caption("The earlier check found a later filing than the saved observation. "
+                               "Refresh in Latest filings and prices to verify the difference.")
                 for report in item.updates.current_reports:
                     label = " · Results of operations (Item 2.02)" if report.results_item else ""
                     st.caption(f"New current report · [{report.form} filed {report.filed}]({report.source_url})"
@@ -380,8 +387,9 @@ def _render_review_queue(st, rows, *, newer_filings):
                 if item.journal_query:
                     st.button(f"Review {item.issuer.ticker} journal", key="filing-review-journal:" + item.issuer.sec_cik,
                               on_click=st.query_params.from_dict, args=(item.journal_query,))
-                if item.updates.periodic:
-                    st.link_button(f"Open {item.issuer.ticker} SEC filing", item.updates.periodic.source_url)
+                for filing in item.updates.periodic:
+                    suffix = f" · {filing.form}" if len(item.updates.periodic) > 1 else ""
+                    st.link_button(f"Open {item.issuer.ticker} SEC filing{suffix}", filing.source_url)
                 question_query = item.latest_question.workbench_query if item.latest_question else None
                 if question_query:
                     st.button(f"Open {item.issuer.ticker} filing question", key="filing-review-question:" + item.issuer.sec_cik,

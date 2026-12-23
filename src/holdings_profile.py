@@ -2,13 +2,14 @@
 
 from dataclasses import asdict, dataclass
 from datetime import date
+from decimal import Decimal, localcontext
 import fcntl
 from hashlib import sha256
 import os
 
 from src.company_research_notes import valid_notes_cik
 from src.online_company_identity import _mode_reason
-from src.personal_refresh_store import _file_revision
+from src.personal_refresh_store import RefreshConflict, _file_revision, monitor_cache_revision
 from src.personal_research_list import (
     MAX_TRACKED_ISSUERS, _json, _list_directory, _publish_private_file, _read_list,
     personal_research_list_enabled,
@@ -18,8 +19,15 @@ from src.sec_research_review import _ticker
 
 
 _FILE = "local.positions.json"
-_SCHEMA = "personal-positions-v1"
-_MAX_BYTES = 16 * 1024
+_LEGACY_SCHEMA = "personal-positions-v1"
+_SCHEMA = "personal-positions-v2"
+_SHEET_BYTES = 16 * 1024
+_MAX_BYTES = 4 * 1024 * 1024
+_MAX_VERSIONS = 2048
+
+
+class PositionHistoryFull(ValueError):
+    """The next save cannot retain all existing versions within the local limits."""
 
 
 def positions_enabled(profile_key):
@@ -53,12 +61,77 @@ class Position:
 
 
 @dataclass(frozen=True)
+class PositionSnapshot:
+    """One complete sheet as saved, including issuers no longer in the tracked list."""
+    positions: tuple[Position, ...]
+    as_of: str
+    confirmed: bool
+
+    def __post_init__(self):
+        if not isinstance(self.positions, tuple):
+            raise ValueError("Expected an immutable set of positions")
+        _validate(self.positions, self.as_of, self.confirmed)
+
+
+@dataclass(frozen=True)
+class PositionChange:
+    identity: tuple[str, str]
+    before: Position | None
+    after: Position | None
+
+    @property
+    def shares_delta(self):
+        # Decimal avoids subtraction artifacts for fractional shares. The accepted
+        # quantity range spans 40 orders of magnitude.
+        with localcontext() as context:
+            context.prec = 64
+            return (Decimal(str(self.after.shares)) if self.after else Decimal(0)) - (
+                Decimal(str(self.before.shares)) if self.before else Decimal(0))
+
+
+def position_changes(before: PositionSnapshot, after: PositionSnapshot) -> tuple[PositionChange, ...]:
+    """Compare recorded quantities and basis only. A missing row has zero recorded shares."""
+    if not isinstance(before, PositionSnapshot) or not isinstance(after, PositionSnapshot) or before.as_of > after.as_of:
+        raise ValueError("Select two position sheets in chronological order")
+    old = {row.identity: row for row in before.positions}
+    new = {row.identity: row for row in after.positions}
+    return tuple(PositionChange(key, old.get(key), new.get(key)) for key in old | new
+                 if old.get(key) != new.get(key))
+
+
+def position_windows(history, horizons):
+    """Use the final correction on each effective date, never infer a trade or fill an opening gap."""
+    effective = {sheet.as_of: sheet for sheet in history}
+    windows = {}
+    for period, horizon in horizons.items():
+        start, end = horizon["start"], horizon["end"]
+        if not start or not end:
+            continue
+        opening = next((effective[day] for day in reversed(effective) if day <= start), None)
+        prior = opening
+        changes = []
+        for day, sheet in effective.items():
+            if not start < day <= end:
+                continue
+            if prior:
+                for change in position_changes(prior, sheet):
+                    if change.shares_delta:
+                        kind = ("Added" if change.before is None else "Removed" if change.after is None
+                                else "More shares" if change.shares_delta > 0 else "Fewer shares")
+                        changes.append((day, change.identity, kind))
+            prior = sheet
+        windows[period] = dict(opening=opening, changes=changes)
+    return windows
+
+
+@dataclass(frozen=True)
 class PositionProfile:
     positions: tuple[Position, ...]
     as_of: str | None
     confirmed: bool
     unmatched: tuple[Position, ...]
     revision: str
+    history: tuple[PositionSnapshot, ...] = ()
 
 
 def _validate(positions, as_of, confirmed):
@@ -71,9 +144,17 @@ def _validate(positions, as_of, confirmed):
         raise ValueError("Invalid or duplicate positions")
 
 
+def _snapshot(record):
+    if (not isinstance(record, dict) or set(record) != {"positions", "as_of", "confirmed"}
+            or not isinstance(record["positions"], list) or len(record["positions"]) > MAX_TRACKED_ISSUERS):
+        raise ValueError("Invalid position version")
+    return PositionSnapshot(tuple(Position(**item) for item in record["positions"]),
+                            record["as_of"], record["confirmed"])
+
+
 def _read(directory, file_revision):
     if file_revision is None:
-        return (), None, False
+        return ()
     fd = os.open(_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
@@ -85,15 +166,20 @@ def _read(directory, file_revision):
     packet = _json_object(raw, "Invalid position sheet")
     digest = packet.pop("sha256", None)
     try:
-        if (set(packet) != {"schema", "profile_key", "positions", "as_of", "confirmed"}
-                or packet["schema"] != _SCHEMA or packet["profile_key"] != "local"
-                or not isinstance(packet["positions"], list) or digest != sha256(_json(packet)).hexdigest()):
+        if digest != sha256(_json(packet)).hexdigest() or packet.pop("profile_key", None) != "local":
             raise ValueError("Invalid position sheet")
-        rows = tuple(Position(**item) for item in packet["positions"])
-        _validate(rows, packet["as_of"], packet["confirmed"])
+        schema = packet.pop("schema", None)
+        if schema == _LEGACY_SCHEMA and len(raw) <= _SHEET_BYTES:
+            return (_snapshot(packet),)
+        prior = packet.pop("history", None)
+        if schema != _SCHEMA or not isinstance(prior, list) or len(prior) >= _MAX_VERSIONS:
+            raise ValueError("Invalid position history")
+        history = tuple(_snapshot(item) for item in prior) + (_snapshot(packet),)
+        if any(a.as_of > b.as_of for a, b in zip(history, history[1:])):
+            raise ValueError("Position versions are out of order")
+        return history
     except (TypeError, RecursionError) as exc:
         raise ValueError("Invalid saved position") from exc
-    return rows, packet["as_of"], packet["confirmed"]
 
 
 def _profile(directory, tracked):
@@ -102,13 +188,16 @@ def _profile(directory, tracked):
     if (current != tracked or len({issuer.ticker.replace(".", "-") for issuer in current}) != len(current)):
         raise ValueError("Tracked companies changed or have conflicting symbols")
     scope = {(issuer.ticker, issuer.sec_cik) for issuer in current}
-    list_id = _file_revision(directory, "local.json", _MAX_BYTES) if directory is not None else None
+    list_id = _file_revision(directory, "local.json", _SHEET_BYTES) if directory is not None else None
     file_id = _file_revision(directory, _FILE, _MAX_BYTES) if directory is not None else None
-    rows, as_of, confirmed = _read(directory, file_id)
+    history = _read(directory, file_id)
+    latest = history[-1] if history else None
+    rows = latest.positions if latest else ()
     return PositionProfile(
-        tuple(row for row in rows if row.identity in scope), as_of, confirmed,
+        tuple(row for row in rows if row.identity in scope),
+        latest.as_of if latest else None, latest.confirmed if latest else False,
         tuple(row for row in rows if row.identity not in scope),
-        sha256(_json([list_id, file_id])).hexdigest(),
+        sha256(_json([list_id, file_id])).hexdigest(), history,
     )
 
 
@@ -130,18 +219,22 @@ def load_positions(profile_key, tracked, *, project_root):
 
 
 def save_positions(profile_key, tracked, positions, *, project_root, as_of=None, confirmed=True,
-                   revision=None, create_only=False, remove_unmatched=False):
-    """Replace the complete local sheet. The editor supplies the revision it displayed."""
+                   revision=None, create_only=False, remove_unmatched=False, reviewed_cache=None):
+    """Publish the new sheet and all earlier versions in one atomic replacement."""
     if not positions_enabled(profile_key):
         raise ValueError("Positions require Local Research")
     tracked, positions = tuple(tracked), tuple(positions)
     as_of = date.today().isoformat() if as_of is None else as_of
-    _validate(positions, as_of, confirmed)
+    snapshot = PositionSnapshot(positions, as_of, confirmed)
     with _list_directory(project_root) as directory:
         if directory is None:
             raise ValueError("Track a company before saving positions")
         fcntl.flock(directory, fcntl.LOCK_EX)
         previous = _profile(directory, tracked)
+        # The editor checked split disclosures before taking the save lock.
+        # A first refresh racing an empty Monitor is also a change.
+        if revision is not None and monitor_cache_revision(directory, profile_key) != reviewed_cache:
+            raise RefreshConflict("Monitor evidence changed before the position save")
         if ((create_only and previous.as_of is not None)
                 or (revision is not None and revision != previous.revision)
                 or (previous.unmatched and (remove_unmatched is not True or revision != previous.revision))):
@@ -149,10 +242,16 @@ def save_positions(profile_key, tracked, positions, *, project_root, as_of=None,
         scope = {(issuer.ticker, issuer.sec_cik) for issuer in tracked}
         if any(row.identity not in scope for row in positions):
             raise ValueError("Position does not match a tracked issuer")
-        packet = dict(schema=_SCHEMA, profile_key=profile_key, as_of=as_of,
-                      confirmed=confirmed, positions=[asdict(row) for row in positions])
+        if previous.as_of and as_of < previous.as_of:
+            raise ValueError("Use the latest position date or a later date")
+        if previous.history and snapshot == previous.history[-1]:
+            return previous
+        if len(previous.history) >= _MAX_VERSIONS:
+            raise PositionHistoryFull("Position history has reached the version limit")
+        packet = dict(schema=_SCHEMA, profile_key=profile_key, **asdict(snapshot),
+                      history=[asdict(item) for item in previous.history])
         raw = _json(dict(packet, sha256=sha256(_json(packet)).hexdigest())) + b"\n"
         if len(raw) > _MAX_BYTES:
-            raise ValueError("Position sheet too large")
+            raise PositionHistoryFull("Position history exceeds the private file limit")
         _publish_private_file(directory, _FILE, raw)
         return _profile(directory, tracked)

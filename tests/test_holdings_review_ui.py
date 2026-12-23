@@ -92,6 +92,52 @@ def _html(app):
     return "\n".join(node.proto.body for node in app.get("html") if "hp-review" in node.proto.body)
 
 
+def test_pending_split_requires_review_in_setup_even_when_another_company_changed(tmp_path, portfolio):
+    tracked, checks = portfolio
+    previous = load_position_profile("local", tracked, project_root=tmp_path)
+    first, second = previous.positions[:2]
+    checks[first.identity] = dict(price_status="unavailable", filing_status="checked",
+                                  split_review_date="2025-11-04")
+    app = _open(tmp_path)
+    assert "verified post-split close" in _html(app)
+    _section(app, "Setup")
+    app.date_input[0].set_value(_NOW.date().replace(year=2025))
+    next(f for f in app.text_input if f.label == f"{second.ticker} shares").set_value("7")
+    next(b for b in app.button if b.label == "Confirm and save positions").click().run()
+    assert not app.exception and app.error
+    assert previous == load_position_profile("local", tracked, project_root=tmp_path)
+    next(c for c in app.checkbox if c.label.startswith(f"I checked {first.ticker} ")).check()
+    next(b for b in app.button if b.label == "Confirm and save positions").click().run()
+    assert not app.exception
+    updated = load_position_profile("local", tracked, project_root=tmp_path)
+    assert updated.positions[0] == first and updated.positions[1].shares == 7
+    _section(app, "Overview")
+    assert "verified post-split close" in _html(app) and "Review shares and cost per share" not in _html(app)
+
+
+def test_performance_filters_saved_share_changes_to_selected_window(tmp_path, portfolio):
+    tracked, checks = portfolio
+    for status in checks.values():
+        status["last_split"] = None
+    initial = load_position_profile("local", tracked, project_root=tmp_path)
+    first, *others = initial.positions
+    changed = Position(first.ticker, first.sec_cik, first.shares + 1, first.cost_basis)
+    saved = save_positions("local", tracked, (changed, *others), project_root=tmp_path,
+                           as_of=_DAYS[-3], revision=initial.revision)
+    app = _open(tmp_path)
+    assert "Saved quantities behind the comparison" in _html(app)
+    assert "Opening mix return" in _html(app) and "Latest mix return" in _html(app)
+    assert "+0.27 pp" in _html(app)
+    assert "1 recorded" in _html(app) and any("5 sessions, 21 sessions" in w.value for w in app.warning)
+    _section(app, "Performance")
+    history = next(df.value for df in app.dataframe if "Effective date" in df.value)
+    assert history.to_dict("records") == [{"Effective date": _DAYS[-3], "Company": first.ticker,
+                                           "CIK": first.sec_cik, "Change": "More shares"}]
+    app.radio(key="hp-window").set_value("1").run()
+    assert not app.exception and all("Effective date" not in df.value for df in app.dataframe)
+    assert load_position_profile("local", tracked, project_root=tmp_path) == saved
+
+
 def test_monitor_opens_all_views_and_preserves_unconfirmed_positions(tmp_path, portfolio):
     tracked, _ = portfolio
     raw = "ticker,date,close\n" + "".join(f"SPY,{day},100\n" for day in _DAYS)
@@ -179,6 +225,45 @@ def test_thesis_routes_to_exact_local_notes(tmp_path, portfolio, monkeypatch, st
     assert journal.exists() == (status == "existing")
 
 
+@pytest.mark.parametrize("latest", ["missing_inventory", "damaged"])
+def test_unusable_latest_save_never_restores_superseded_disclosure_multiples(tmp_path, portfolio, monkeypatch, latest):
+    import json
+    from src.online_research_context_store import save_research_context
+    from test_holding_disclosures import _packet
+    from test_holdings_fundamentals import _amended, _context
+    from test_online_research_context_store import context, snapshot_path
+
+    issuer = portfolio[0][0]
+    scope = dict(profile_key="local", ticker=issuer.ticker, sec_cik=issuer.sec_cik, project_root=tmp_path)
+    path = tmp_path / "data/local/holding_disclosures.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({issuer.sec_cik: _packet()}))
+    path.chmod(0o600)
+    save_research_context(_context(_amended), **scope)
+    newest = save_research_context(context(profile_key="local", filing_inventory=None), **scope)
+    if latest == "damaged":
+        snapshot_path(tmp_path, newest).write_text("{}")
+
+    downloads = []
+    original = holdings_review_ui.printable_review
+
+    def capture(*args, **kwargs):
+        data = original(*args, **kwargs)
+        downloads.append(data.decode())
+        return data
+
+    monkeypatch.setattr(holdings_review_ui, "printable_review", capture)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    app = _open(tmp_path)
+    assert len(downloads) == 1
+    _section(app, "Financials")
+    for html in (downloads[0], _html(app)):
+        assert "multiples withheld" in html and "2026-03-31" in html
+        assert "15.0×" not in html and "20.0×" not in html
+    assert not any("0.89" in node.value for node in app.markdown)
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+
 def test_one_damaged_snapshot_does_not_block_verified_issuers(tmp_path, portfolio):
     from src.online_research_context_store import save_research_context
     from test_holdings_fundamentals import _context
@@ -242,3 +327,35 @@ def test_switching_out_of_private_mode_hides_panel_and_export(tmp_path, portfoli
     app.run()
     assert not app.exception and not any(e.label == "Portfolio review" for e in app.expander)
     assert not _html(app) and not app.get("download_button") and "hp-section" not in app.session_state
+
+
+def test_thesis_opens_exact_saved_question_offline_without_promoting_later_evidence(tmp_path, portfolio, monkeypatch):
+    from src import company_research_notes, dashboard, online_research_context_store
+    from src import online_research_tools_ui, sec_research_review_ui, sec_review_disposition
+    from src.sec_research_review import save_review
+    from test_multi_company_sec_review import capture
+
+    for module in (company_research_notes, online_research_context_store, online_research_tools_ui,
+                   sec_research_review_ui):
+        monkeypatch.setattr(module, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(dashboard, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(dashboard, "search_sec_company_candidates", lambda *a, **k: pytest.fail("Unexpected lookup"))
+    monkeypatch.setattr(sec_review_disposition, "datetime", _Clock)
+    issuer = portfolio[0][0]
+    ids = []
+    for i in range(3):
+        packet = capture(issuer.ticker, issuer.sec_cik, "local", f"2026-11-02T22:0{i}:00Z")
+        save_review(packet, tmp_path)
+        ids.append(packet["receipt_id"])
+    sec_review_disposition.save_disposition(tmp_path, "local", *ids[:2], "still_open", "Check reported margins.",
+                                            ticker=issuer.ticker)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    app = _open(tmp_path)
+    _section(app, "Thesis")
+    assert any("Check reported margins." in t.value for t in app.text)
+    next(b for b in app.button if b.key.startswith("hp-thesis-pair-")).click().run()
+    assert not app.exception and app.query_params["sec_pair"] == [".".join(ids[:2])]
+    assert app.query_params["notes_cik"] == [issuer.sec_cik]
+    assert any("Pinned SEC evidence comparison" in item.value for item in app.markdown)
+    assert all(any(identity in c.value for c in app.caption) for identity in ids[:2])
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}

@@ -46,7 +46,7 @@ def _source(value, issuer):
     return value
 
 
-def disclosure_summary(issuer, packet, *, today, inventory=None):
+def disclosure_summary(issuer, packet, *, today, inventory=None, filing_unavailable=False):
     """Validate each issuer independently. All EPS and adjustments use diluted USD per share."""
     if (not isinstance(packet, dict) or packet.get("ticker") != issuer.ticker
             or packet.get("sec_cik") != issuer.sec_cik or packet.get("currency") != "USD"):
@@ -105,15 +105,20 @@ def disclosure_summary(issuer, packet, *, today, inventory=None):
     if not isinstance(accession, str) or not re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession):
         raise ValueError("Invalid filing accession")
     status = "Independent transcription · SEC period not checked"
-    if inventory:
+    if filing_unavailable:
+        status = "Historical transcription · saved filing evidence could not be verified · multiples withheld"
+        close = None
+    elif inventory:
         if inventory.get("sec_cik") != issuer.sec_cik or inventory.get("ticker") != issuer.ticker:
             raise ValueError("Wrong filing inventory")
         latest_filings = inventory.get("latest") or {}
         current = latest_filings.get("quarterly") or {}
+        # Tied filings leave latest.annual empty. Their reporting periods still limit this quarter.
         annual = latest_filings.get("annual")
+        annuals = (annual,) if annual else inventory.get("periods", {}).get("annual", ())
         if (current.get("period_end") != end.isoformat() or current.get("form") != "10-Q"
                 or current.get("amendment") or current.get("accession") != accession
-                or (annual and _day(annual.get("period_end"), today) >= end)):
+                or any(_day(row.get("period_end"), today) >= end for row in annuals)):
             status = "Historical transcription · latest SEC period or filing does not match · multiples withheld"
             close = None
         else:
@@ -128,7 +133,7 @@ def disclosure_summary(issuer, packet, *, today, inventory=None):
                 adjusted_pe=close / adjusted if close and adjusted and adjusted > 0 else None)
 
 
-def load_disclosures(issuers, *, project_root, profile_key, today, inventories):
+def load_disclosures(issuers, *, project_root, profile_key, today, inventories, unavailable=()):
     if not positions_enabled(profile_key):
         return {}, ()
     try:
@@ -144,7 +149,7 @@ def load_disclosures(issuers, *, project_root, profile_key, today, inventories):
             continue
         try:
             summaries[key] = disclosure_summary(issuer, packets[issuer.sec_cik], today=today,
-                                                inventory=inventories.get(key))
+                                                inventory=inventories.get(key), filing_unavailable=key in unavailable)
         except (ArithmeticError, ValueError, TypeError, KeyError, AttributeError):
             warnings.append(f"{issuer.ticker} · Check the dates, amounts and identity in the private disclosures.")
     return summaries, tuple(warnings)

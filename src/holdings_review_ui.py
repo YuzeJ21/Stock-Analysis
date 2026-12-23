@@ -1,20 +1,24 @@
 """Local Research portfolio view. No implicit provider calls or order actions."""
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from html import escape
 from pathlib import Path
 
 from yaml import YAMLError
 
 from src import holdings_review as view
+from src.company_sec_online_preview import _utc_timestamp
 from src.config import AppConfig
 from src.holding_disclosures import load_disclosures
-from src.holdings_analytics import analyze_holdings
+from src.holdings_analytics import analyze_holdings, historical_close_day, opening_return
 from src.holdings_benchmarks import benchmark_review, render_benchmarks
-from src.holdings_profile import load_position_profile, positions_enabled
+from src.holdings_profile import load_position_profile, position_windows, positions_enabled
 from src.holdings_profile_ui import render_positions_editor
-from src.monitor_brief import note_query
-from src.online_research_context_store import list_research_contexts
-from src.personal_research_list import _workbench_query
+from src.holdings_price_refresh import render_price_refresh
+from src.monitor_brief import filing_baseline_time, holding_follow_ups, note_query
+from src.observation_recency import CURRENT_MAX_AGE_DAYS
+from src.online_filing_context import validated_filing_inventory
+from src.online_research_context_store import MAX_SNAPSHOTS_PER_SCOPE, list_research_contexts
+from src.personal_research_list import _workbench_query, latest_saved_filing_inventory
 
 
 _SECTIONS = ("Overview", "Performance", "Stress test", "Financials", "Valuation", "Thesis", "Setup")
@@ -23,28 +27,35 @@ _METHOD = ("USD stocks only. Historical changes assume the displayed quantities 
            "closes with unverified adjustment basis. Benchmark histories can include externally imported closes.")
 
 
-def _snapshots(st, issuers, scope):
-    saved = {}
+def _saved_research(st, issuers, scope):
+    """Only the latest save supplies figures. Earlier verified filings can still restrict them."""
+    saved, inventories, unavailable = {}, {}, set()
     for issuer in issuers:
+        key = issuer.ticker, issuer.sec_cik
         try:
-            matches = list_research_contexts(ticker=issuer.ticker, sec_cik=issuer.sec_cik, limit=1, **scope)
+            matches = list_research_contexts(ticker=issuer.ticker, sec_cik=issuer.sec_cik,
+                                             limit=MAX_SNAPSHOTS_PER_SCOPE, **scope)
+            if not matches:
+                continue
+            saved[key] = matches[0]
+            inventory = latest_saved_filing_inventory(matches, issuer)
+            if inventory:
+                inventories[key] = inventory
+            elif any(item["context"].get("filing_inventory") is not None for item in matches):
+                unavailable.add(key)
         except (OSError, TypeError, ValueError):
             st.warning(f"{issuer.ticker} · Could not verify the saved research. Other companies remain available.")
-            continue
-        if matches:
-            saved[issuer.ticker, issuer.sec_cik] = matches[0]
-    return saved
+            unavailable.add(key)
+    return saved, inventories, unavailable
 
 
-def _inventories(state, issuers, snapshots):
+def _inventories(state, issuers, saved_inventories):
     current = state.get("personal-sec-filings:local")
     wanted = {(issuer.ticker, issuer.sec_cik) for issuer in issuers}
     matches = {(row["ticker"], row["sec_cik"]): row["_filing_inventory"] for row in (current[1] if current else ())
                if row.get("status") == "checked" and row.get("_filing_inventory")
                and (row["ticker"], row["sec_cik"]) in wanted}
-    from src.company_sec_online_preview import _utc_timestamp
-    for key, snapshot in snapshots.items():
-        saved = snapshot["context"].get("filing_inventory")
+    for key, saved in saved_inventories.items():
         if saved and key in wanted:
             checked_at = _utc_timestamp(matches.get(key, {}).get("observed_at"))
             saved_at = _utc_timestamp(saved.get("observed_at"))
@@ -53,12 +64,68 @@ def _inventories(state, issuers, snapshots):
     return matches
 
 
+def _apply_prior_filing_checks(state, issuers, inventories, *, now):
+    """Retain evidence of supersession through outages without advertising an old source as live."""
+    stored = state.get("personal-sec-filings:local")
+    if not stored:
+        return inventories, set()
+    wanted = {(i.ticker, i.sec_cik) for i in issuers}
+    selected, prior = dict(inventories), set()
+    for row in stored[1]:
+        key = row["ticker"], row["sec_cik"]
+        if key not in wanted or row.get("status") == "checked":
+            continue
+        stamp = row["_history"][-1].get("filing_success_at") if row.get("_history") else row.get("_restriction_at")
+        if not stamp:
+            continue
+        inventory = validated_filing_inventory(row.get("_last_inventory"), ticker=key[0],
+                                               expected_cik=key[1], as_of=now, allow_historical=True)
+        if not inventory or inventory["observed_at"] != stamp:
+            continue
+        newer = _utc_timestamp(selected.get(key, {}).get("observed_at"))
+        if newer and newer > _utc_timestamp(inventory["observed_at"]):
+            continue
+        selected[key] = inventory
+        prior.add(key)
+    return selected, prior
+
+
 def _status(profile):
     label = "Confirmed positions" if profile.confirmed else "Estimates · unconfirmed positions"
     return f"{label} as of {profile.as_of} · {len(profile.positions)} holdings"
 
 
-def printable_review(result, summaries, profile, *, provenance=()):
+def _split_notice(result):
+    unknown = result.get("unknown_splits")
+    if unknown:
+        return (f"{', '.join(unknown)} · Older checks did not retain split dates. "
+                "Verify shares and cost per share or refresh prices before relying on the estimates.")
+    return ""
+
+
+def _position_timing(profile, result, windows=None):
+    if not result["as_of"]:
+        return ""
+    if profile.as_of and profile.as_of > result["as_of"]:
+        return (f"Positions dated {profile.as_of} are newer than the {result['as_of']} closes. "
+                "Values and returns apply the newer quantities to earlier prices. Refresh prices for a current comparison.")
+    if windows is None:
+        windows = position_windows(profile.history, result["horizons"])
+    notes = []
+    changed = [n for n, window in windows.items() if window["changes"]]
+    missing = [n for n, window in windows.items() if not window["opening"]]
+    for periods, label in ((changed, "Saved quantities changed within these windows"),
+                           (missing, "No saved quantities at the start")):
+        if periods:
+            names = ", ".join(n + (" session" if n == "1" else " sessions") for n in periods)
+            notes.append(f"{label} ({names}).")
+    if notes:
+        return " ".join(notes) + (" Returns and benchmark gaps assume the latest quantities throughout. "
+                                  "Actual account returns require dated trades and cash flows.")
+    return ""
+
+
+def printable_review(result, summaries, profile, *, provenance=(), windows=None):
     """Self-contained price and disclosure report. Exclude note contents and draft scenarios."""
     parts = ['<!doctype html><html lang="en"><head><meta charset="utf-8">',
              '<meta name="viewport" content="width=device-width, initial-scale=1">',
@@ -67,7 +134,18 @@ def printable_review(result, summaries, profile, *, provenance=()):
              '<title>Private portfolio review</title><style>body{font:15px/1.5 system-ui;color:#17342c;'
              'max-width:1050px;margin:2rem auto;padding:0 1rem}h2{break-after:avoid}</style></head><body>',
              '<h1>Private portfolio review</h1>', f'<p>{escape(_status(profile))}</p>',
-             f'<p>{_METHOD}</p>', view.overview(result), view.performance(result)]
+             f'<p>{_METHOD}</p>']
+    if result.get("historical"):
+        parts.append(f'<h2>Historical prices only · {escape(result["as_of"])}</h2>'
+                     '<p>Expired closes. No current valuation or subsequent disclosures are included.</p>')
+        summaries = {}
+    if note := _split_notice(result):
+        parts.append(f'<p>{escape(note)}</p>')
+    if windows is None:
+        windows = position_windows(profile.history, result["horizons"])
+    if note := _position_timing(profile, result, windows):
+        parts.append(f'<p><strong>{escape(note)}</strong></p>')
+    parts += [view.overview(result), view.performance(result, windows)]
     for line in provenance:
         parts.append(f'<small>{escape(line)}</small><br>')
     for symbol in ("QQQ", "SPY"):
@@ -77,13 +155,45 @@ def printable_review(result, summaries, profile, *, provenance=()):
     return ''.join(parts).encode("utf-8")
 
 
+def _show_filing_comparison(st, issuer, evidence, row, update, *, now):
+    from src.holdings_sources import render_thesis_documents
+    from src.personal_filing_check import filing_comparison_gaps
+
+    if not row or row.get("status") != "checked" or issuer != evidence.issuer:
+        return
+    baseline = filing_baseline_time(issuer, evidence)
+    if baseline is None or baseline > now:
+        st.caption("No verified SEC baseline. Save a Workbench observation with filings to compare later checks.")
+        return
+    checked = _utc_timestamp(row.get("observed_at"))
+    if not checked or checked > now:
+        st.caption("The SEC check date could not be verified. Refresh in Monitor.")
+        return
+    if checked < baseline:
+        st.caption(f"SEC check {checked:%Y-%m-%d %H:%M} UTC predates saved evidence "
+                   f"from {baseline:%Y-%m-%d %H:%M} UTC. Refresh in Monitor before comparing.")
+        return
+    gaps = filing_comparison_gaps(row)
+    if gaps:
+        st.caption(f"Comparison incomplete · SEC checked {row['observed_at'][:10]}. "
+                   "See Filing links and source details in Monitor.")
+        for reason in gaps:
+            st.caption(reason)
+    if update and (update.periodic or update.current_reports):
+        render_thesis_documents(st, issuer, evidence, row, now=now)
+
+
 def _thesis(st, issuers, rows, updates, summaries, snapshots, today):
-    by_issuer = {(i.ticker, i.sec_cik): follow for i, _, follow in rows}
+    from src.holdings_sources import render_thesis_questions
+
+    by_issuer = {(i.ticker, i.sec_cik): (evidence, follow) for i, evidence, follow in rows}
+    stored = st.session_state.get("personal-sec-filings:local")
+    checked = {(r["ticker"], r["sec_cik"]): r for r in stored[1]} if stored else {}
     st.markdown("#### Thesis reviews")
     st.caption("Research questions are prompts. Only entries you save in Research Notes count as your thesis or review.")
     for issuer in issuers:
         key = issuer.ticker, issuer.sec_cik
-        follow = by_issuer[key]
+        evidence, follow = by_issuer[key]
         journal = follow.journal
         update = updates.get(key)
         with st.container(border=True):
@@ -103,12 +213,10 @@ def _thesis(st, issuers, rows, updates, summaries, snapshots, today):
                         st.text(f"{label} · {entries[-1].summary}", width="stretch")
             else:
                 st.caption("No saved thesis.")
-            if update and (update.periodic or update.current_reports):
-                st.caption("A new filing is ready in the filing review queue.")
+            _show_filing_comparison(st, issuer, evidence, checked.get(key), update, now=datetime.now(timezone.utc))
             if key in summaries:
                 st.text("Review question · " + summaries[key]["question"], width="stretch")
-            for question in follow.open_questions[:3]:
-                st.text(f"Open filing question · {question.text}", width="stretch")
+            render_thesis_questions(st, issuer, follow, today=today)
             with st.container(horizontal=True):
                 st.button(f"Open {issuer.ticker} notes", key="hp-notes-" + issuer.sec_cik,
                           on_click=st.query_params.from_dict, args=(note_query(issuer),))
@@ -118,30 +226,96 @@ def _thesis(st, issuers, rows, updates, summaries, snapshots, today):
                               on_click=st.query_params.from_dict, args=(query,))
 
 
-def _performance(st, result, checks, benchmarks):
-    st.html(view.performance(result))
+def _follow_ups(st, result, rows, updates, checks, *, confirmed):
+    summary = holding_follow_ups(result, rows, updates, checks, now=datetime.now(timezone.utc))
+    if not summary or not summary["categories"]:
+        return
+    tickers, weight = summary["flagged"]
+    gaps = len(summary["gaps"][0])
+    label = f"Research follow-ups · {len(tickers)} of {summary['total']} holdings"
+    if tickers and weight is not None:
+        label += f" · {view.pct(weight, signed=False)} of stock value" + ("" if confirmed else " (estimate)")
+    if gaps:
+        label += f" · {gaps} with evidence gaps"
+    with st.expander(label, key="hp-follow-ups"):
+        st.html(view.follow_up_table(summary))
+        st.caption("Follow-ups count each holding once across filing updates, thesis deadlines and open questions. "
+                   "Evidence gaps are counted separately. Categories can overlap.")
+        if "Filings since baseline" in summary["categories"] or "Filing comparison incomplete" in summary["categories"]:
+            st.caption("Filing changes compare the last successful SEC check with your saved baseline. "
+                       "See Latest filings and prices for dates, documents and gaps.")
+        if weight is None:
+            st.caption("Weights require verified closes on the same date for every holding.")
+        else:
+            st.caption(f"Stock weights use {result['as_of']} closes. Cash is excluded.")
+        if "Check predates saved evidence" in summary["categories"]:
+            st.caption("Refresh in Monitor to compare against the more recent Workbench observation.")
+        if "SEC check needed" in summary["categories"]:
+            st.caption("A filing check is missing, incomplete or over 24 hours old. "
+                       "Use Latest filings and prices to check again.")
+        with st.container(horizontal=True):
+            st.button("Review held theses", key="hp-go-thesis", on_click=st.session_state.__setitem__,
+                      args=("hp-section", "Thesis"))
+            st.button("Inspect financial evidence", key="hp-go-financials", on_click=st.session_state.__setitem__,
+                      args=("hp-section", "Financials"))
+
+
+def _performance(st, result, checks, benchmarks, windows):
+    st.html(view.performance(result, windows))
     with st.container(horizontal=True):
         period = st.radio("Attribution window", ("1", "5", "21"), index=2, horizontal=True,
                           format_func=lambda v: v + (" session" if v == "1" else " sessions"), key="hp-window")
         fund = st.radio("Compare with", ("QQQ", "SPY"), horizontal=True, key="hp-fund")
+    if changes := windows.get(period, {}).get("changes"):
+        st.markdown("**Saved share changes in this window**")
+        st.dataframe([{"Effective date": day, "Company": ticker, "CIK": cik, "Change": kind}
+                      for day, (ticker, cik), kind in changes], hide_index=True, width="stretch")
+        st.caption("These edits can include corrections. See Setup → Position history for the price and share effects.")
     st.html(view.attribution(result["horizons"][period], fund))
     from src.holdings_chart import render_price_path
     render_price_path(st, result, checks, benchmarks, window=period)
 
 
 def _analysis(st, profile, checks, scope, today, section):
+    prior = historical_close_day(profile.positions, checks, today=today, positions_as_of=profile.as_of)
+    historical = False
+    if prior and profile.as_of and profile.as_of <= prior.isoformat():
+        historical = st.checkbox(f"Review expired closes from {prior} as history",
+                                 key=f"hp-historical:{prior}:{profile.revision}")
+        if historical:
+            st.warning(f"Historical prices only · {prior}. These closes have expired. "
+                       "Results use the displayed position sheet and exclude subsequent company disclosures.")
     shock = -20
     if section == "Stress test":
         shock = st.slider("Hypothetical price change (%)", -100, 100, -20, 5, key="hp-shock")
     path = Path(scope["project_root"]) / "config.yaml"
     try:
         config = AppConfig.load(path) if path.is_file() else AppConfig({})
-        benchmarks, sources = benchmark_review(**scope, today=today)
+        benchmarks, sources = benchmark_review(**scope, today=prior if historical else today)
         result = analyze_holdings(profile.positions, checks, today=today, benchmarks=benchmarks,
-                                  shock_pct=shock, config=config)
+                                  shock_pct=shock, config=config, historical=historical, positions_as_of=profile.as_of)
     except (OSError, YAMLError, AttributeError, TypeError, ValueError):
         st.warning("Check the position identities, concentration settings and dates before comparing prices.")
         return None
+    if note := _split_notice(result):
+        st.caption(note)
+    for row in result["positions"]:
+        if row["reason"] and "split" in row["reason"] and section != "Overview":
+            st.warning(f"{row['ticker']} · {row['reason']}")
+    if not historical and result["as_of"]:
+        age = (today - date.fromisoformat(result["as_of"])).days
+        if age >= CURRENT_MAX_AGE_DAYS - 1:
+            warning = (f"Closes dated {result['as_of']} are {age} calendar days old. "
+                       f"Portfolio totals expire after {CURRENT_MAX_AGE_DAYS} days. Refresh prices in Overview.")
+            st.warning(warning)
+            sources = (warning, *sources)
+    windows = position_windows(profile.history, result["horizons"])
+    if section != "Stress test" and any(w["changes"] and w["opening"] for w in windows.values()):
+        for period, window in windows.items():
+            if window["opening"]:
+                window["comparison"] = opening_return(window["opening"], result, period, checks, today=today)
+    if note := _position_timing(profile, result, windows):
+        st.warning(note)
     if section == "Stress test":
         selected = ()
         if result["totals"]["value"] and len(result["positions"]) > 2:
@@ -149,15 +323,16 @@ def _analysis(st, profile, checks, scope, today, section):
                                       placeholder="Choose two or more holdings", key="hp-group")
         st.html(view.stress(result, selected))
     elif section == "Performance":
-        _performance(st, result, checks, benchmarks)
+        _performance(st, result, checks, benchmarks, windows)
     else:
         st.html(view.overview(result))
-        st.html(view.performance(result))
+        st.html(view.performance(result, windows))
     st.caption(_METHOD)
     if section != "Stress test":
         for line in sources:
-            st.caption(line)
-    return result, sources
+            if line.startswith(("QQQ", "SPY")):
+                st.caption(line)
+    return result, sources, windows
 
 
 def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
@@ -169,47 +344,88 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
         today = datetime.now(timezone.utc).date()
         scope = dict(profile_key=profile_key, project_root=project_root)
         tracked = tuple(issuer for issuer, _, _ in rows)
+        identities = tuple((i.ticker, i.sec_cik) for i in tracked)
+        stored = st.session_state.get("personal-sec-filings:local")
+        unverified = st.session_state.get("personal-sec-filings:local:unverified") == identities
+        if unverified:
+            # A transient check cannot establish whether a previous split or amendment was omitted.
+            checks = {}
+            st.warning("Portfolio prices, financial comparisons and filing-based valuations are withheld until "
+                       "Monitor history can be verified. You can still open saved evidence in Thesis.")
+        elif stored and stored[0] == identities:
+            # A membership change clears all price checks. Only the earlier
+            # split restriction can reach Setup until the next explicit check.
+            limits = {(row["ticker"], row["sec_cik"]): {"split_review_date": row["_pending_split"]}
+                      for row in stored[1] if not row.get("_history") and row.get("_pending_split")}
+            checks = {**checks, **limits}
         try:
             profile = load_position_profile(profile_key, tracked, project_root=project_root)
         except (ValueError, OSError):
             st.warning("The private position sheet could not be verified. Check the tracked list and reopen Monitor.")
             return
         if profile.unmatched or not profile.positions:
-            render_positions_editor(st, tracked, **scope)
+            render_positions_editor(st, tracked, checks=checks, today=today, **scope)
             return
         index = {(issuer.ticker, issuer.sec_cik): issuer for issuer in tracked}
         issuers = tuple(index[row.identity] for row in profile.positions)
         section = st.radio("Portfolio view", _SECTIONS, horizontal=True, key="hp-section", label_visibility="collapsed")
         st.caption(_status(profile) + (" · Edit in Setup." if not profile.confirmed else ""))
         if section == "Setup":
-            render_positions_editor(st, tracked, **scope)
+            render_positions_editor(st, tracked, checks=checks, today=today, **scope)
             render_benchmarks(st, today=today, **scope)
             st.caption("Update company closes in Monitor → Latest filings and prices. "
                        "Update Workbench statements and peers in Financials.")
             return
+        if section == "Overview":
+            render_price_refresh(st, tracked, **scope, today=today)
         if section in ("Overview", "Performance", "Stress test"):
             analysis = _analysis(st, profile, checks, scope, today, section)
             if not analysis or section != "Overview":
                 return
-            result, sources = analysis
+            result, sources, windows = analysis
+            _follow_ups(st, result, rows, updates, checks, confirmed=profile.confirmed)
         if section == "Financials":
             from src.holdings_refresh import render_holdings_refresh
             render_holdings_refresh(st, issuers, **scope)
-        snapshots = _snapshots(st, issuers, scope)
-        inventories = _inventories(st.session_state, issuers, snapshots)
-        summaries, warnings = load_disclosures(issuers, **scope, today=today, inventories=inventories)
+        if section == "Overview" and result["historical"]:
+            st.download_button("Download historical price review",
+                               data=printable_review(result, {}, profile, provenance=sources, windows=windows),
+                               file_name=f"portfolio-history-{result['as_of']}.html", mime="text/html",
+                               key="hp-history-export", on_click="ignore")
+            return
+        snapshots, saved_inventories, unavailable = _saved_research(st, issuers, scope)
+        if unverified:
+            unavailable.update(identities)
+            if section in ("Financials", "Valuation"):
+                snapshots = {}
+        inventories, prior = _apply_prior_filing_checks(
+            st.session_state, issuers, _inventories(st.session_state, issuers, saved_inventories),
+            now=datetime.now(timezone.utc))
+        if prior:
+            dates = ", ".join(f"{key[0]} ({inventories[key]['observed_at'][:10]})" for key in sorted(prior))
+            notice = (f"Latest Monitor filing check incomplete for {dates}. The listed dates are the last verified "
+                      "checks. Previously superseded figures remain withheld.")
+            st.warning(notice)
+            if section == "Overview":
+                sources = (*sources, notice)
+        summaries, warnings = load_disclosures(issuers, **scope, today=today, inventories=inventories,
+                                              unavailable=unavailable)
         for message in warnings:
             st.warning(message)
         if section == "Overview":
             st.caption("The private download includes positions, benchmark attribution, a −20% stress test and "
                        "available transcribed disclosures. Journal entries and unsaved scenarios stay out.")
-            report = printable_review(result, summaries, profile, provenance=sources)
+            report = printable_review(result, summaries, profile, provenance=sources, windows=windows)
             st.download_button("Download private review", data=report,
                                file_name="portfolio-review.html", mime="text/html", key="hp-export", on_click="ignore")
             return
         if section == "Financials":
             from src.holdings_fundamentals import render_holdings_fundamentals
-            render_holdings_fundamentals(st, issuers, snapshots, today=today, inventories=inventories, **scope)
+            from src.holdings_sources import render_source_search
+            render_source_search(st, issuers, rows, summaries, inventories, today=today,
+                                 profile_key=profile_key, prior_checks=prior)
+            render_holdings_fundamentals(st, issuers, snapshots, today=today, inventories=inventories,
+                                         prior_checks=prior, **scope)
             if summaries:
                 st.html(view.disclosures(summaries))
         elif section == "Valuation":

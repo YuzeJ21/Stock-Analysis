@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 
+from src.company_sec_online_preview import _utc_timestamp
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_company_prices import price_source_url
-from src.personal_research_list import FilingUpdates
+from src.personal_research_list import FilingUpdates, question_stamp
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,78 @@ def price_review(issuer, status, today):
     return PriceReview(amount, label, tuple(changes), url, tuple(periods))
 
 
+def has_filing_baseline(issuer, evidence):
+    """A standalone annual review does not establish a submissions cutoff."""
+    inventory = evidence.saved_inventory.inventory
+    return (inventory is not None and not evidence.saved_inventory.unavailable
+            and (inventory.get("ticker"), inventory.get("sec_cik")) == (issuer.ticker, issuer.sec_cik))
+
+
+def filing_baseline_time(issuer, evidence):
+    if issuer != evidence.issuer or not has_filing_baseline(issuer, evidence):
+        return None
+    return _utc_timestamp(evidence.saved_inventory.inventory.get("observed_at"))
+
+
+def check_predates_baseline(issuer, evidence, observed_at):
+    baseline = filing_baseline_time(issuer, evidence)
+    stamp = _utc_timestamp(observed_at)
+    return bool(baseline and stamp and stamp < baseline)
+
+
+def holding_follow_ups(result, rows, updates, checks, *, now):
+    """Show what part of the displayed stocks has a follow-up, independently of research gaps."""
+    if result["historical"]:
+        return None
+    names = {(r["ticker"], r["sec_cik"]): r["weight_pct"] for r in result["positions"]}
+    tracked = {(i.ticker, i.sec_cik): (i, evidence, follow) for i, evidence, follow in rows}
+    tasks = {"Filings since baseline": [], "Thesis review due": [], "Open filing questions": []}
+    gaps = {"Missing filing baseline": [], "SEC check needed": [], "Filing comparison incomplete": [],
+            "Check predates saved evidence": [], "Incomplete private records": []}
+    for key in names:
+        if key not in tracked:
+            gaps["Incomplete private records"].append(key)
+            continue
+        issuer, evidence, follow = tracked[key]
+        check = checks.get(key) or {}
+        stamp = _utc_timestamp(check.get("filing_success_at"))
+        checked = check.get("filing_status") == "checked" and stamp is not None and stamp <= now
+        if not checked or now - stamp > timedelta(hours=24):
+            gaps["SEC check needed"].append(key)
+        baseline = filing_baseline_time(issuer, evidence)
+        if baseline is None or baseline > now:
+            gaps["Missing filing baseline"].append(key)
+        elif checked and stamp < baseline:
+            gaps["Check predates saved evidence"].append(key)
+        elif checked:
+            update = updates.get(key, FilingUpdates())
+            reports = (*update.periodic, *update.current_reports)
+            matching = [item for item in reports if _utc_timestamp(item.observed_at) == stamp]
+            if matching:
+                tasks["Filings since baseline"].append(key)
+            if len(matching) != len(reports) or check.get("filing_comparison_incomplete"):
+                gaps["Filing comparison incomplete"].append(key)
+        if follow.journal_due and follow.journal_due <= now.date().isoformat():
+            tasks["Thesis review due"].append(key)
+        questions = sum(question_stamp(issuer, question, cutoff=now) is not None for question in follow.open_questions)
+        if questions:
+            tasks["Open filing questions"].append(key)
+        if (questions != len(follow.open_questions) or follow.note_status == "unavailable"
+                or follow.question_scope_status in {"unavailable", "incomplete"}):
+            gaps["Incomplete private records"].append(key)
+
+    def group(keys):
+        unique = tuple(dict.fromkeys(keys))
+        weight = None
+        if result["as_of"] and all(v is not None for v in names.values()):
+            weight = sum(names[key] for key in unique)
+        return tuple(ticker for ticker, _ in unique), weight
+
+    return dict(total=len(names), flagged=group(key for keys in tasks.values() for key in keys),
+                gaps=group(key for keys in gaps.values() for key in keys),
+                categories={label: group(keys) for label, keys in (tasks | gaps).items() if keys})
+
+
 def note_query(issuer):
     return dict(mode="research", page="company-workbench", ticker=issuer.ticker, section="notes",
                 notes_cik=issuer.sec_cik)
@@ -116,7 +189,7 @@ def review_events(rows, updates, *, today, days):
             continue
         checked = updates.get((ticker, cik), FilingUpdates())
         seen = set()
-        for filing in (evidence.current, checked.periodic, *checked.current_reports):
+        for filing in (evidence.current, *checked.periodic, *checked.current_reports):
             if filing is None:
                 continue
             day = _day(filing.filed)
@@ -126,6 +199,8 @@ def review_events(rows, updates, *, today, days):
                 continue
             seen.add(key)
             tag = " · Results of operations" if getattr(filing, "results_item", False) else ""
+            if filing is not evidence.current and check_predates_baseline(issuer, evidence, filing.observed_at):
+                tag += " · Earlier SEC check"
             recent.append(ReviewEvent(day, ticker, cik, "Filing", filing.form + tag, "SEC",
                           evidence.workbench_query if filing is evidence.current else None,
                           getattr(filing, "filing_url", "") or filing.source_url))

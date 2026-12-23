@@ -9,8 +9,8 @@ from statistics import pstdev
 import pytest
 
 from src.config import AppConfig
-from src.holdings_analytics import analyze_holdings
-from src.holdings_profile import Position
+from src.holdings_analytics import analyze_holdings, historical_close_day, opening_return
+from src.holdings_profile import Position, PositionSnapshot
 from src.online_company_prices import price_source_url
 
 
@@ -97,6 +97,34 @@ def test_use_only_exact_issuer_and_shared_current_close():
     assert "date" in review["reason"].lower()
     old = analyze_holdings((A,), checks, today=TODAY + timedelta(days=8))
     assert old["positions"][0]["close"] is None
+
+
+@pytest.mark.parametrize("index", [0, 5, -1])
+def test_opening_mix_requires_the_same_verified_prices_for_shared_holdings(index):
+    checks = {key: dict(status, last_split=None) for key, status in _prices().items()}
+    report = _review(checks, positions_as_of=DAYS[-1])
+    sheet = PositionSnapshot((replace(A, shares=5), B), DAYS[0], True)
+    assert opening_return(sheet, report, "21", checks, today=TODAY)[0] == pytest.approx(10)
+    changed = checks[A.identity]
+    changed["closes"][index] = (DAYS[index], 1000)
+    if index == -1:
+        changed["close"] = 1000
+    opening, reason = opening_return(sheet, report, "21", checks, today=TODAY)
+    assert opening is None and reason
+    if index != -1:
+        assert opening_return(sheet, report, "5", checks, today=TODAY)[1] is None
+
+
+def test_historical_replay_rejects_quantities_dated_after_the_common_close():
+    checks = _prices()
+    for status in checks.values():
+        status.update(price_status="stale", original_price_status="checked",
+                      price_success_at=DAYS[-1] + "T23:00:00Z")
+    later = TODAY + timedelta(days=8)
+    assert historical_close_day((A, B), checks, today=later, positions_as_of=DAYS[-1]) == TODAY
+    assert historical_close_day((A, B), checks, today=later, positions_as_of=later.isoformat()) is None
+    with pytest.raises(ValueError, match="historical review"):
+        analyze_holdings((A, B), checks, today=later, historical=True, positions_as_of=later.isoformat())
 
 
 def test_zero_and_unknown_basis_have_separate_cost_rules():

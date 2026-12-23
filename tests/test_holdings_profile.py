@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from decimal import Decimal
 from hashlib import sha256
 import json
 import os
@@ -32,6 +33,111 @@ def _position(issuer, shares=0.25, basis=None):
 
 def _path(root):
     return root / "outputs/local/personal-research-lists/local.positions.json"
+
+
+def _write_packet(root, packet):
+    packet.pop("sha256", None)
+    packet["sha256"] = sha256(sheet._json(packet)).hexdigest()
+    path = _path(root)
+    path.write_bytes(sheet._json(packet) + b"\n")
+    path.chmod(0o600)
+
+
+def test_v1_reads_without_migration_until_edit_and_keeps_provisional_versions(tmp_path):
+    tracked = _add(tmp_path)
+    row = _position(tracked[0], 1.3, 0)
+    _write_packet(tmp_path, dict(schema="personal-positions-v1", profile_key="local",
+                                  positions=[vars(row)], as_of="2025-02-12", confirmed=False))
+    original_bytes = _path(tmp_path).read_bytes()
+    loaded = _load(tmp_path, tracked)
+    original = sheet.PositionSnapshot((row,), "2025-02-12", False)
+    assert loaded.history == (original,)
+    assert _path(tmp_path).read_bytes() == original_bytes
+    correction = _save(tmp_path, tracked, (row,), as_of=original.as_of, revision=loaded.revision)
+    revised = sheet.PositionSnapshot((row,), original.as_of, True)
+    assert correction.history == (original, revised)
+    assert sheet.position_changes(original, revised) == ()
+    assert json.loads(_path(tmp_path).read_bytes())["schema"] == "personal-positions-v2"
+    assert _save(tmp_path, tracked, (row,), as_of=original.as_of, revision=correction.revision) == correction
+    edited = _position(tracked[0], 1.1, None)
+    latest = _save(tmp_path, tracked, (edited,), as_of="2025-02-18", revision=correction.revision)
+    assert _load(tmp_path, tracked) == latest
+    assert latest.history == (original, revised, sheet.PositionSnapshot((edited,), "2025-02-18", True))
+    change, = sheet.position_changes(revised, latest.history[-1])
+    assert change.before == row and change.after == edited and change.shares_delta == Decimal("-0.2")
+    with pytest.raises(ValueError):
+        sheet.position_changes(latest.history[-1], revised)
+    with pytest.raises(ValueError):
+        _save(tmp_path, tracked, (), as_of="2025-02-15", revision=latest.revision)
+    assert _load(tmp_path, tracked) == latest
+
+
+def test_quantity_change_preserves_ticker_reassignment_and_basis_only_edits(tmp_path):
+    _add(tmp_path)
+    tracked = _add(tmp_path, "OTHER", "0000009999")
+    rows = tuple(_position(issuer, 2) for issuer in tracked)
+    _save(tmp_path, tracked, rows, as_of="2025-01-01")
+    remove_research_issuer("local", "0000001234", project_root=tmp_path)
+    changed = _add(tmp_path, "FICT", "0000002222")
+    held = _load(tmp_path, changed)
+    assert held.history[-1].positions == rows and len(held.unmatched) == 1
+    replacement = tuple(_position(issuer, 2, 0) for issuer in changed)
+    profile = _save(tmp_path, changed, replacement, as_of="2025-01-01",
+                    revision=held.revision, remove_unmatched=True)
+    delta = {item.identity: item for item in sheet.position_changes(*profile.history)}
+    assert delta["FICT", "0000001234"].after is None
+    assert delta["FICT", "0000001234"].shares_delta == -2
+    assert delta["FICT", "0000002222"].before is None
+    assert delta["FICT", "0000002222"].shares_delta == 2
+    basis = delta["OTHER", "0000009999"]
+    assert basis.shares_delta == 0 and basis.before.cost_basis is None and basis.after.cost_basis == 0
+    empty = _save(tmp_path, changed, (), as_of="2025-01-02", revision=profile.revision)
+    assert not empty.positions and len(empty.history) == 3
+    assert all(change.after is None for change in sheet.position_changes(*empty.history[-2:]))
+
+
+@pytest.mark.parametrize("fault", ("shape", "invalid_row", "identity", "out_of_order", "metadata", "too_many"))
+def test_invalid_history_blocks_read_and_replacement(tmp_path, monkeypatch, fault):
+    tracked = _add(tmp_path)
+    _save(tmp_path, tracked, (_position(tracked[0]),), as_of="2025-01-01")
+    _save(tmp_path, tracked, (_position(tracked[0], 2),), as_of="2025-01-02")
+    packet = json.loads(_path(tmp_path).read_bytes())
+    old = packet["history"][0]
+    if fault == "shape":
+        packet["history"] = old
+    elif fault == "invalid_row":
+        old["positions"][0]["shares"] = 0
+    elif fault == "identity":
+        old["positions"].append(old["positions"][0])
+    elif fault == "out_of_order":
+        old["as_of"] = "2025-01-03"
+    elif fault == "metadata":
+        old["profile_key"] = "default"
+    else:
+        monkeypatch.setattr(sheet, "_MAX_VERSIONS", 1)
+    _write_packet(tmp_path, packet)
+    original = _path(tmp_path).read_bytes()
+    with pytest.raises(ValueError):
+        _load(tmp_path, tracked)
+    with pytest.raises(ValueError):
+        _save(tmp_path, tracked, ())
+    assert _path(tmp_path).read_bytes() == original
+
+
+def test_history_capacity_does_not_evict_an_old_sheet(tmp_path, monkeypatch):
+    tracked = _add(tmp_path)
+    row = _position(tracked[0])
+    saved = _save(tmp_path, tracked, (row,))
+    monkeypatch.setattr(sheet, "_MAX_VERSIONS", 1)
+    assert _save(tmp_path, tracked, (row,), revision=saved.revision) == saved
+    with pytest.raises(sheet.PositionHistoryFull):
+        _save(tmp_path, tracked, (), revision=saved.revision)
+    assert _load(tmp_path, tracked) == saved
+    monkeypatch.setattr(sheet, "_MAX_VERSIONS", 2)
+    monkeypatch.setattr(sheet, "_MAX_BYTES", _path(tmp_path).stat().st_size)
+    with pytest.raises(sheet.PositionHistoryFull):
+        _save(tmp_path, tracked, (), revision=saved.revision)
+    assert _load(tmp_path, tracked) == saved
 
 
 def test_read_empty_writes_nothing_and_missing_basis_is_distinct_from_zero(tmp_path):
@@ -174,7 +280,8 @@ def _app():
 
     root = Path(st.session_state["root"])
     tracked = load_research_list("local", project_root=root)
-    render_positions_editor(st, tracked, profile_key="local", project_root=root)
+    render_positions_editor(st, tracked, profile_key="local", project_root=root,
+                            checks=st.session_state.get("test_checks"))
 
 
 def _start(root):

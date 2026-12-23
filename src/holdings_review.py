@@ -88,7 +88,7 @@ def overview(result):
         _card("Stock value", money(totals["value"]), result["as_of"] or "Check price dates"),
         _card("Unrealized change", money(totals["pnl"], signed=True),
               pct(totals["pnl_pct"]) if totals["cost"] is not None else "Incomplete cost basis"),
-        _card("21-session return", pct(h["return_pct"]), money(h["pnl"], signed=True)),
+        _card("21-session price return", pct(h["return_pct"]), money(h["pnl"], signed=True)),
         _card("21-session volatility", pct(totals["volatility_pct"], signed=False), "Annualized · historical"),
     ]
     html = '<div class="hp-cards">' + "".join(cards) + "</div>"
@@ -110,7 +110,49 @@ def overview(result):
     return _wrap(html)
 
 
-def performance(result):
+def follow_up_table(summary):
+    rows = [(name, ", ".join(tickers), pct(weight, signed=False))
+            for name, (tickers, weight) in summary["categories"].items()]
+    return _wrap(_table("Research follow-ups by holding", ("Reason", "Holdings", "Stock weight"), rows))
+
+
+def _share_history(result, windows):
+    if not windows:
+        return ""
+    rows, holds = [], []
+    compare = any("comparison" in window for window in windows.values())
+    for period, window in windows.items():
+        horizon = result["horizons"][period]
+        sheet = window["opening"]
+        opening = "No opening sheet"
+        if sheet:
+            opening = sheet.as_of + ("" if sheet.confirmed else " · Provisional")
+        count = len(window["changes"])
+        label = f"{count} recorded" if count else "None recorded" if sheet else "Unknown"
+        name = period + (" session" if period == "1" else " sessions")
+        row = [name, horizon["start"], horizon["end"], opening, label]
+        if compare:
+            latest = horizon["return_pct"]
+            earlier, reason = window.get("comparison", (None, None))
+            if reason:
+                holds.append(f"{name} · {reason}")
+            gap = latest - earlier if earlier is not None else None
+            row.extend((pct(earlier), pct(latest), pct(gap, unit=" pp")))
+        rows.append(row)
+    columns = ["Window", "First close", "Last close", "Sheet at or before start", "Share changes"]
+    if compare:
+        columns.extend(("Opening mix return", "Latest mix return", "Difference"))
+    explanation = ("Each column holds its own quantities fixed over the same closes. Difference is latest minus "
+                   "opening price return in percentage points. These scenarios exclude trades and cash flows."
+                   if compare else "Returns use the displayed shares throughout.")
+    return ('<h4>Saved quantities behind the comparison</h4>'
+            + _table("Saved positions by return window", columns, rows)
+            + "".join(f"<small>{_e(line)}</small>" for line in holds)
+            + f'<small>{explanation} Each addition, removal or quantity change counts once per holding per date. '
+              'Only the last correction each day counts. A missing opening sheet leaves earlier quantities unknown.</small>')
+
+
+def performance(result, windows=None):
     rows = [(r["ticker"], *(pct(r["returns_pct"][i]) for i in ("1", "5", "21")),
              pct(r["volatility_pct"], signed=False), pct(r["drawdown_pct"])) for r in result["positions"]]
     horizons = [result["horizons"][i] for i in ("1", "5", "21")]
@@ -123,7 +165,8 @@ def performance(result):
     return _wrap(_table("Closing price performance", ("Series", "1 session", "5 sessions", "21 sessions",
                         "Volatility", "Max drawdown"), rows) + "<small>USD closes. Risk measures use 21 sessions. "
                         "Volatility is annualized over 252 sessions. Drawdown is the largest decline from a prior "
-                        "closing high within this window. A dash means no supported measurement.</small>")
+                        "closing high within this window. A dash means no supported measurement.</small>"
+                        + _share_history(result, windows))
 
 
 def attribution(horizon, benchmark):

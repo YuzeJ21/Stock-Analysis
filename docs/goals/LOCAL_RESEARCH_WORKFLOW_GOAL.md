@@ -100,8 +100,11 @@ ticker and exchange. Withhold prices when listings conflict, and show filing and
 price outcomes separately. Preserve verified observations and the latest 40
 attempts per company in the private profile. Use atomic replacement with a
 revision check so a slower request cannot overwrite newer work. Editing the
-tracked list invalidates these checks. Keep the local command read-only by
-default and require an explicit refresh or retry action for any provider call.
+tracked list clears prices, current checks and attempt counts. On the Mac,
+only continuously tracked ticker and CIK pairs retain verified filing inventories
+and split dates to keep earlier restrictions in force. A removed company starts
+fresh if added again. Keep the local command read-only by default and require
+an explicit refresh or retry action for any provider call.
 
 Verify the empty list, completed closes, individual holds, provider failures,
 and results after a change to the tracked list. Check that opening Monitor and
@@ -186,6 +189,45 @@ Workbench. Revalidate that exact issuer and snapshot on selection, add only
 to the current profile's watchlist, and preserve the open filing pair and
 section. Verify the owner action offline. Keep tracking unavailable when issuer
 identity fails verification or the workspace allows retained evidence only.
+
+## Portfolio research priorities
+
+The December 22 review puts a dependable daily comparison ahead of additional valuation models. The local view compares dated positions, separates price and quantity effects, refreshes company and fund prices together and reopens dated historical prices. Monitor preserves split dates across delayed prices and unrelated watchlist edits. Known fund splits also limit provider and imported benchmark comparisons. Both editors require review when advancing a saved holding across a known split. Keep these distinctions visible in the application and its exports.
+
+| Reference workflow | What the local app can explain | Decision |
+| --- | --- | --- |
+| [Koyfin portfolio entry](https://www.koyfin.com/help/release-notes/v3-28-table-views-portfolio-import/) and [model attribution](https://www.koyfin.com/help/release-notes/attribution-in-model-portfolios/) | A reviewed three-column sheet, holding-level changes and dollar gaps against two funds. The app lacks benchmark constituent weights. | Keep issuer matching and the preview. Reserve sector allocation and selection effects for data with dated constituents and weights. |
+| [Sharesight contribution analysis](https://help.sharesight.com/ca/contribution-analysis-report/) and [individual holdings](https://help.sharesight.com/us/show_holding/) | The change in value can be separated into price and quantity effects. Actual distributions, cash flows and realized gains are unknown. | Keep the constant-share assumption next to each affected period. Never infer trade dates from sheet edits. |
+| [Stock Analysis performance history](https://stockanalysis.com/help/accounts-and-billing/portfolio-performance-chart/) | For 1, 5 and 21 sessions, Monitor shows the opening sheet and recorded share changes. When quantities change, it compares the opening and latest holdings at the same closes. The private report includes the aggregate difference and omits prior balances. | Use the last correction on each date. Withhold the opening comparison for missing issuer, price, date or split evidence. Both scenarios assume fixed quantities. Account returns require transactions and cash flows. |
+| [Quartr document search](https://quartr.com/features/global-search) | Financials searches local filing details, dated notes, quarterly EPS and open questions across holdings. It lacks a full-text transcript archive. | Keep the searched records visible and link directly to each source or filing pair. Require appropriate rights before adding transcript coverage. |
+
+**December 22 private checkpoint**
+
+At `589c7a90`, 791 focused tests passed with the data and output guard enabled.
+Streamlit rendered all six research routes. An offline check opened all seven
+Portfolio review sections against the local profile, used historical mode in
+Overview and Performance, and reopened Overview in a fresh session. It made
+zero connection attempts and left protected files unchanged.
+
+Synthetic checks covered a delayed close, an independent fund failure and
+recovery through both Overview and the [local command](../SELF_SERVICE_COMPANY_RESEARCH.md#optional-local-refresh-command).
+Retrying one fund preserved company attempts and the other fund's history.
+Monitor shows the first and final same-day results separately from the score.
+After an interruption, filing links retain their original dates. Saving older
+research cannot displace a more recently observed, verified amendment.
+Charts and opening returns check the prices and dates used for the comparison.
+
+The local history covers one of ten dates. The saved closes now require a
+refresh. SEC and Yahoo hostnames did not resolve in this session. The sandbox
+also prevented the local server from binding to its port during the earlier
+startup check. Live verification, desktop and phone browser journeys, a
+separate owner recovery copy and the full release suite remain open.
+
+**Next evidence to collect**
+
+1. Check the combined action on the intended Mac across the existing ten-day target. Confirm a delayed price, an independent benchmark failure and recovery without changing earlier attempt counts.
+2. A synthetic interruption and restart preserved the previous filing restriction. Verify the same sequence when a real filing changes. Keep saved transcriptions separate from Workbench evidence.
+3. A synthetic recovery copy reopened both position versions. [Verify a separate owner copy](../LOCAL_PROFILE_RECOVERY.md) with `--verify-positions` on the intended machine. Check the declared position dates and split history in Monitor before resuming daily use.
 
 ## Daily use targets
 

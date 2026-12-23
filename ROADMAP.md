@@ -4,9 +4,9 @@ Stock Research Command Center is an **Evidence-First Research Workbench** for se
 
 It is research-only: no investment advice, recommendation, company ranking, broker integration, order routing, auto-trading, direct buy/sell instruction, allocation, position sizing, stop-loss, take-profit, or fabricated evidence. The active roadmap is this file; detailed delivery history lives in [Completed Milestones](docs/COMPLETED_MILESTONES.md), accessibility findings in [Accessibility Evidence](docs/ACCESSIBILITY_EVIDENCE.md), point-in-time-universe remediation in [Point-in-Time Universe Review History](docs/internal/POINT_IN_TIME_UNIVERSE_REVIEW_HISTORY.md), and persistent execution boundaries in the [Commercial Research Beta Continuation Contract](docs/internal/COMMERCIAL_RESEARCH_BETA_CONTINUATION_GOAL_PROMPT.md).
 
-## Product Decision — Updated 2026-12-15
+## Product Decision — Updated 2026-12-22
 
-**Milestone: repeatable self-service filing research.** Workbench connects online SEC financials and dated prices to Business Trend, earnings components, peer valuation, Scenario Lab, Forward View, notes, and Decision Lab. Its five sections reuse loaded observations. Saved research supports historical replay, source-level comparisons, and return from Monitor. The Streamlit workspace runs locally. GitHub Pages hosts the static demos. [Workflow](docs/SELF_SERVICE_COMPANY_RESEARCH.md) · [Release evidence](docs/SELF_SERVICE_RESEARCH_RELEASE.md) · [Product review](docs/PRODUCT_REVIEW_2026-11-03.md)
+**Current milestone — daily private research.** Workbench connects company financials, peer evidence, scenarios and notes. [Monitor → Portfolio review](docs/SELF_SERVICE_COMPANY_RESEARCH.md#portfolio-review) brings them together with private position versions, price and quantity comparisons, SPY and QQQ attribution, stress tests and a dated download. Reopening makes no provider request. The Streamlit workspace runs locally. GitHub Pages hosts static demos. [Release evidence](docs/SELF_SERVICE_RESEARCH_RELEASE.md) · [Current priorities and market comparison](docs/goals/LOCAL_RESEARCH_WORKFLOW_GOAL.md#portfolio-research-priorities)
 
 **Completed and bounded.** NEM, AMD, and DUK retain exact annual SEC pair review with Reviewed or Still open dispositions. Additional companies require two qualified version-three receipts for the same issuer and profile. DUK common-share identity, the post-close peer rerun and the adjacent-quarter Monitor example are verified. Snapshots publish atomically and were checked for interrupted writes and concurrent saves. The private pilot audit closed the local assessment. Hosted access, source permissions, release recovery, and independent researcher evidence remain open. [Saved SEC reviews](docs/SEC_RESEARCH_REVIEWS.md) · [Valuation method](docs/ONLINE_PEER_VALUATION.md) · [Exact quarterly evidence](docs/EXACT_QUARTERLY_EVIDENCE_RELEASE.md) · [Pilot audit](docs/PILOT_READINESS_AUDIT.md)
 
@@ -60,7 +60,7 @@ Stage A-G labels are continuation maturity lanes only; they do not replace the n
 
 **Current product stage:** local Commercial Research Beta release candidate with the Calm Institutional Workspace implemented across Personal Research, Public, evidence, Operator, and compatibility routes. It remains a controlled portfolio/demo package, not a hosted or commercially launched product.
 
-**Positioning:** a maintained evidence-first research tool candidate, not a smaller Bloomberg, Koyfin, TIKR, Fiscal.ai, AlphaSense, Quartr, or QuantConnect.
+**Product focus.** Reconcile changes in the owner's saved portfolio with dates, sources, filing changes and open research questions. The next acceptance check is a complete private refresh, a failed source, reopening and recovery. Keep live source reliability and owner-use targets open until measured on the intended machine.
 
 **What works locally**
 
@@ -107,7 +107,7 @@ Priority 7 accessibility remains open. Automated media-preference emulation and 
 
 ### Priority 1 — Legacy portfolio, ranking, and action-language quarantine
 
-Priority 1 — completed locally. Legacy portfolio, ranking, position, cost-basis, picks, entry-zone, disposition, and transaction-like surfaces are Operator-only compatibility utilities labelled `Legacy research utility — not part of Personal Research Mode`. Public and Personal Research routes fail closed. Retained compatibility code cannot feed Company Workbench, Research Decision Lab, readiness, recommendations, sizing, or transaction behavior.
+Priority 1 — completed locally. Legacy portfolio, ranking, position, cost-basis, picks, entry-zone, disposition, and transaction-like surfaces are Operator-only compatibility utilities labelled `Legacy research utility — not part of Personal Research Mode`. Public and Personal Research routes fail closed for those utilities. The separate private Monitor sheet accepts manually entered observations for descriptive analysis. Neither path supplies orders, recommendations, position sizing or verified issuer evidence.
 
 ### Priority 2 — Stage B field-proof audit and operator hardening: completed locally
 

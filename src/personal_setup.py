@@ -151,7 +151,7 @@ def confirm_initial_companies(preview, profile_key, *, project_root, as_of=None)
         if (_list_state(fd, profile_key) != (preview.tracked, preview.revision)
                 or _targets(profile_key, root) != targets):
             raise ValueError('Research list changed')
-        _publish_membership(fd, profile_key, updated)
+        _publish_membership(fd, profile_key, preview.tracked, updated)
     return updated
 
 

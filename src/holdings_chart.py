@@ -30,22 +30,29 @@ def render_price_path(st, result, checks, benchmarks, *, window="21"):
         return False
     start, end = horizon["start"], horizon["end"]
     as_of = date.fromisoformat(end)
-    holdings = {}
-    basket = None
+    holdings, values = {}, {}
+    paths = horizon["holding_paths"]
     for row in result["positions"]:
         position = Position(row["ticker"], row["sec_cik"], row["shares"])
-        prices, _ = _checked_prices(position, checks.get(position.identity), as_of)
+        path = paths.get(position.ticker)
+        if not path or path["sec_cik"] != position.sec_cik or path["shares"] != position.shares:
+            return False
+        prices, _ = _checked_prices(position, checks.get(position.identity), as_of,
+                                    historical=result.get("historical", False),
+                                    positions_as_of=result.get("positions_as_of"))
         if prices is None or row["reason"] or prices.iloc[-1] != row["close"]:
             return False
         series = prices.tail(int(window) + 1)
         if (len(series) != int(window) + 1 or series.index[0] != start or series.index[-1] != end
-                or (basket is not None and not series.index.equals(basket.index))
+                or tuple(series.index) != horizon["dates"] or tuple(series) != path["closes"]
                 or not _matches(series, row["returns_pct"][window])):
             return False
         holdings[position.ticker] = series
-        value = series * position.shares
-        basket = value if basket is None else basket + value
-    if basket is None or not _matches(basket, horizon["return_pct"]):
+        values[position.ticker] = series * position.shares
+    if not values or values.keys() != paths.keys():
+        return False
+    basket = pd.DataFrame(values).sum(axis=1, skipna=False)
+    if not _matches(basket, horizon["return_pct"]):
         return False
 
     lines = {"Portfolio": basket}
@@ -60,7 +67,8 @@ def render_price_path(st, result, checks, benchmarks, *, window="21"):
         if prices is None:
             continue
         series = prices.loc[start:end]
-        if series.index.equals(basket.index) and _matches(series, comparison["return_pct"]):
+        if (series.index.equals(basket.index) and tuple(series) == comparison["closes"]
+                and _matches(series, comparison["return_pct"])):
             lines[symbol] = series
             colors.append(_COLORS[symbol])
 
@@ -73,8 +81,9 @@ def render_price_path(st, result, checks, benchmarks, *, window="21"):
     frame = pd.DataFrame(lines)
     frame.index = pd.DatetimeIndex(frame.index, name="Close date")
     changes = (frame.div(frame.iloc[0]) - 1) * 100
-    # Match the precision in the performance table and keep the close date in hover labels.
-    st.line_chart(changes.round(2).reset_index(), x="Close date", y_label="Price return (%)",
+    # Python's formatting of percentage ties can differ from pandas' vectorized rounding.
+    rounded = changes.map(lambda value: round(float(value), 2))
+    st.line_chart(rounded.reset_index(), x="Close date", y_label="Price return (%)",
                   x_label="", color=colors, height=280)
     st.caption(f"Each line starts at 0% on {start}. The portfolio uses constant shares "
                "and excludes cash, dividends, fees and trades.")

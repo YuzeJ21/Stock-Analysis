@@ -5,7 +5,9 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from urllib.parse import urlencode
 
-from src.monitor_brief import note_query, price_review, review_events, saved_changes
+from src.monitor_brief import (
+    check_predates_baseline, has_filing_baseline, note_query, price_review, review_events, saved_changes,
+)
 from src.personal_research_list import FilingUpdates
 
 _STYLE = """
@@ -83,7 +85,7 @@ def watchlist_html(rows, updates, checks, *, today):
     """Render only already scoped observations. Do not join by ticker alone."""
     lines = []
     coverage = Counter()
-    filed = due = missing = 0
+    filed = due = missing = earlier = 0
     has_prices = False
     for issuer, evidence, follow in rows:
         if issuer != evidence.issuer:
@@ -91,14 +93,16 @@ def watchlist_html(rows, updates, checks, *, today):
         key = issuer.ticker, issuer.sec_cik
         checked = checks.get(key)
         coverage[_check_state(checked)] += 1
-        inventory = evidence.saved_inventory.inventory
-        # A standalone annual review does not establish a submissions cutoff.
-        has_baseline = (inventory is not None and not evidence.saved_inventory.unavailable
-                        and (inventory.get("ticker"), inventory.get("sec_cik")) == key)
+        has_baseline = has_filing_baseline(issuer, evidence)
         missing += int(not has_baseline)
         update = FilingUpdates()
+        older_check = False
         if has_baseline and checked and checked["filing_status"] == "checked":
-            update = updates.get(key, update)
+            older_check = check_predates_baseline(issuer, evidence, checked.get("filing_success_at"))
+            if older_check:
+                earlier += 1
+            else:
+                update = updates.get(key, update)
         quote = price_review(issuer, checked, today)
         has_prices |= bool(quote.source)
         filed += int(bool(update.periodic or update.current_reports))
@@ -107,6 +111,8 @@ def watchlist_html(rows, updates, checks, *, today):
         action = _link(query, issuer.ticker) if query else escape(issuer.ticker)
         title = issuer.title if issuer.title != issuer.ticker else f"CIK {issuer.sec_cik}"
         status = escape(label)
+        if older_check:
+            status += "<small>SEC check predates saved evidence</small>"
         if follow.journal_due:
             status += f'<small>Review · {escape(follow.journal_due)}</small>'
         elif evidence.current:
@@ -137,6 +143,8 @@ def watchlist_html(rows, updates, checks, *, today):
     if missing:
         hints.append(f"{missing} without a verified filing baseline. Save a Workbench snapshot with SEC filings "
                      "to compare future changes.")
+    if earlier:
+        hints.append(f"{earlier} with a newer saved observation. Refresh in Latest filings and prices to compare.")
     if coverage["not yet checked"] or coverage["deferred"] or coverage["with source issues"]:
         hints.append("Open Latest filings and prices to check your list. No automatic requests.")
     if has_prices:

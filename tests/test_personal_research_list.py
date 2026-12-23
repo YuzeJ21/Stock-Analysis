@@ -639,6 +639,77 @@ def test_monitor_does_not_skip_a_newer_verified_inventory_to_find_a_historical_p
     assert not row.workbench_query or "research_baseline" not in row.workbench_query
 
 
+def test_older_observation_saved_last_cannot_reinstate_an_exact_pair(tmp_path):
+    from test_archive_filing_pair import CIK, _context
+    from test_online_filing_context import _filing, _inventory
+    from test_online_research_context_store import context
+
+    scope = dict(profile_key="local", ticker="FICT", sec_cik=CIK, project_root=tmp_path)
+    save_research_context(dict(_context(), profile_key="local"), **scope)
+    issuer, = research_list.add_research_issuer("local", "FICT", CIK, {}, project_root=tmp_path)
+    amendment = _inventory([_filing(), _filing("2026-09-30", "2026-11-03", "0000001234-26-000038", "10-Q/A")])
+    save_research_context(context(profile_key="local", observed_at=amendment["observed_at"],
+                                  filing_inventory=amendment), **scope)
+    latest = save_research_context(dict(_context(later=True), profile_key="local"), **scope)
+
+    row, = research_list.check_saved_filing_inbox("local", project_root=tmp_path)
+    assert row.saved_inventory.inventory == amendment
+    assert row.status == "ordering_unverified" and row.comparison is None and row.current is None
+    item = research_list.filing_review_item(issuer, row, research_list.FilingFollowUps())
+    assert item.new_filing is None and not item.changed_fields
+    assert item.workbench_query["research_snapshot"] == latest["snapshot_id"]
+    assert "research_baseline" not in item.workbench_query
+
+
+def test_filing_restrictions_outlast_the_ten_save_comparison_window(tmp_path):
+    from test_archive_filing_pair import CIK, _context
+    from test_online_research_context_store import context
+
+    scope = dict(profile_key="local", ticker="FICT", sec_cik=CIK, project_root=tmp_path)
+    save_research_context(dict(_context(), profile_key="local"), **scope)
+    after = save_research_context(dict(_context(later=True), profile_key="local"), **scope)
+    research_list.add_research_issuer("local", "FICT", CIK, {}, project_root=tmp_path)
+    for i in range(10):
+        save_research_context(context(profile_key="local", filing_inventory=None,
+                                      notes={"thesis": f"Observation {i}"}), **scope)
+    row, = research_list.check_saved_filing_inbox("local", project_root=tmp_path)
+    assert row.saved_inventory.inventory == after["context"]["filing_inventory"]
+    assert row.status != "historical_pair" and row.comparison is None and row.current is None
+    assert not row.workbench_query or "research_baseline" not in row.workbench_query
+
+
+def test_inventory_order_uses_verified_observation_times_and_respects_both_cutoffs(monkeypatch):
+    from datetime import timedelta
+    from src.online_research_context_store import _snapshot
+    from test_archive_filing_pair import CIK, _context
+    from test_online_filing_context import NOW, _inventory
+    from test_online_research_context_store import context
+
+    issuer = research_list.TrackedIssuer("FICT", CIK, "Fictional company", "saved_research")
+    older = _snapshot(_context())
+    inventory = _inventory()
+    recent = _snapshot(context(filing_inventory=inventory, observed_at=inventory["observed_at"]))
+    pick = research_list.latest_saved_filing_inventory
+    assert pick([older, recent], replace(issuer, sec_cik="0000009999")) is None
+    assert pick([older, recent], replace(issuer, ticker="OTHER")) is None
+    assert pick([older, recent], issuer, as_of=NOW - timedelta(days=1)) == older["context"]["filing_inventory"]
+    assert pick([_snapshot(context(filing_inventory=inventory))], issuer, as_of=NOW) is None
+    corrupt = _snapshot(context(filing_inventory=dict(inventory, packet_digest="0" * 64),
+                                observed_at=inventory["observed_at"]))
+    assert pick([corrupt, older], issuer) == older["context"]["filing_inventory"]
+
+    validated = []
+    validate = research_list.validated_filing_inventory
+
+    def counted(candidate, **kwargs):
+        validated.append(candidate)
+        return validate(candidate, **kwargs)
+
+    monkeypatch.setattr(research_list, "validated_filing_inventory", counted)
+    assert pick([recent, older], issuer) == inventory
+    assert validated == [inventory]
+
+
 def test_review_queue_revalidates_changed_saved_files_and_keeps_profiles_separate(tmp_path, monkeypatch):
     from src import personal_filing_check
     from test_archive_filing_pair import CIK, _context
@@ -681,7 +752,7 @@ def test_review_queue_revalidates_changed_saved_files_and_keeps_profiles_separat
 
 
 def test_review_queue_reconciles_cached_sec_check_with_current_saved_evidence(tmp_path, monkeypatch):
-    from src import personal_filing_check
+    from src import monitor_brief_ui, personal_filing_check, personal_refresh_store
     from src.online_company_prices import price_source_url
     from src.online_filing_context import build_filing_inventory
     from test_online_filing_context import CIK, NOW, PROFILE, _filing, _profile, _receipt
@@ -713,6 +784,14 @@ def test_review_queue_reconciles_cached_sec_check_with_current_saved_evidence(tm
         calls.append(url)
         return _price_response()(url)
 
+    class MonitorClock(personal_filing_check.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return CLOSE_CHECK_TIME.replace(day=13).astimezone(tz)
+
+    monkeypatch.setattr(personal_filing_check, "datetime", MonitorClock)
+    monkeypatch.setattr(monitor_brief_ui, "datetime", MonitorClock)
+    monkeypatch.setattr(personal_refresh_store, "datetime", MonitorClock)
     run_check = personal_filing_check.check_latest_sec_filings
     def check_at(tracked, **kwargs):
         return run_check(tracked, **kwargs, observed_at=CLOSE_CHECK_TIME, fetcher=fetch_sec, price_fetcher=fetch_price)
@@ -730,16 +809,36 @@ def test_review_queue_reconciles_cached_sec_check_with_current_saved_evidence(tm
     app.button(key="personal-sec-filings:local:check").click().run()
     assert not app.exception and calls == [PROFILE, price_source_url(ticker)]
     assert [node.value for node in app.caption if node.value.startswith("Newer SEC filing")] == [
-        "Newer SEC filing · 10-Q/A filed 2026-11-09 · Observed 2026-11-10T22:00:00Z"]
-    links = [node.proto.url for node in app.get("link_button") if node.proto.label == "Open FICT SEC filing"]
-    assert links == ["https://www.sec.gov/Archives/edgar/data/1234/000000123426000004/report.htm"]
+        "Newer SEC filing · 10-Q/A filed 2026-11-09 · Observed 2026-11-10T22:00:00Z",
+        "Newer SEC filing · 10-K/A filed 2026-11-08 · Observed 2026-11-10T22:00:00Z"]
+    documents = {form: f"https://www.sec.gov/Archives/edgar/data/1234/00000012342600000{suffix}/report.htm"
+                 for form, suffix in (("10-Q/A", 4), ("10-K/A", 3))}
+
+    def queue_links(view):
+        return [(node.proto.label, node.proto.url) for node in view.get("link_button")
+                if node.proto.label.startswith("Open FICT SEC filing")]
+
+    assert queue_links(app) == [(f"Open FICT SEC filing · {form}", url) for form, url in documents.items()]
     assert any("New current report" in node.value for node in app.caption)
     assert not any("Comparable figures changed" in node.value for node in app.caption)
     assert not any(button.key == "filing-review-evidence:" + CIK for button in app.button)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*.json")} == retained
 
+    # A fresh session must reconstruct both amendments and the current report from the cache.
+    app = AppTest.from_function(_inbox_app)
+    app.session_state["test_root"] = str(tmp_path)
+    app.session_state["monitor-brief:local"] = True
     app.run()
-    assert calls == [PROFILE, price_source_url(ticker)]
+    app.radio(key="monitor-period:local").set_value("Weekly")
+    app.session_state["monitor-brief:local"] = True
+    app.run()
+    assert not app.exception and calls == [PROFILE, price_source_url(ticker)]
+    watchlist = next(node.proto.body for node in app.get("html") if "My watchlist" in node.proto.body)
+    assert "1 with new filings" in watchlist
+    assert [url for _, url in queue_links(app)] == list(documents.values())
+    for form, url in documents.items():
+        assert [node.proto.url for node in app.get("link_button")
+                if node.proto.label.startswith(f"Open FICT {form} ·")] == [url]
 
     def save_updated_inventory(day, *filings):
         observed_at = CLOSE_CHECK_TIME.replace(day=day)
@@ -751,14 +850,21 @@ def test_review_queue_reconciles_cached_sec_check_with_current_saved_evidence(tm
     save_updated_inventory(11, old_annual, new_quarter)
     app.run()
     assert not app.exception and calls == [PROFILE, price_source_url(ticker)]
-    assert [node.value for node in app.caption if node.value.startswith('Newer SEC filing')] == [
-        'Newer SEC filing · 10-K/A filed 2026-11-08 · Observed 2026-11-10T22:00:00Z']
+    assert not any(node.value.startswith("Newer SEC filing") for node in app.caption)
+    assert [node.value for node in app.caption if node.value.startswith("Earlier SEC check")] == [
+        "Earlier SEC check · 10-K/A filed 2026-11-08 · Observed 2026-11-10T22:00:00Z"]
+    assert any("verify the difference" in node.value for node in app.caption)
+    watchlist = next(node.proto.body for node in app.get("html") if "My watchlist" in node.proto.body)
+    assert "SEC check predates saved evidence" in watchlist and "with new filings" not in watchlist
+    assert any(node.proto.url.endswith("/000000123426000003/report.htm")
+               for node in app.get("link_button") if node.proto.label == "Open FICT SEC filing")
     assert any('Quarterly** · Matches saved filing' in node.value for node in app.markdown)
 
     updated = save_updated_inventory(12, new_annual, new_quarter, current_report)
     app.run()
     assert not app.exception and calls == [PROFILE, price_source_url(ticker)]
     assert not any(node.value.startswith('Newer SEC filing') for node in app.caption)
+    assert not any(node.value.startswith("Earlier SEC check") for node in app.caption)
     assert any('Annual** · Matches saved filing' in node.value for node in app.markdown)
     assert any('Previously saved' in node.value for node in app.markdown)
     assert not any("New current report" in node.value for node in app.caption)

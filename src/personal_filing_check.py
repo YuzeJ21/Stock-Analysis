@@ -10,13 +10,15 @@ from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_company_identity import _mode_reason, match_current_price_listing, present_sec_company_profile
 from src.online_company_prices import fetch_online_company_prices
 from src.online_filing_context import _CURRENT_FORMS, build_filing_inventory, same_filing_metadata
-from src.online_research_context_store import PROJECT_ROOT, list_research_contexts
+from src.online_research_context_store import MAX_SNAPSHOTS_PER_SCOPE, PROJECT_ROOT, list_research_contexts
 from src.online_sec_receipt import fetch_sec_json_receipt
 from src.personal_research_list import (
     CurrentReport, FilingSource, FilingUpdates, MAX_TRACKED_ISSUERS, SavedFilingInventory, latest_saved_filing_inventory,
     personal_research_list_enabled,
 )
-from src.personal_refresh_store import HISTORY_LIMIT, RefreshConflict, load_refresh, quote_evidence, record_attempt, save_refresh
+from src.personal_refresh_store import (
+    HISTORY_LIMIT, RefreshConflict, dated_price, load_refresh, quote_evidence, record_attempt, save_refresh, split_boundary,
+)
 from src.sec_research_review import compare_reviews, list_reviews
 from src.source_request_status import source_request_message
 
@@ -28,7 +30,7 @@ _FILING_STATES = {
     "same_as_annual_review": "Matches the filing in a saved annual review",
     "metadata_changed": "Same accession with different filing metadata",
     "newer_than_saved": "Newer filing than saved",
-    "different_from_saved": "Different filing; ordering unverified",
+    "different_from_saved": "Filing differs and its order could not be verified",
     "baseline_missing": "No saved SEC submissions filing to compare",
     "baseline_held": "Saved SEC submissions contain conflicting latest filing records",
     "not_found": "No filing of this type in the SEC response",
@@ -155,16 +157,20 @@ def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused, r
     match = match_current_price_listing(issuer.ticker, issuer.sec_cik, prices, profile)
     if match['status'] != 'matched_current_listing':
         return dict(message="Yahoo’s symbol and exchange could not be matched to the current SEC listing."), None
-    result['_quote'] = quote_evidence(profile, prices)
-    bar = prices['bars'][-1]
-    return dict(date=bar['date'], close=bar['close'], observed_at=prices['observed_at'],
-                source_url=prices['source_url'], stale=prices['observation_state'] == 'stale_observation', venue=venue), None
+    quote, pending = quote_evidence(profile, prices)
+    if quote is None:
+        if pending:
+            result["_pending_split"] = pending
+        return dict(message="No completed close could be verified on the latest split basis. "
+                            "Retry after the next market close."), None
+    result['_quote'] = quote
+    return dated_price(quote, _utc_timestamp(prices["observed_at"])), None
 
 
 def _load_saved_inventory(issuer, *, profile_key, project_root, as_of):
     try:
         snapshots = list_research_contexts(profile_key=profile_key, ticker=issuer.ticker, sec_cik=issuer.sec_cik,
-                                           project_root=project_root, limit=10)
+                                           project_root=project_root, limit=MAX_SNAPSHOTS_PER_SCOPE)
         return SavedFilingInventory(latest_saved_filing_inventory(snapshots, issuer, as_of=as_of))
     except (OSError, ValueError):
         return SavedFilingInventory(unavailable=True)
@@ -258,6 +264,8 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
             else:
                 result['price'], prices_paused = _check_listing_close(
                     issuer, receipt, fetcher=price_fetcher, observed_at=observed_at, paused=prices_paused, result=result)
+                if prices_paused:
+                    result["_price_provider_paused"] = True
 
         inventory = build_filing_inventory(receipt, ticker=ticker, expected_cik=cik, as_of=now)
         if inventory["status"] != "inspection_only":
@@ -282,9 +290,11 @@ def _retain_previous_checks(results, previous_results):
         if result.get('filings_interrupted'):
             prior_filings = previous.get('previous_filings')
             if prior_filings is None and previous['status'] == 'checked':
-                anchors = {row['kind']: row['current'] for row in previous['filings'] if row['current']}
+                # A cold refresh loads the validated inventory before Monitor builds its comparison rows.
+                inventory = previous['_filing_inventory']
+                anchors = {kind: anchor for kind, anchor in inventory['latest'].items() if anchor}
                 if anchors:
-                    prior_filings = dict(anchors=anchors, observed_at=previous['observed_at'])
+                    prior_filings = dict(anchors=anchors, observed_at=inventory['observed_at'])
             if prior_filings:
                 result['previous_filings'] = prior_filings
 
@@ -293,6 +303,12 @@ def _retain_previous_checks(results, previous_results):
             prior_close = previous.get('previous_price') or previous.get('price', {})
             if 'date' in prior_close and prior_close.get('venue') == price['venue']:
                 result['previous_price'] = prior_close
+
+
+def _close_needs_refresh(price, today):
+    """Reassess a cached session without changing the outcome recorded at check time."""
+    day = _iso_date(price.get("date"))
+    return day is None or price.get("stale", False) or not 0 <= (today - day).days <= CURRENT_MAX_AGE_DAYS
 
 
 def _dated_close(price):
@@ -304,13 +320,14 @@ def _dated_close(price):
     return f"USD {amount} · {price['date']}"
 
 
-def _overview_row(result):
+def _overview_row(result, today):
     price = result.get('price', {})
     prior_close = result.get('previous_price')
     if 'date' in price:
-        close = _dated_close(price) + (" · Older" if price['stale'] else "")
+        close = _dated_close(price) + (" · Older" if _close_needs_refresh(price, today) else "")
     elif prior_close:
-        close = f"{_dated_close(prior_close)} · Last verified"
+        label = "Older · Previous check" if _close_needs_refresh(prior_close, today) else "Last verified"
+        close = f"{_dated_close(prior_close)} · {label}"
     else:
         close = 'Unavailable'
     summary = {'Company': f"{result['ticker']} · {result['sec_cik']}", 'Yahoo close': close}
@@ -328,16 +345,17 @@ def _overview_row(result):
     return summary
 
 
-def _render_refresh_details(st, result):
+def _render_refresh_details(st, result, today):
     st.markdown(f"**{result['ticker']}** · SEC CIK {result['sec_cik']}")
     price = result.get('price', {})
     prior_close = result.get('previous_price')
     if 'date' in price:
-        label = "Older Yahoo close" if price['stale'] else "Yahoo completed close"
+        label = "Older Yahoo close" if _close_needs_refresh(price, today) else "Yahoo completed close"
         st.markdown(f"[{label}]({price['source_url']}) dated {price['date']}")
         st.caption(f"Price observed {price['observed_at']} (UTC) · SEC ticker and exchange matched")
     elif prior_close:
-        st.markdown(f"[Last verified Yahoo close]({prior_close['source_url']}) dated {prior_close['date']}")
+        label = "Older Yahoo close from previous check" if _close_needs_refresh(prior_close, today) else "Last verified Yahoo close"
+        st.markdown(f"[{label}]({prior_close['source_url']}) dated {prior_close['date']}")
         st.caption(f"Previous price observation {prior_close['observed_at']} (UTC)")
 
     prior_filings = result.get('previous_filings')
@@ -376,21 +394,46 @@ def _render_refresh_details(st, result):
 
 def clear_latest_sec_filing_check(session_state, profile_key):
     session_state.pop(f"personal-sec-filings:{profile_key}", None)
+    session_state.pop(f"personal-sec-filings:{profile_key}:request", None)
+    session_state.pop(f"personal-sec-filings:{profile_key}:unverified", None)
 
 
 def _filing_updates(result):
     """Surface verified changes without treating a current report as a financial period."""
     anchors = (row['current'] for row in result['filings']
                if row['kind'] in {'annual', 'quarterly'} and row['status'] == 'newer_than_saved')
-    latest = max(anchors, key=lambda anchor: _utc_timestamp(anchor['accepted_at']), default=None)
-    periodic = None
-    if latest is not None:
-        periodic = FilingSource(latest['accession'], latest['form'], latest['period_end'], latest['filed'],
-                                result['observed_at'], latest['source_url'])
+    ordered = sorted(anchors, key=lambda anchor: (_utc_timestamp(anchor['accepted_at']), anchor['accession']),
+                     reverse=True)
+    periodic = tuple(FilingSource(anchor['accession'], anchor['form'], anchor['period_end'], anchor['filed'],
+                                  result['observed_at'], anchor['source_url']) for anchor in ordered)
     reports = tuple(CurrentReport(row['anchor']['form'], row['anchor']['filed'], result['observed_at'],
                                   row['anchor']['source_url'], row['results_item'])
                     for row in result['current_reports'] if row['status'] == 'filed_since_saved')
     return FilingUpdates(periodic, reports)
+
+
+def filing_comparison_gaps(row):
+    """Describe unresolved comparisons without exposing raw provider messages."""
+    reasons = []
+    if row.get("message"):
+        reasons.append("Saved filing evidence could not be verified")
+    for filing in row.get("filings", ()):
+        status = filing["status"]
+        if (status in {"ambiguous", "baseline_held", "baseline_missing", "metadata_changed", "different_from_saved"}
+                or (status == "not_found" and filing.get("saved"))):
+            kind = {"annual": "Annual", "quarterly": "Quarterly"}.get(filing.get("kind"), "Periodic")
+            reasons.append(f"{kind} · {_FILING_STATES[status]}")
+    if row.get("current_reports_withheld"):
+        reasons.append("Current reports · Missing or conflicting document details")
+    for report in row.get("current_reports", ()):
+        if report["status"] in {"metadata_changed", "absent_from_saved"}:
+            reasons.append("Current reports · " + _REPORT_STATES[report["status"]])
+    return tuple(dict.fromkeys(reasons))
+
+
+def _last_verified_price(history):
+    """Only a timely close counts as a success in the retained check history."""
+    return next((entry["price_success_at"] for entry in reversed(history) if entry["price_status"] == "checked"), None)
 
 
 def latest_refresh_status(session_state, profile_key):
@@ -407,12 +450,22 @@ def latest_refresh_status(session_state, profile_key):
         if not row.get("_history"):
             continue
         status = dict(row["_history"][-1])
+        status["price_success_at"] = _last_verified_price(row["_history"])
+        status["original_price_status"] = status["price_status"]
+        if status["filing_status"] == "checked":
+            status["filing_comparison_incomplete"] = bool(filing_comparison_gaps(row))
         price = row.get("previous_price") or row.get("price", {})
-        if status["price_status"] == "checked" and (today - _iso_date(price["date"])).days > CURRENT_MAX_AGE_DAYS:
+        if status["price_status"] == "checked" and _close_needs_refresh(price, today):
             status["price_status"] = "stale"
         closes = ()
         if "date" in price:
-            closes = tuple((item["date"], item["close"]) for item in row["_last_quote"]["prices"]["bars"])
+            quote = row["_last_quote"]
+            closes = tuple((item["date"], item["close"]) for item in quote["prices"]["bars"])
+            if "last_split" in quote:
+                status["last_split"] = quote["last_split"]
+        elif boundary := split_boundary(row):
+            # Setup must still flag a known split when no price can be displayed.
+            status["split_review_date"] = boundary
         status.update(close=price.get("close"), close_date=price.get("date"), price_url=price.get("source_url"),
                       price_source="Yahoo", currency="USD", closes=closes, filing_message=row["message"])
         statuses[row["ticker"], row["sec_cik"]] = status
@@ -431,9 +484,11 @@ def _review_cached_filings(results, tracked, profile_key, project_root, saved_in
         results[index] = _compare_checked_inventory(row, baseline, profile_key=profile_key, project_root=project_root)
 
 
-def incomplete_issuer_scope(results):
+def incomplete_issuer_scope(results, *, today=None):
+    """Select failed, deferred, missing and aged closes, including across session rollover."""
+    today = today or datetime.now(timezone.utc).date()
     return {(row["ticker"], row["sec_cik"]) for row in results
-            if row["status"] != "checked" or "date" not in row.get("price", {})}
+            if row["status"] != "checked" or _close_needs_refresh(row.get("price", {}), today)}
 
 
 def refresh_tracked(tracked, previous, *, profile_key, project_root, user_agent, saved_inventories=None,
@@ -461,39 +516,60 @@ def _source_check_caption(label, statuses):
 
 
 def daily_check_summary(results):
-    """Measure first checks across up to ten observed Eastern days, without inferring user sessions."""
+    """Return aggregate counts only for the private command."""
+    return _daily_check_report(results)[0]
+
+
+def _daily_check_report(results):
+    """Score first checks and compare the final attempts on the same ten Eastern dates."""
     eastern = ZoneInfo("America/Toronto")
     by_company = []
     dates = set()
     for row in results:
         history = row["_history"]
-        first = {}
+        grouped = {}
         for entry in history:
             day = _utc_timestamp(entry["last_attempt_at"]).astimezone(eastern).date()
-            first.setdefault(day, entry)
-        dates.update(first)
+            grouped.setdefault(day, []).append(entry)
+        dates.update(grouped)
         if len(history) == HISTORY_LIMIT:
             # At the retention boundary a retry may have displaced the original check.
-            first.pop(min(first))
-        by_company.append(first)
+            grouped.pop(min(grouped))
+        by_company.append((row.get("ticker"), grouped))
     if not dates:
-        return ()
+        return (), []
     days = sorted(dates)[-10:]
     period = str(days[0]) if len(days) == 1 else f"{days[0]} to {days[-1]}"
     slots = 10 * len(by_company)
     target = (95 * slots + 99) // 100
     lines = [f"Daily checks · {len(days)}/10 days · {period} ET · First check per company per day. "
              f"The 95% target requires at least {target} of {slots} verified per source."]
-    for label, field in (("SEC filings", "filing_status"), ("Yahoo close", "price_status")):
-        counts = Counter(company.get(day, {}).get(field, "missing") for company in by_company for day in days)
+    sources = (("SEC filings", "filing_status"), ("Yahoo close", "price_status"))
+    names = {"checked": "Verified", "unavailable": "Unavailable", "stale": "Older", "not_attempted": "Deferred"}
+    checks = [(day, ticker, group.get(day, ())) for day in reversed(days) for ticker, group in by_company]
+    retries = []
+    for day, ticker, entries in checks:
+        if len(entries) > 1:
+            detail = {"Date (ET)": str(day), "Company": ticker, "Retries": len(entries) - 1}
+            for label, field in sources:
+                detail[label] = f"{names[entries[0][field]]} → {names[entries[-1][field]]}"
+            retries.append(detail)
+    for label, field in sources:
+        counts = Counter(entries[0][field] if entries else "missing" for _, _, entries in checks)
         attempted = counts["checked"] + counts["stale"] + counts["unavailable"]
         verdict = "Collecting"
         if attempted == slots:
             verdict = "Target met" if counts["checked"] >= target else "Below target"
+        outcomes = ""
+        if retries:
+            pairs = [(entries[0][field], entries[-1][field]) for _, _, entries in checks if len(entries) > 1]
+            recovered = sum(first != "checked" and last == "checked" for first, last in pairs)
+            incomplete = sum(last != "checked" for _, last in pairs)
+            outcomes = f" · {recovered} recovered on retry · {incomplete} incomplete after retry"
         lines.append(f"{label} · {verdict} · {counts['checked']} verified of {attempted} attempted · "
                      f"{counts['stale']} older · {counts['unavailable']} unavailable · "
-                     f"{counts['not_attempted']} deferred · {counts['missing']} missing")
-    return tuple(lines)
+                     f"{counts['not_attempted']} deferred · {counts['missing']} missing{outcomes}")
+    return tuple(lines), retries
 
 
 def _render_history(st, results, profile_key):
@@ -514,10 +590,15 @@ def _render_history(st, results, profile_key):
             st.caption(f"SEC checks older than 24 hours · {', '.join(older)}. Refresh to look for newer filings.")
         with st.expander("Recent refresh attempts", key=f"monitor-history:{profile_key}", on_change="rerun") as history:
             if history.open:
-                for line in daily_check_summary(results):
+                summary, retries = _daily_check_report(results)
+                for line in summary:
                     st.caption(line)
                 st.caption("A day counts when a company was checked. Missing means the first check is absent "
                            "or may have fallen outside history. Deferred and missing checks leave the target open.")
+                if retries:
+                    st.caption("Same-day retries · First → last result per company and Eastern date. "
+                               "Only the first result counts toward the daily target.")
+                    st.dataframe(retries, hide_index=True)
                 st.caption(f"Latest {HISTORY_LIMIT} checks per company, including retries. The daily 95% target excludes retries. "
                            "Only results verified at check time count as successes. Older and unavailable results "
                            "count as attempts. Deferred checks are excluded.")
@@ -529,7 +610,9 @@ def _render_history(st, results, profile_key):
                     source = row["_history"][-1]
                     for source_key, label in (("filing", "SEC filings"), ("price", "Yahoo close")):
                         checked = source[source_key + "_attempt_at"] or "None"
-                        success = source[source_key + "_success_at"] or "None"
+                        verified = (source["filing_success_at"] if source_key == "filing"
+                                    else _last_verified_price(row["_history"]))
+                        success = verified or "None in retained history"
                         st.caption(f"{row['ticker']} · {label} · Last attempted {checked} · Last verified {success}")
 
 
@@ -542,6 +625,9 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
 
     key = f"personal-sec-filings:{profile_key}"
     scope = tuple((entry.ticker, entry.sec_cik) for entry in tracked)
+    request_key = f"{key}:request"
+    # Button callbacks capture what was displayed before the click-triggered rerun.
+    requested = st.session_state.pop(request_key, None)
     stored = st.session_state.get(key)
     if stored and (stored[0] != scope or len(stored) != 3):
         clear_latest_sec_filing_check(st.session_state, profile_key)
@@ -556,10 +642,12 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
         return {}
     except (OSError, ValueError):
         clear_latest_sec_filing_check(st.session_state, profile_key)
-        st.warning("Local refresh history could not be verified. Restore the private backup or edit the tracked "
-                   "list to clear its cache. New checks will only appear on this screen.")
+        st.session_state[f"{key}:unverified"] = scope
+        st.warning("Local refresh history could not be verified. Restore the private backup to recover filing "
+                   "and split checks. New checks will only appear on this screen.")
         results, revision = [], None
     else:
+        st.session_state.pop(f"{key}:unverified", None)
         if reopened is not None:
             results = reopened
             clear_latest_sec_filing_check(st.session_state, profile_key)
@@ -568,10 +656,18 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
         if revision:
             st.caption("Checks are saved privately on this Mac until the tracked list changes.")
         user_agent = sec_request_identification(st, show_input=True)
-        refresh = st.button("Refresh tracked filings and prices", key=f"{key}:check")
-        retry_scope = incomplete_issuer_scope(results)
+        batch = (str(project_root), scope, revision[0] if revision else None)
+        st.caption("Companies to check · " + ", ".join(ticker for ticker, _ in scope))
+        refresh = st.button("Refresh tracked filings and prices", key=f"{key}:check",
+                            on_click=st.session_state.__setitem__, args=(request_key, (batch, None)))
+        restrictions_only = bool(results and not results[0].get("_history"))
+        retry_scope = set() if restrictions_only else incomplete_issuer_scope(results)
         # Consume the click before drawing the control so it reflects this run's outcome.
-        retry = bool(retry_scope and st.session_state.get(f"{key}:retry", False))
+        retry = bool(st.session_state.get(f"{key}:retry", False))
+        if (refresh or retry) and (requested != (batch, retry_scope if retry else None)
+                                   or (retry and not retry_scope)):
+            st.warning("The companies to check changed. No requests were sent. Review the list and try again.")
+            refresh = retry = False
         if (refresh or retry) and (not user_agent or not user_agent.strip() or any(c in user_agent for c in "\r\n")):
             st.warning("Enter SEC request identification to refresh. Previous checks are unchanged.")
             refresh = retry = False
@@ -590,9 +686,23 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
                 except (OSError, ValueError):
                     st.warning("These checks could not be saved. "
                                "Reopen Monitor to verify the tracked list.")
-        if incomplete_issuer_scope(results):
+        if restrictions_only and not refresh and not retry:
+            st.session_state[key] = (scope, results, revision)
+            st.caption("The watchlist changed. Refresh to check the new list. Earlier filing and split restrictions "
+                       "still apply to companies you kept.")
+            return {}
+        today = datetime.now(timezone.utc).date()
+        expired = [row["ticker"] for row in results if "date" in row.get("price", {})
+                   and _close_needs_refresh(row["price"], today)]
+        if expired:
+            st.caption(f"Older closes · {', '.join(expired)}. Retry incomplete checks to update prices. "
+                       f"Portfolio review requires closes within {CURRENT_MAX_AGE_DAYS} calendar days (UTC).")
+        if pending := incomplete_issuer_scope(results, today=today):
+            st.caption("Companies to retry · " + ", ".join(pair[0] for pair in scope if pair in pending))
             st.button("Retry incomplete checks", key=f"{key}:retry",
-                      help="Only affected companies are checked. Each price needs a new SEC listing check.")
+                      on_click=st.session_state.__setitem__, args=(request_key, (batch, pending)),
+                      help="Recheck failed, deferred or older prices and incomplete filings. "
+                           "Each price needs a new SEC listing check.")
         if results and not refresh:
             _review_cached_filings(results, tracked, profile_key, project_root, saved_inventories)
         if results:
@@ -600,7 +710,7 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
             _render_history(st, results, profile_key)
         if not results:
             return {}
-        st.table([_overview_row(result) for result in results], hide_index=True)
+        st.table([_overview_row(result, today) for result in results], hide_index=True)
         if any('date' in row.get('price', {}) or row.get('previous_price') for row in results):
             st.caption("Prices are completed closes in USD. Their adjustment basis is unverified. "
                        "This check leaves saved price history unchanged.")
@@ -611,6 +721,6 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
                     st.caption(f"{result['ticker']} · {message}")
         with st.expander("Filing links and source details"):
             for result in results:
-                _render_refresh_details(st, result)
+                _render_refresh_details(st, result, today)
     return {(result['ticker'], result['sec_cik']): _filing_updates(result)
             for result in results if result['status'] == 'checked'}

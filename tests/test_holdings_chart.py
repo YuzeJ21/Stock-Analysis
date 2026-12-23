@@ -8,6 +8,7 @@ from streamlit.testing.v1 import AppTest
 from src.holdings_analytics import analyze_holdings
 from src.holdings_chart import render_price_path
 from src.holdings_profile import Position
+from src.holdings_review import pct
 from src.online_company_prices import price_source_url
 
 
@@ -83,7 +84,35 @@ def test_unavailable_or_changed_prices_never_show_a_partial_portfolio(change):
     assert screen.frame is None
 
 
-@pytest.mark.parametrize("change", ["gap", "held", "missing", "changed_return"])
+@pytest.mark.parametrize("change", ["mid_price", "shared_date", "scaled_shares"])
+def test_matching_endpoints_do_not_validate_a_changed_portfolio_path(change):
+    report, checks, funds = _example()
+    if change == "mid_price":
+        first = next(iter(checks.values()))
+        bars = first["closes"]
+        first["closes"] = bars[:-3] + ((bars[-3][0], 1000),) + bars[-2:]
+    elif change == "shared_date":
+        for status in checks.values():
+            bars = status["closes"]
+            status["closes"] = bars[:-3] + (("2026-08-15", bars[-3][1]),) + bars[-2:]
+    else:
+        for row in report["positions"]:
+            row["shares"] *= 2
+    screen = _Screen()
+    assert not render_price_path(screen, report, checks, funds, window="5")
+    assert screen.frame is None
+
+
+def test_changed_prices_before_a_shorter_window_do_not_hide_it():
+    report, checks, funds = _example()
+    first = next(iter(checks.values()))
+    bars = first["closes"]
+    first["closes"] = bars[:-7] + ((bars[-7][0], 1000),) + bars[-6:]
+    assert render_price_path(_Screen(), report, checks, funds, window="5")
+    assert not render_price_path(_Screen(), report, checks, funds, window="21")
+
+
+@pytest.mark.parametrize("change", ["gap", "held", "missing", "changed_return", "mid_price", "scaled"])
 def test_held_benchmark_does_not_prevent_other_supported_series(change):
     report, checks, funds = _example()
     if change == "gap":
@@ -94,9 +123,28 @@ def test_held_benchmark_does_not_prevent_other_supported_series(change):
         del funds["SPY"]
     elif change == "changed_return":
         funds["SPY"][-1] = (funds["SPY"][-1][0], 175)
+    elif change == "mid_price":
+        funds["SPY"][-3] = (funds["SPY"][-3][0], 1000)
+    elif change == "scaled":
+        funds["SPY"] = [(day, price * 2) for day, price in funds["SPY"]]
     screen = _Screen()
     assert render_price_path(screen, report, checks, funds)
     assert list(screen.frame.columns) == ["Portfolio", "QQQ", "BBB"]
+
+
+def test_chart_and_performance_table_round_percentage_ties_the_same_way():
+    _, checks, funds = _example()
+    positions = [Position(ticker, cik, 1) for ticker, cik in checks]
+    bars = [(day, 40) for day, _ in funds["SPY"][:-1]] + [("2026-08-18", 41.33)]
+    for status in checks.values():
+        status.update(closes=bars, close=41.33)
+    funds["SPY"] = bars
+    report = analyze_holdings(positions, checks, today=date(2026, 8, 18), benchmarks=funds)
+    screen = _Screen()
+    assert render_price_path(screen, report, checks, funds, window="5")
+    expected = pct(report["horizons"]["5"]["return_pct"])
+    assert expected == "+3.33%"
+    assert all(pct(screen.frame[line].iloc[-1]) == expected for line in ("Portfolio", "SPY", "BBB"))
 
 
 def test_fresher_fund_closes_do_not_extend_the_selected_window():

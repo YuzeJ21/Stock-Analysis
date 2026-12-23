@@ -63,5 +63,4 @@ def test_latest_issuer_check_wins_over_older_replay():
     for current, replay in ((earlier, later), (later, earlier)):
         state = {"personal-sec-filings:local": (None, [dict(status="checked", _filing_inventory=current,
                                                            ticker=A.ticker, sec_cik=A.sec_cik)])}
-        snapshot = dict(context=dict(filing_inventory=replay))
-        assert _inventories(state, [A], {A.identity: snapshot, B.identity: snapshot}) == {A.identity: later}
+        assert _inventories(state, [A], {A.identity: replay, B.identity: replay}) == {A.identity: later}

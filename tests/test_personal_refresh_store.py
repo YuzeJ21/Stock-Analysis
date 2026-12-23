@@ -50,12 +50,12 @@ def monitor_sources(tmp_path, monkeypatch):
     class CheckClock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return datetime(2026, 12, 15, 12, tzinfo=timezone.utc).astimezone(tz)
+            return env["now"].astimezone(tz)
 
     monkeypatch.setattr(personal_refresh_store, "datetime", CheckClock)
     monkeypatch.setattr(monitor, "datetime", CheckClock)
     _track(tmp_path)
-    env = dict(calls=[], day=10, outage=None, venue="Nasdaq")
+    env = dict(calls=[], day=10, outage=None, venue="Nasdaq", now=CLOSE_CHECK_TIME.replace(day=13))
 
     def fetch_sec(url, contact):
         env["calls"].append(url)
@@ -72,7 +72,10 @@ def monitor_sources(tmp_path, monkeypatch):
         symbol = FICT.ticker if url == price_source_url(FICT.ticker) else OTHER.ticker
         if env["outage"] == "other" and symbol == OTHER.ticker:
             raise HTTPError(url, 503, "private error", None, None)
-        raw, endpoint = _price_response(symbol=symbol, close_day=env["day"])(url)
+        exchange, venue = env.get("price_venue", ("NMS", "NasdaqGS"))
+        raw, endpoint = _price_response(symbol=symbol, exchange=exchange, venue=venue,
+                                        close_day=env.get("close_day", env["day"]),
+                                        completed_today=env.get("completed_today", True))(url)
         if env.get("split_day"):
             payload = json.loads(raw)
             event_time = CLOSE_CHECK_TIME.replace(day=env["split_day"], hour=15)
@@ -84,7 +87,7 @@ def monitor_sources(tmp_path, monkeypatch):
     original = monitor.check_latest_sec_filings
 
     def check(tracked, **kw):
-        return original(tracked, **kw, observed_at=CLOSE_CHECK_TIME.replace(day=env["day"]),
+        return original(tracked, **kw, observed_at=CLOSE_CHECK_TIME.replace(day=env["day"], hour=env.get("hour", 22)),
                         fetcher=fetch_sec, price_fetcher=fetch_price)
 
     monkeypatch.setenv("SEC_USER_AGENT", AGENT)
@@ -100,6 +103,7 @@ def test_refresh_persists_evidence_without_raw_payloads_and_reopens_offline(tmp_
     assert cache.stat().st_mode & 0o777 == 0o600
     raw = gzip.decompress(cache.read_bytes())
     assert AGENT.encode() not in raw and b"payload_raw" not in raw and b"indicators" not in raw
+    sources["now"] = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
     reopened = _open(tmp_path)
     assert sources["calls"] == [PROFILE, price_source_url("FICT")]
     assert reopened.table[0].value.iloc[0]["Annual filed"] == "2026-03-01"
@@ -108,12 +112,75 @@ def test_refresh_persists_evidence_without_raw_payloads_and_reopens_offline(tmp_
     assert status["currency"] == "USD" and status["price_source"] == "Yahoo"
     assert status["price_url"] == price_source_url("FICT")
     assert status["closes"][-1] == ("2026-11-10", 11)
+    assert status["last_split"] is None
     assert status["last_attempt_at"] == status["price_success_at"] == "2026-11-10T22:00:00Z"
     assert status["filing_attempt_at"] == status["filing_success_at"] == status["price_attempt_at"]
     assert status["price_status"] == "stale"
+    assert any(b.label == "Retry incomplete checks" for b in reopened.button)
     assert any("Older" in cell for cell in reopened.table[0].value.iloc[0])
     assert any("last check" in node.value.lower() for node in reopened.caption)
     assert any("SEC checks older than 24 hours · FICT" in node.value for node in reopened.caption)
+
+
+@pytest.mark.parametrize("day, hour, expected", [(17, 23, "checked"), (18, 1, "stale"), (18, 22, "stale")])
+def test_utc_close_age_agrees_across_refresh_retry_history_and_reopen(tmp_path, sources, day, hour, expected):
+    sources.update(day=day, hour=hour, now=CLOSE_CHECK_TIME.replace(day=day, hour=hour), close_day=10)
+    app = _open(tmp_path)
+    _refresh(app)
+    for view in (app, _open(tmp_path)):
+        status = _status(view)
+        assert status["original_price_status"] == status["price_status"] == expected
+        assert status["price_success_at"] == ("2026-11-17T23:00:00Z" if expected == "checked" else None)
+        assert any(button.label == "Retry incomplete checks" for button in view.button) == (expected == "stale")
+        view.session_state["monitor-history:local"] = True
+        view.run()
+        assert not view.exception
+        success = "2026-11-17T23:00:00Z" if expected == "checked" else "None"
+        assert any("FICT · Yahoo close · Last attempted" in item.value and f"Last verified {success}" in item.value
+                   for item in view.caption)
+        verified = int(expected == "checked")
+        assert any(f"Yahoo close · Collecting · {verified} verified of 1 attempted" in item.value
+                   for item in view.caption)
+    assert len(sources["calls"]) == 2
+
+
+def test_older_observation_and_later_outage_preserve_last_success_label(tmp_path, sources):
+    _refresh(_open(tmp_path))
+    sources.update(day=18, now=CLOSE_CHECK_TIME.replace(day=18), close_day=10)
+    _refresh(_open(tmp_path))
+    sources.update(day=19, now=CLOSE_CHECK_TIME.replace(day=19), outage="Yahoo")
+    _refresh(_open(tmp_path))
+    app = _open(tmp_path)
+    app.session_state["monitor-history:local"] = True
+    app.run()
+    assert not app.exception
+    assert "Older" in app.table[0].value.iloc[0]["Yahoo close"]
+    assert _status(app)["price_success_at"] == "2026-11-10T22:00:00Z"
+    assert any("Yahoo close · Last attempted 2026-11-19" in item.value
+               and "Last verified 2026-11-10T22:00:00Z" in item.value for item in app.caption)
+
+
+def test_open_monitor_reassesses_prices_on_rollover_without_mutating_the_attempt(tmp_path, sources):
+    sources["now"] = CLOSE_CHECK_TIME.replace(day=17)
+    app = _open(tmp_path)
+    _refresh(app)
+    assert _status(app)["price_status"] == "checked"
+    assert not any(b.label == "Retry incomplete checks" for b in app.button)
+    cache = next(tmp_path.rglob("*.monitor.json.gz"))
+    before = cache.read_bytes()
+    sources.update(day=18, now=CLOSE_CHECK_TIME.replace(day=18), calls=[])
+    app.run()
+    assert not app.exception and _status(app)["price_status"] == "stale"
+    assert _status(app)["original_price_status"] == "checked"
+    assert "Older" in app.table[0].value.iloc[0]["Yahoo close"]
+    assert any("Older Yahoo close" in node.value for node in app.markdown)
+    assert any("Older closes · FICT" in node.value for node in app.caption)
+    assert app.session_state["personal-sec-filings:local"][1][0]["_history"][-1]["price_status"] == "checked"
+    assert not sources["calls"] and cache.read_bytes() == before
+    _refresh(app, "retry")
+    assert sources["calls"] == [PROFILE, price_source_url("FICT")]
+    assert _status(app)["close_date"] == "2026-11-18" and _status(app)["price_status"] == "checked"
+    assert not any(b.label == "Retry incomplete checks" for b in app.button)
 
 
 def test_partial_failure_retains_only_eligible_evidence_and_retries(tmp_path, sources):
@@ -171,7 +238,8 @@ def test_failed_atomic_publication_preserves_prior_refresh(tmp_path, sources, mo
     assert _status(_open(tmp_path))["close_date"] == "2026-11-10"
 
 
-@pytest.mark.parametrize("change", ["checksum", "unsafe_link", "wrong_issuer", "mode", "negative_price"])
+@pytest.mark.parametrize("change", ["checksum", "unsafe_link", "wrong_issuer", "mode", "negative_price",
+                                    "malformed_split", "retained_pre_split_bar", "pending_with_price"])
 def test_reject_invalid_or_unsafe_history(tmp_path, sources, change):
     _refresh(_open(tmp_path))
     cache = next(tmp_path.rglob("*.monitor.json.gz"))
@@ -186,6 +254,12 @@ def test_reject_invalid_or_unsafe_history(tmp_path, sources, change):
             row["quote"]["prices"]["source_url"] = "https://bad.invalid/"
         elif change == "wrong_issuer":
             row["sec_cik"] = OTHER.sec_cik
+        elif change == "pending_with_price":
+            row["pending_split"] = "2026-11-10"
+        elif change == "malformed_split":
+            row["quote"]["last_split"] = "2025-02-29"
+        elif change == "retained_pre_split_bar":
+            row["quote"]["last_split"] = "2026-11-09"
         else:
             row["quote"]["prices"]["bars"][-1]["close"] = -2
         data.pop("sha256")
@@ -246,11 +320,162 @@ def test_slow_writer_cannot_replace_a_concurrent_check_or_readded_list(tmp_path,
 
 def test_split_barrier_and_short_history_keep_latest_dated_price_only(tmp_path, sources):
     sources["split_day"] = 9
-    _refresh(_open(tmp_path))
-    assert [day for day, _ in _status(_open(tmp_path))["closes"]] == ["2026-11-09", "2026-11-10"]
+    app = _open(tmp_path)
+    _refresh(app)
+    assert _status(app)["last_split"] == "2026-11-09"
+    saved = _status(_open(tmp_path))
+    assert saved["last_split"] == "2026-11-09"
+    assert [day for day, _ in saved["closes"]] == ["2026-11-09", "2026-11-10"]
     sources.update(day=11, split_day=11)
     _refresh(_open(tmp_path))
     assert _status(_open(tmp_path))["closes"] == (("2026-11-11", 11),)
+
+
+@pytest.mark.parametrize("reported", [None, 6])
+def test_known_split_survives_missing_or_older_event_after_outage(tmp_path, sources, reported):
+    sources.update(split_day=9)
+    app = _open(tmp_path)
+    _refresh(app)
+    sources.update(day=11, outage="SEC")
+    _refresh(app)
+    failed = _status(_open(tmp_path))
+    assert failed["close"] is None and failed["split_review_date"] == "2026-11-09"
+    sources.update(day=12, outage=None, split_day=reported)
+    _refresh(app, "retry")
+    sources["calls"].clear()
+    for status in (_status(app), _status(_open(tmp_path))):
+        assert status["price_status"] == "checked" and status["close_date"] == "2026-11-12"
+        assert status["last_split"] == "2026-11-09"
+        assert [day for day, _ in status["closes"]] == ["2026-11-09", "2026-11-12"]
+    assert not sources["calls"]
+
+
+@pytest.mark.parametrize("split_day, recovery_day", [(None, 11), (9, 10)])
+def test_delayed_close_keeps_last_verified_date_and_retries_without_rewriting_attempts(
+        tmp_path, sources, split_day, recovery_day):
+    from src.holdings_analytics import analyze_holdings
+    from src.holdings_profile import Position
+
+    sources.update(split_day=split_day)
+    app = _open(tmp_path)
+    _refresh(app)
+    original = _status(app)
+    # The next chart has only Nov 9 and earlier completed sessions.
+    sources.update(day=11, completed_today=False, split_day=None)
+    _refresh(app)
+    sources["calls"].clear()
+    reopened = _open(tmp_path)
+    for view in (app, reopened):
+        status = _status(view)
+        assert status["filing_status"] == "checked" and status["price_status"] == "unavailable"
+        assert status["price_attempt_at"] == status["filing_success_at"] == "2026-11-11T22:00:00Z"
+        assert status["price_success_at"] == original["price_success_at"]
+        assert status["close_date"] == "2026-11-10" and status["closes"] == original["closes"]
+        assert "2026-11-09" in status["price_message"] and "2026-11-10" in status["price_message"]
+        assert "Last verified" in view.table[0].value.iloc[0]["Yahoo close"]
+        assert any(b.label == "Retry incomplete checks" for b in view.button)
+    assert not sources["calls"]
+    position = Position(FICT.ticker, FICT.sec_cik, 2)
+    report = analyze_holdings((position,), {position.identity: _status(reopened)},
+                              today=sources["now"].date(), positions_as_of="2026-11-10")
+    assert report["totals"]["value"] is None
+    sources.update(completed_today=True, close_day=recovery_day)
+    _refresh(reopened, "retry")
+    recovered = _open(tmp_path)
+    assert _status(recovered)["close_date"] == f"2026-11-{recovery_day}"
+    assert _status(recovered)["price_status"] == "checked"
+    assert sources["calls"] == [PROFILE, price_source_url("FICT")]
+    rows = recovered.session_state["personal-sec-filings:local"][1]
+    assert [entry["price_status"] for entry in rows[0]["_history"]] == ["checked", "unavailable", "checked"]
+    assert "1 verified of 2 attempted" in monitor.daily_check_summary(rows)[2]
+
+
+@pytest.mark.parametrize("change", ["exchange", "split"])
+def test_delayed_close_never_revives_an_incompatible_prior_price(tmp_path, sources, change):
+    _refresh(_open(tmp_path))
+    sources.update(day=11, completed_today=False)
+    if change == "exchange":
+        sources.update(venue="NYSE", price_venue=("NYQ", "NYSE"))
+    else:
+        sources.update(split_day=9)
+    _refresh(_open(tmp_path))
+    sources.update(day=12, split_day=None)
+    _refresh(_open(tmp_path), "retry")
+    held = _status(_open(tmp_path))
+    assert held["price_status"] == "unavailable" and held["filing_status"] == "checked"
+    assert held["price_success_at"] == "2026-11-10T22:00:00Z"
+    assert held["close"] is None and not held["closes"]
+    if change == "split":
+        assert held["split_review_date"] == "2026-11-09"
+    sources.update(completed_today=True)
+    _refresh(_open(tmp_path), "retry")
+    recovered = _status(_open(tmp_path))
+    assert recovered["price_status"] == "checked" and recovered["close_date"] == "2026-11-12"
+    if change == "split":
+        assert recovered["last_split"] == "2026-11-09" and recovered["closes"][0][0] == "2026-11-09"
+
+
+def test_regressed_close_cannot_replace_a_known_post_split_quote(tmp_path, sources):
+    sources.update(split_day=10)
+    app = _open(tmp_path)
+    _refresh(app)
+    sources.update(day=11, split_day=None, completed_today=False)
+    _refresh(app)
+    for status in (_status(app), _status(_open(tmp_path))):
+        assert status["price_status"] == "unavailable" and status["filing_status"] == "checked"
+        assert "predates the split" in status["price_message"]
+        assert status["price_success_at"] == "2026-11-10T22:00:00Z"
+        assert not status["closes"] and status["close"] is None
+    sources.update(day=12, completed_today=True)
+    _refresh(app, "retry")
+    assert _status(app)["closes"] == (("2026-11-12", 11),)
+    assert _status(app)["last_split"] == "2026-11-10"
+
+
+def test_split_before_first_close_survives_restart_and_missing_event(tmp_path, sources):
+    app = _open(tmp_path)
+    _refresh(app)
+    sources.update(day=11, split_day=11, completed_today=False)
+    _refresh(app)
+    sources.update(split_day=None, outage="Yahoo")
+    _refresh(_open(tmp_path), "retry")
+    app = _open(tmp_path)
+    assert _status(app)["split_review_date"] == "2026-11-11" and _status(app)["close"] is None
+    sources.update(day=12, completed_today=True, outage=None)
+    _refresh(app, "retry")
+    restored = _status(_open(tmp_path))
+    assert restored["last_split"] == "2026-11-11" and restored["closes"] == (("2026-11-12", 11),)
+    assert "split_review_date" not in restored
+
+
+def test_old_monitor_cache_retains_prices_with_unknown_split_coverage(tmp_path, sources):
+    _refresh(_open(tmp_path))
+    cache = next(tmp_path.rglob("*.monitor.json.gz"))
+    data = json.loads(gzip.decompress(cache.read_bytes()))
+    data["rows"][0]["quote"].pop("last_split")
+    data.pop("sha256")
+    data["sha256"] = hashlib.sha256(tracking._json(data)).hexdigest()
+    cache.write_bytes(gzip.compress(tracking._json(data)))
+    before = cache.read_bytes()
+    sources["calls"].clear()
+    status = _status(_open(tmp_path))
+    assert "last_split" not in status and status["close"] == 11 and status["price_status"] == "checked"
+    assert not sources["calls"] and cache.read_bytes() == before
+
+
+def test_split_without_post_split_quote_withholds_previous_value_until_close(tmp_path, sources):
+    app = _open(tmp_path)
+    _refresh(app)
+    sources.update(day=11, split_day=11, completed_today=False)
+    _refresh(app)
+    for status in (_status(app), _status(_open(tmp_path))):
+        assert status["filing_status"] == "checked" and status["price_status"] == "unavailable"
+        assert "split basis" in status["price_message"]
+        assert status["close"] is None and not status["closes"] and "last_split" not in status
+    sources.update(completed_today=True)
+    _refresh(app, "retry")
+    assert _status(app)["last_split"] == "2026-11-11"
+    assert _status(app)["closes"] == (("2026-11-11", 11),)
 
 
 def test_monitor_attempt_history_is_bounded_and_keeps_last_good_timestamp(tmp_path, sources):
@@ -393,6 +618,35 @@ def test_daily_checks_use_first_result_per_eastern_day_and_never_mix_sources():
     assert all("1 missing" in line and "Collecting" in line for line in (filings, prices))
 
 
+def test_daily_retries_use_final_outcome_for_each_company_and_source_independently():
+    rows = [
+        dict(ticker="A", _history=[_attempt(10, price="stale"), _attempt(10),
+                                   _attempt(10, price="unavailable"), _attempt(11)]),
+        dict(ticker="B", _history=[_attempt(10, "unavailable", "not_attempted"), _attempt(10, price="stale")]),
+    ]
+    (_, filings, prices), retries = monitor._daily_check_report(rows)
+    assert "1 recovered on retry" in filings and "0 incomplete after retry" in filings
+    assert "0 recovered on retry" in prices and "2 incomplete after retry" in prices
+    assert "1 verified of 2 attempted" in prices and "1 deferred" in prices
+    assert retries == [
+        {"Date (ET)": "2026-11-10", "Company": "A", "Retries": 2,
+         "SEC filings": "Verified → Verified", "Yahoo close": "Older → Unavailable"},
+        {"Date (ET)": "2026-11-10", "Company": "B", "Retries": 1,
+         "SEC filings": "Unavailable → Verified", "Yahoo close": "Deferred → Older"},
+    ]
+
+
+def test_daily_retry_table_excludes_uncertain_and_out_of_window_days():
+    entries = [_attempt(1)] * 29 + [_attempt(2)] * 2 + [_attempt(day) for day in range(3, 12)]
+    _, retries = monitor._daily_check_report([dict(ticker="A", _history=entries)])
+    assert [row["Date (ET)"] for row in retries] == ["2026-11-02"]
+    entries[-1] = _attempt(10)
+    _, retries = monitor._daily_check_report([dict(ticker="A", _history=entries)])
+    assert [row["Date (ET)"] for row in retries] == ["2026-11-10", "2026-11-02"]
+    _, retries = monitor._daily_check_report([dict(ticker="A", _history=entries[:-1])])
+    assert [row["Date (ET)"] for row in retries] == ["2026-11-02", "2026-11-01"]
+
+
 def test_daily_checks_limit_window_and_require_all_eligible_slots_before_assessing():
     history = [[_attempt(day) for day in range(1, 12)] for _ in range(4)]
     history[0][:4] = [_attempt(day, "unavailable", "not_attempted") for day in range(1, 5)]
@@ -411,3 +665,79 @@ def test_daily_checks_hold_the_first_day_when_retention_may_have_removed_earlier
     assert all("9 verified of 9 attempted" in line and "1 missing" in line and "Collecting" in line
                for line in (filings, prices))
     assert monitor.daily_check_summary([]) == ()
+
+
+def test_interrupted_restriction_save_restores_matching_list_and_cache(tmp_path, sources, monkeypatch):
+    sources["split_day"] = 9
+    _refresh(_open(tmp_path))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    original = os.replace
+
+    def fail_cache_rename(src, dst, **kwargs):
+        if str(dst).endswith(".monitor.json.gz"):
+            raise OSError("interrupted")
+        return original(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_cache_rename)
+    with pytest.raises(OSError, match="interrupted"):
+        _track(tmp_path, OTHER)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    assert _status(_open(tmp_path))["last_split"] == "2026-11-09"
+
+
+@pytest.mark.parametrize("fault", ["issuer", "split", "inventory", "extra"])
+def test_restrictions_require_exact_verified_identity_and_dates(tmp_path, sources, fault):
+    _refresh(_open(tmp_path))
+    tracked = _track(tmp_path, OTHER)
+    cache, = tmp_path.rglob("*.monitor.json.gz")
+    packet = json.loads(gzip.decompress(cache.read_bytes()))
+    record = packet["rows"][0]
+    if fault == "issuer":
+        record["sec_cik"] = OTHER.sec_cik
+    elif fault == "split":
+        record["split"] = "2099-12-31"
+    elif fault == "inventory":
+        record["inventory"]["packet_digest"] = "9" * 64
+    else:
+        record["quote"] = {}
+    packet.pop("sha256")
+    packet["sha256"] = hashlib.sha256(tracking._json(packet)).hexdigest()
+    cache.write_bytes(gzip.compress(tracking._json(packet)))
+    with pytest.raises(ValueError):
+        personal_refresh_store.load_refresh("local", tracked, project_root=tmp_path)
+
+
+@pytest.mark.parametrize("edit", ["added", "readded"])
+def test_refresh_requires_the_displayed_list_before_any_network_request(tmp_path, sources, edit):
+    app = _open(tmp_path)
+    if edit == "added":
+        tracked = _track(tmp_path, OTHER)
+    else:
+        tracking.remove_research_issuer("local", FICT.sec_cik, project_root=tmp_path)
+        tracked = _track(tmp_path)
+    app.session_state["test_tracked"] = tracked
+    _refresh(app)
+    assert not sources["calls"] and not list(tmp_path.rglob("*.gz"))
+    assert any("No requests were sent" in warning.value for warning in app.warning)
+    assert any("Companies to check" in label.value and tracked[-1].ticker in label.value for label in app.caption)
+    _refresh(app)
+    assert len(sources["calls"]) == 2 * len(tracked)
+
+
+def test_stale_retry_cannot_expand_to_newly_incomplete_companies(tmp_path, sources):
+    _track(tmp_path, OTHER)
+    app = _open(tmp_path)
+    sources.update(outage="other")
+    _refresh(app)
+    assert any(c.value == "Companies to retry · OTHER" for c in app.caption)
+    sources.update(day=11, outage="SEC")
+    _refresh(_open(tmp_path))
+    sources.update(day=12, outage=None, calls=[])
+    cache, = tmp_path.rglob("*.monitor.json.gz")
+    before = cache.read_bytes()
+    _refresh(app, "retry")
+    assert not sources["calls"] and before == cache.read_bytes()
+    assert any("No requests were sent" in warning.value for warning in app.warning)
+    assert any(c.value == "Companies to retry · FICT, OTHER" for c in app.caption)
+    _refresh(app, "retry")
+    assert len(sources["calls"]) == 4 and _status(app)["price_status"] == "checked"

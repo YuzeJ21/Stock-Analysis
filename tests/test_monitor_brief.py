@@ -211,7 +211,7 @@ def test_period_events_separate_recorded_work_from_supported_upcoming_events():
              outcomes=(SimpleNamespace(reviewed_at="2026-12-15T01:00:00Z", outcome_state="mixed",
                                        summary="New data", source_ref="Reports"),))
     rows = [(issuer, FilingInboxRow(issuer, "one_saved_filing", current=filing), follow)]
-    updates = {(issuer.ticker, issuer.sec_cik): FilingUpdates(periodic=filing)}
+    updates = {(issuer.ticker, issuer.sec_cik): FilingUpdates(periodic=(filing,))}
     recent, upcoming = review_events(rows, updates, today=today, days=7)
     assert [e.category for e in recent] == ["Outcome", "Filing"]
     assert [e.category for e in upcoming] == ["Earnings", "Review"]
@@ -273,7 +273,7 @@ def test_partial_watchlist_keeps_verified_changes_and_distinguishes_deferred_che
         if states:
             checks[issuer.ticker, issuer.sec_cik] = dict(filing_status=states[0], price_status=states[1])
     filing = FilingSource("id", "10-Q", "2026-09-30", "2026-12-09", "2026-12-15T01:20:10Z", "https://www.sec.gov/")
-    updates = {("TEST0", "0000000001"): FilingUpdates(periodic=filing)}
+    updates = {("TEST0", "0000000001"): FilingUpdates(periodic=(filing,))}
     html = watchlist_html(rows, updates, checks, today=date(2026, 12, 15))
     assert "5 tracked" in html and "1 checked" in html and "1 not yet checked" in html
     assert "1 deferred" in html and "1 with source issues" in html and "1 with older closes" in html
@@ -442,3 +442,34 @@ def test_watchlist_routes_to_its_own_saved_valuation_and_never_borrows_older_con
     save(dict(context, scenario=None, assumptions=None, peer_read_through={"status":"not_requested"}),
          tmp_path, **scope)
     assert "section=valuation" not in view()
+
+
+def test_brief_preserves_filing_date_and_identifies_an_earlier_check():
+    from datetime import date
+    from src.monitor_brief import review_events
+    from src.personal_research_list import (
+        FilingFollowUps, FilingInboxRow, FilingSource, FilingUpdates, SavedFilingInventory, TrackedIssuer,
+    )
+
+    issuer = TrackedIssuer("FICT", "0000000123", "Company", "saved_research")
+    saved = SavedFilingInventory(dict(ticker=issuer.ticker, sec_cik=issuer.sec_cik, observed_at="2026-12-12T01:00:00Z"))
+    evidence = FilingInboxRow(issuer, "one_saved_filing", saved_inventory=saved)
+    filing = FilingSource("id", "10-Q/A", "2026-09-30", "2026-12-09", "2026-12-11T01:20:10Z", "https://www.sec.gov/")
+    rows = [(issuer, evidence, FilingFollowUps())]
+    annual = replace(filing, accession="annual", form="10-K/A", filed="2026-12-10", period_end="2025-12-31")
+    updates = {(issuer.ticker, issuer.sec_cik): FilingUpdates(periodic=(annual, filing))}
+    recent, _ = review_events(rows, updates, today=date(2026, 12, 15), days=7)
+    assert [(event.day, event.detail) for event in recent] == [
+        (date(2026, 12, 10), "10-K/A · Earlier SEC check"),
+        (date(2026, 12, 9), "10-Q/A · Earlier SEC check"),
+    ]
+
+    # The quarterly amendment also appears in the saved pair. Keep its exact route only once.
+    from src.personal_research_list import filing_review_item
+    saved = replace(evidence, status="exact_pair", current=filing, workbench_query={"pair": "saved"})
+    item = filing_review_item(issuer, saved, FilingFollowUps(), updates=updates[issuer.ticker, issuer.sec_cik])
+    assert item.new_filing is None and item.workbench_query == saved.workbench_query
+    recent, _ = review_events([(issuer, saved, FilingFollowUps())], updates, today=date(2026, 12, 15), days=7)
+    assert [(event.detail, event.query) for event in recent] == [
+        ("10-K/A · Earlier SEC check", None), ("10-Q/A", saved.workbench_query),
+    ]
