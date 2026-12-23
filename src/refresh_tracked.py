@@ -19,14 +19,14 @@ def _today():
 
 
 def _check_benchmarks(tickers, project_root, company_results=()):
-    lines, pending = check_funds(tickers, profile_key="local", project_root=project_root, today=_today(),
-                                 company_results=company_results)
+    lines, pending, complete = check_funds(tickers, profile_key="local", project_root=project_root,
+                                           today=_today(), company_results=company_results)
     for line in lines:
         print(line)
     if pending:
         selection = "both" if len(pending) > 1 else pending[0]
         print(f"Retry funds when available with --benchmarks-only {selection}")
-    return not pending
+    return complete
 
 
 def _summary(results):

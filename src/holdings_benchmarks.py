@@ -29,6 +29,11 @@ _ET = ZoneInfo("America/New_York")
 _LIMIT = 35
 _MAX_BYTES = 16384
 _ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError, RecursionError)
+RESTORE_HISTORY = "Could not verify the saved Yahoo history. Restore a verified copy before comparing."
+
+
+class _UnreadableHistory(ValueError):
+    """A fresh response cannot establish which split restrictions were lost."""
 
 
 def _now():
@@ -114,6 +119,21 @@ def _read(fd, ticker, source, today):
     return record
 
 
+def verify_benchmark_histories(*, profile_key, project_root):
+    """Read all saved sources, including expired and split-only records. Missing histories are optional."""
+    if not positions_enabled(profile_key):
+        raise ValueError("Local research required")
+    try:
+        with _list_directory(project_root) as fd:
+            if fd is None:
+                return 0
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            return sum(_read(fd, ticker, source, today=None) is not None
+                       for ticker in BENCHMARK_TICKERS for source in ("yahoo", "external"))
+    except _ERRORS:
+        raise ValueError("Saved benchmark history could not be verified") from None
+
+
 def _save(record, project_root, today):
     ticker, source = record["ticker"], record["source"]
     _validate(record, ticker, source, today)
@@ -121,11 +141,14 @@ def _save(record, project_root, today):
     with _list_directory(project_root, create=True) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         name = _filename(ticker, source)
-        _file_revision(fd, name, _MAX_BYTES)
+        if source == "external":
+            _file_revision(fd, name, _MAX_BYTES)
         try:
             # An expired price cannot qualify for comparison, but its split still applies.
             prior = _read(fd, ticker, source, today=None)
         except _ERRORS:
+            if source == "yahoo":
+                raise _UnreadableHistory(RESTORE_HISTORY) from None
             prior = None
         if prior:
             if record["observed_at"] < prior["observed_at"]:
@@ -168,17 +191,28 @@ def import_benchmark_csv(ticker, raw, *, source_url, profile_key, project_root, 
                closes=series), project_root, today)
 
 
-def refresh_benchmarks(*, profile_key, project_root, today, fetcher=None, tickers=BENCHMARK_TICKERS):
+def refresh_benchmarks(*, profile_key, project_root, today, fetcher=None, tickers=BENCHMARK_TICKERS,
+                       provider_paused=False):
     """An explicit check never sends holdings. A rejected series cannot age forward the previous one."""
     if not positions_enabled(profile_key):
         raise ValueError("Local research required")
     if not isinstance(tickers, tuple) or not tickers or tickers != tuple(t for t in BENCHMARK_TICKERS if t in tickers):
         raise ValueError("Select SPY, QQQ or both")
     failures = {}
-    paused = False
+    paused = provider_paused
     for ticker in tickers:
+        # Check before spending a provider request. _save checks again while holding the write lock.
+        try:
+            with _list_directory(project_root) as fd:
+                if fd is not None:
+                    fcntl.flock(fd, fcntl.LOCK_SH)
+                    _read(fd, ticker, "yahoo", today=None)
+        except _ERRORS:
+            failures[ticker] = RESTORE_HISTORY
+            continue
         if paused:
-            failures[ticker] = "Deferred after Yahoo limited access."
+            failures[ticker] = ("Deferred after the Yahoo interruption." if provider_paused
+                                else "Deferred after Yahoo limited access.")
             continue
         try:
             view = fetch_benchmark_prices(ticker, observed_at=_now(), fetcher=fetcher)
@@ -200,6 +234,8 @@ def refresh_benchmarks(*, profile_key, project_root, today, fetcher=None, ticker
             saved = _save(record, project_root, today)
             if len(saved["closes"]) < 2:
                 failures[ticker] = f"Split on {saved['last_split']}. Waiting for two post-split closes."
+        except _UnreadableHistory:
+            failures[ticker] = RESTORE_HISTORY
         except _ERRORS:
             failures[ticker] = "Could not verify or save a recent history."
     return failures
@@ -217,7 +253,7 @@ def _selected(profile_key, project_root, today):
             try:
                 yahoo = _read(fd, ticker, "yahoo", today=None)
             except _ERRORS:
-                limits[ticker] = "Could not verify the saved Yahoo history. Refresh before comparing."
+                limits[ticker] = RESTORE_HISTORY
                 continue
             split = (yahoo or {}).get("last_split")
             if split:
@@ -304,7 +340,7 @@ def render_benchmarks(st, *, profile_key, project_root, today):
                 label = "Yahoo" if row["source"] == "yahoo" else "External history import"
                 st.caption(f"{ticker} · [{label}]({row['source_url']}) · {row['closes'][0][0]} to "
                            f"{row['closes'][-1][0]} · Received {row['observed_at']}")
-            else:
+            elif limits.get(ticker) != RESTORE_HISTORY:
                 st.caption(f"{ticker} · No usable recent history. Refresh to compare.")
     external = [ticker for ticker, row in records.items() if row["source"] == "external"]
     if external:

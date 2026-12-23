@@ -92,6 +92,49 @@ def _html(app):
     return "\n".join(node.proto.body for node in app.get("html") if "hp-review" in node.proto.body)
 
 
+def _capture_reports(monkeypatch):
+    downloads = []
+    original = holdings_review_ui.printable_review
+
+    def capture(*args, **kwargs):
+        data = original(*args, **kwargs)
+        downloads.append(data.decode())
+        return data
+
+    monkeypatch.setattr(holdings_review_ui, "printable_review", capture)
+    return downloads
+
+
+def test_report_preserves_monitor_and_disclosure_holds_until_repaired(tmp_path, portfolio, monkeypatch):
+    downloads = _capture_reports(monkeypatch)
+    cache = tmp_path / "outputs/local/personal-research-lists/local.monitor.json.gz"
+    disclosures = tmp_path / "data/local/holding_disclosures.json"
+    disclosures.parent.mkdir(parents=True, exist_ok=True)
+    for path in (cache, disclosures):
+        path.write_bytes(b"broken private content")
+        path.chmod(0o600)
+
+    app = _open(tmp_path)
+    report = downloads[-1]
+    for phrase in ("until Monitor history can be verified", "Private disclosures could not be read safely"):
+        warning = next(w.value for w in app.warning if phrase in w.value)
+        assert report.count(warning) == 1 and report.index(warning) < report.index("<table")
+    for html in (_html(app), report):
+        assert "Refresh tracked filings and prices in Monitor" not in html
+        assert "No price check for this ticker" not in html
+        assert "broken private content" not in html and "$1,410.00" not in html
+    assert cache.read_bytes() == disclosures.read_bytes() == b"broken private content"
+
+    cache.unlink()
+    app.run()
+    assert not app.exception and "$1,410.00" in downloads[-1]
+    assert "until Monitor history can be verified" not in downloads[-1]
+    assert "Private disclosures could not be read safely" in downloads[-1]
+    disclosures.unlink()
+    app.run()
+    assert not app.exception and "Private disclosures could not be read safely" not in downloads[-1]
+
+
 def test_pending_split_requires_review_in_setup_even_when_another_company_changed(tmp_path, portfolio):
     tracked, checks = portfolio
     previous = load_position_profile("local", tracked, project_root=tmp_path)
@@ -244,18 +287,11 @@ def test_unusable_latest_save_never_restores_superseded_disclosure_multiples(tmp
     if latest == "damaged":
         snapshot_path(tmp_path, newest).write_text("{}")
 
-    downloads = []
-    original = holdings_review_ui.printable_review
-
-    def capture(*args, **kwargs):
-        data = original(*args, **kwargs)
-        downloads.append(data.decode())
-        return data
-
-    monkeypatch.setattr(holdings_review_ui, "printable_review", capture)
+    downloads = _capture_reports(monkeypatch)
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     app = _open(tmp_path)
     assert len(downloads) == 1
+    assert ("FICT · Could not verify the saved research" in downloads[0]) == (latest == "damaged")
     _section(app, "Financials")
     for html in (downloads[0], _html(app)):
         assert "multiples withheld" in html and "2026-03-31" in html

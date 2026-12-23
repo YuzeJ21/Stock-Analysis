@@ -85,7 +85,9 @@ def overview(result):
     totals, rows = result["totals"], result["positions"]
     h = result["horizons"]["21"]
     # A price hold suppresses all basket totals, even when every cost is known.
-    if any(row["cost_basis"] is None for row in rows):
+    if result.get("history_unverified"):
+        pnl_context = "Verify Monitor history"
+    elif any(row["cost_basis"] is None for row in rows):
         pnl_context = "Incomplete cost basis"
     elif rows and totals["value"] is None:
         pnl_context = "Check USD closing prices"
@@ -94,7 +96,8 @@ def overview(result):
     else:
         pnl_context = pct(totals["pnl_pct"])
     cards = [
-        _card("Stock value", money(totals["value"]), result["as_of"] or "Check price dates"),
+        _card("Stock value", money(totals["value"]),
+              "Verify Monitor history" if result.get("history_unverified") else result["as_of"] or "Check price dates"),
         _card("Unrealized change", money(totals["pnl"], signed=True), pnl_context),
         _card("21-session price return", pct(h["return_pct"]), money(h["pnl"], signed=True)),
         _card("21-session volatility", pct(totals["volatility_pct"], signed=False), "Annualized · historical"),
@@ -110,6 +113,9 @@ def overview(result):
                    "Weight", "Unrealized", "Return on cost"), [
         (r["ticker"], f'{r["shares"]:,}', money(r["cost_basis"]), r["date"] or "—", money(r["close"]), money(r["value"]),
          pct(r["weight_pct"], signed=False), money(r["pnl"], signed=True), pct(r["pnl_pct"])) for r in rows])
+    # The whole history was withheld, so no individual missing-price diagnosis is supported.
+    if result.get("history_unverified"):
+        return _wrap(html)
     for row in rows:
         if row["reason"]:
             html += f'<small>{_e(row["ticker"])} · {_e(row["reason"])}</small>'

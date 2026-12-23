@@ -69,9 +69,16 @@ profile and keep the backup on storage the owner controls.
    any saved Monitor checks for that list. This includes split dates and filing
    restrictions retained after a watchlist edit. A profile without saved checks
    can pass. An unreadable cache or one for different issuers fails the check.
-   The command verifies the fingerprint again and prints only a version count
-   alongside the standard recovery result. A missing or unreadable sheet, a
-   mismatched current position or a concurrent change also fails the check.
+   The check also opens each saved SPY and QQQ history, including external
+   imports and histories with only a split restriction. Missing histories are
+   optional. A damaged file or a record for the wrong fund fails verification,
+   even when its bytes match the backup. Expired prices can pass the integrity
+   check and still be unavailable for a current comparison.
+
+   The command verifies the fingerprint again and reports counts of position
+   versions and saved benchmark histories without printing holdings or prices.
+   A missing or unreadable sheet, a mismatched current position or a concurrent
+   change also fails the check.
    Older saves can include removed issuers. A provisional sheet remains
    provisional. No provider request is made.
 

@@ -684,8 +684,13 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
                     st.warning("Another check or list edit finished first. Reopen Monitor for those results.")
                     return {}
                 except (OSError, ValueError):
-                    st.warning("These checks could not be saved. "
-                               "Reopen Monitor to verify the tracked list.")
+                    # Caching this result under the old revision would make an unsaved
+                    # observation the baseline for a later retry and its daily score.
+                    clear_latest_sec_filing_check(st.session_state, profile_key)
+                    st.session_state[f"{key}:unverified"] = scope
+                    st.warning("These checks could not be saved. Reopen Monitor to verify the saved history "
+                               "before checking again.")
+                    return {}
         if restrictions_only and not refresh and not retry:
             st.session_state[key] = (scope, results, revision)
             st.caption("The watchlist changed. Refresh to check the new list. Earlier filing and split restrictions "

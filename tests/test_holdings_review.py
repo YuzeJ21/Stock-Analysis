@@ -77,7 +77,11 @@ def test_different_closing_dates_withhold_totals_even_with_complete_costs():
 def test_review_is_self_contained_and_escapes_external_labels():
     result = _review(_prices())
     profile = PositionProfile((A, B), DAYS[0], False, (), "private-revision-id")
-    html = printable_review(result, {}, profile, provenance=("Source <script>alert(0)</script>",)).decode()
+    html = printable_review(result, {}, profile, provenance=("Source <script>alert(0)</script>",),
+                            warnings=("Missing <b>record</b> & history",)).decode()
+    assert "<li>Missing &lt;b&gt;record&lt;/b&gt; &amp; history</li>" in html
+    historical = printable_review(dict(result, historical=True), {}, profile, warnings=("Later issue",)).decode()
+    assert "Later issue" not in historical and "Verification issues" not in historical
     assert html.startswith("<!doctype html>") and html.endswith("</html>")
     assert "default-src 'none'" in html and "<script>" not in html and "Source &lt;script&gt;" in html
     assert "private-revision-id" not in html and "unconfirmed positions" in html

@@ -179,6 +179,7 @@ def backup_local_profile(root: Path, destination: Path) -> tuple[int, str]:
 
 def _verify_positions(root):
     """Exercise Monitor's private readers without rendering financial records."""
+    from src.holdings_benchmarks import verify_benchmark_histories
     from src.holdings_profile import load_position_profile
     from src.personal_refresh_store import load_refresh
     from src.personal_research_list import load_research_list
@@ -192,7 +193,8 @@ def _verify_positions(root):
     # Even after a list edit, the cache can hold split and filing restrictions.
     # Monitor accepts a missing cache but must be able to reopen an existing one.
     load_refresh("local", tracked, project_root=root)
-    return len(profile.history)
+    histories = verify_benchmark_histories(profile_key="local", project_root=root)
+    return len(profile.history), histories
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -211,8 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--verify-restore", action="store_true", help="Also verify restored ownership and permissions.")
     parser.add_argument("--verify-positions", action="store_true",
-                        help="With --verify-restore, check position history and any saved Monitor evidence "
-                             "against the tracked list.")
+                        help="With --verify-restore, check positions, Monitor evidence and saved benchmark histories.")
     args = parser.parse_args(argv)
     expected = args.expected_sha256
     if args.backup_to is not None and (args.verify_restore or args.source_root is not None or expected is not None):
@@ -250,15 +251,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.verify_positions:
         try:
-            versions = _verify_positions(args.root)
+            versions, histories = _verify_positions(args.root)
             if fingerprint_local_profile(args.root, verify_permissions=True,
                                          source_root=args.source_root) != (count, checksum):
                 raise ValueError("Profile changed during position check")
         except (OSError, ValueError):
             print("Position recovery could not be verified. Check the saved versions, current tracked list, "
-                  "Monitor history and private permissions on a stable copy.", file=sys.stderr)
+                  "Monitor history, benchmark histories and private permissions on a stable copy.", file=sys.stderr)
             return 1
         print(f"Position history verified · {versions} saved versions · latest sheet matches the tracked list.")
+        if histories:
+            label = "history" if histories == 1 else "histories"
+            print(f"Verified {histories} benchmark {label}. Price freshness was not assessed.")
     print(f"{count} files | SHA-256 {checksum}")
     if args.source_root is not None or args.backup_to is not None:
         print("Separate copy verified. Encryption and physical storage were not checked.")

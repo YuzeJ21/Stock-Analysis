@@ -298,3 +298,34 @@ def test_external_import_requires_explicit_save_and_remains_labelled(scope, monk
     assert not app.exception and app.session_state["result"]["QQQ"][-1][1] == 105.25
     app.checkbox(key="benchmark-import").uncheck().run()
     assert any("External history import" in row.value and "unverified" in row.value for row in app.caption)
+
+
+def test_retry_cannot_discard_an_unreadable_split_restriction(scope, tmp_path):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(2))
+    cache, = tmp_path.rglob("*.QQQ.yahoo.json")
+    verified = cache.read_bytes()
+    cache.write_bytes(b"incomplete record")
+    failures = funds.refresh_benchmarks(**scope, fetcher=_split_fetch())
+    assert set(failures) == {"QQQ"} and "restore" in failures["QQQ"].lower()
+    assert cache.read_bytes() == b"incomplete record"
+    available, sources = funds.benchmark_review(**scope)
+    assert set(available) == {"SPY"}
+    assert any("QQQ" in line and "restore" in line.lower() for line in sources)
+    cache.write_bytes(verified)
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch())
+    assert funds.load_benchmarks(**scope)["QQQ"] == (("2026-10-29", 12), ("2026-10-30", 13))
+
+
+def test_unreadable_history_during_the_request_is_rechecked_before_save(scope, tmp_path):
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(2))
+    cache, = tmp_path.rglob("*.QQQ.yahoo.json")
+
+    def interrupted(url):
+        cache.write_bytes(b"unreadable after request")
+        return _split_fetch()(url)
+
+    failures = funds.refresh_benchmarks(**scope, tickers=("QQQ",), fetcher=interrupted)
+    assert "restore" in failures["QQQ"].lower()
+    assert cache.read_bytes() == b"unreadable after request"
+    assert set(funds.load_benchmarks(**scope)) == {"SPY"}

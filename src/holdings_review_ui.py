@@ -27,7 +27,7 @@ _METHOD = ("USD stocks only. Historical changes assume the displayed quantities 
            "closes with unverified adjustment basis. Benchmark histories can include externally imported closes.")
 
 
-def _saved_research(st, issuers, scope):
+def _saved_research(warn, issuers, scope):
     """Only the latest save supplies figures. Earlier verified filings can still restrict them."""
     saved, inventories, unavailable = {}, {}, set()
     for issuer in issuers:
@@ -44,7 +44,7 @@ def _saved_research(st, issuers, scope):
             elif any(item["context"].get("filing_inventory") is not None for item in matches):
                 unavailable.add(key)
         except (OSError, TypeError, ValueError):
-            st.warning(f"{issuer.ticker} · Could not verify the saved research. Other companies remain available.")
+            warn(f"{issuer.ticker} · Could not verify the saved research. Other companies remain available.")
             unavailable.add(key)
     return saved, inventories, unavailable
 
@@ -125,7 +125,7 @@ def _position_timing(profile, result, windows=None):
     return ""
 
 
-def printable_review(result, summaries, profile, *, provenance=(), windows=None):
+def printable_review(result, summaries, profile, *, provenance=(), windows=None, warnings=()):
     """Self-contained price and disclosure report. Exclude note contents and draft scenarios."""
     parts = ['<!doctype html><html lang="en"><head><meta charset="utf-8">',
              '<meta name="viewport" content="width=device-width, initial-scale=1">',
@@ -139,6 +139,10 @@ def printable_review(result, summaries, profile, *, provenance=(), windows=None)
         parts.append(f'<h2>Historical prices only · {escape(result["as_of"])}</h2>'
                      '<p>Expired closes. No current valuation or subsequent disclosures are included.</p>')
         summaries = {}
+    elif warnings:
+        parts.append('<h2>Verification issues</h2><ul>')
+        parts.extend(f"<li>{escape(message)}</li>" for message in warnings)
+        parts.append("</ul>")
     if note := _split_notice(result):
         parts.append(f'<p>{escape(note)}</p>')
     if windows is None:
@@ -276,7 +280,7 @@ def _performance(st, result, checks, benchmarks, windows):
     render_price_path(st, result, checks, benchmarks, window=period)
 
 
-def _analysis(st, profile, checks, scope, today, section):
+def _analysis(st, profile, checks, scope, today, section, *, history_unverified=False):
     prior = historical_close_day(profile.positions, checks, today=today, positions_as_of=profile.as_of)
     historical = False
     if prior and profile.as_of and profile.as_of <= prior.isoformat():
@@ -297,6 +301,8 @@ def _analysis(st, profile, checks, scope, today, section):
     except (OSError, YAMLError, AttributeError, TypeError, ValueError):
         st.warning("Check the position identities, concentration settings and dates before comparing prices.")
         return None
+    if history_unverified:
+        result["history_unverified"] = True
     if note := _split_notice(result):
         st.caption(note)
     for row in result["positions"]:
@@ -347,11 +353,19 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
         identities = tuple((i.ticker, i.sec_cik) for i in tracked)
         stored = st.session_state.get("personal-sec-filings:local")
         unverified = st.session_state.get("personal-sec-filings:local:unverified") == identities
+        # Keep the same safe messages in the report. Never export raw exceptions or session state.
+        report_warnings = []
+
+        def warn(message):
+            st.warning(message)
+            report_warnings.append(message)
+
         if unverified:
             # A transient check cannot establish whether a previous split or amendment was omitted.
             checks = {}
-            st.warning("Portfolio prices, financial comparisons and filing-based valuations are withheld until "
-                       "Monitor history can be verified. You can still open saved evidence in Thesis.")
+            warn("Portfolio prices, financial comparisons and filing-based valuations are withheld until "
+                 "Monitor history can be verified. Check your private backup for filing and split history. "
+                 "You can still open saved evidence in Thesis.")
         elif stored and stored[0] == identities:
             # A membership change clears all price checks. Only the earlier
             # split restriction can reach Setup until the next explicit check.
@@ -379,7 +393,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
         if section == "Overview":
             render_price_refresh(st, tracked, **scope, today=today)
         if section in ("Overview", "Performance", "Stress test"):
-            analysis = _analysis(st, profile, checks, scope, today, section)
+            analysis = _analysis(st, profile, checks, scope, today, section, history_unverified=unverified)
             if not analysis or section != "Overview":
                 return
             result, sources, windows = analysis
@@ -393,7 +407,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                file_name=f"portfolio-history-{result['as_of']}.html", mime="text/html",
                                key="hp-history-export", on_click="ignore")
             return
-        snapshots, saved_inventories, unavailable = _saved_research(st, issuers, scope)
+        snapshots, saved_inventories, unavailable = _saved_research(warn, issuers, scope)
         if unverified:
             unavailable.update(identities)
             if section in ("Financials", "Valuation"):
@@ -405,17 +419,16 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             dates = ", ".join(f"{key[0]} ({inventories[key]['observed_at'][:10]})" for key in sorted(prior))
             notice = (f"Latest Monitor filing check incomplete for {dates}. The listed dates are the last verified "
                       "checks. Previously superseded figures remain withheld.")
-            st.warning(notice)
-            if section == "Overview":
-                sources = (*sources, notice)
+            warn(notice)
         summaries, warnings = load_disclosures(issuers, **scope, today=today, inventories=inventories,
                                               unavailable=unavailable)
         for message in warnings:
-            st.warning(message)
+            warn(message)
         if section == "Overview":
             st.caption("The private download includes positions, benchmark attribution, a −20% stress test and "
                        "available transcribed disclosures. Journal entries and unsaved scenarios stay out.")
-            report = printable_review(result, summaries, profile, provenance=sources, windows=windows)
+            report = printable_review(result, summaries, profile, provenance=sources, windows=windows,
+                                      warnings=report_warnings)
             st.download_button("Download private review", data=report,
                                file_name="portfolio-review.html", mime="text/html", key="hp-export", on_click="ignore")
             return

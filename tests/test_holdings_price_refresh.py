@@ -330,3 +330,24 @@ def test_combined_refresh_carries_restrictions_into_first_new_attempt_only(tmp_p
     assert [len(row["_history"]) for row in rows] == [1, 1]
     assert rows[0]["_last_quote"]["last_split"] == "2026-11-09"
     assert rows[1]["_last_quote"]["last_split"] is None
+
+
+@pytest.mark.parametrize("damaged", [b"", b"truncated"])
+def test_corrupt_benchmark_requires_recovery_instead_of_another_retry(tmp_path, panel, sources, capsys, damaged):
+    panel.button[0].click().run()
+    cache, = tmp_path.rglob("*.QQQ.yahoo.json")
+    cache.write_bytes(damaged)
+    sources.update(calls=[], failed_fund="SPY")
+    panel.button[0].click().run()
+    assert not panel.exception and "restore a verified copy" in _captions(panel).lower()
+    assert [b.label for b in panel.button if b.label.startswith("Retry")] == ["Retry SPY only"]
+    assert price_source_url("QQQ") not in sources["calls"]
+    sources["calls"].clear()
+    assert command.main(["--benchmarks-only", "QQQ"], project_root=tmp_path) == 1
+    report = capsys.readouterr().out
+    assert "restore a verified copy" in report.lower() and "--benchmarks-only" not in report
+    assert not sources["calls"] and cache.read_bytes() == damaged
+    sources.update(outage="Yahoo")
+    next(b for b in panel.button if b.label.startswith("Refresh tracked")).click().run()
+    assert not panel.exception and sources["calls"] == [PROFILE, price_source_url("FICT")]
+    assert [b.label for b in panel.button if b.label.startswith("Retry")] == ["Retry SPY only"]

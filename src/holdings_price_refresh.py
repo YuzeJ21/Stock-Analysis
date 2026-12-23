@@ -3,7 +3,7 @@
 import fcntl
 from hashlib import sha256
 
-from src.holdings_benchmarks import BENCHMARK_TICKERS, _MAX_BYTES, _filename, refresh_benchmarks
+from src.holdings_benchmarks import BENCHMARK_TICKERS, RESTORE_HISTORY, _MAX_BYTES, _filename, refresh_benchmarks
 from src.holdings_profile import positions_enabled
 from src.personal_filing_check import clear_latest_sec_filing_check, refresh_tracked
 from src.personal_refresh_store import RefreshConflict, _file_revision, _revision, load_refresh, save_refresh
@@ -15,15 +15,16 @@ _RETRY = "portfolio-price-check-retry"
 
 
 def check_funds(tickers, *, profile_key, project_root, today, company_results=()):
-    """Honor a Yahoo interruption in this batch, including on the final company."""
-    if any(row.get("_price_provider_paused") for row in company_results):
-        return (f"{' and '.join(tickers)} · Deferred after the Yahoo interruption.",), tickers
+    """Return messages, retryable funds and overall success. A restore cannot be retried online."""
+    paused = any(row.get("_price_provider_paused") for row in company_results)
     try:
-        failures = refresh_benchmarks(profile_key=profile_key, project_root=project_root, today=today, tickers=tickers)
+        failures = refresh_benchmarks(profile_key=profile_key, project_root=project_root, today=today,
+                                      tickers=tickers, provider_paused=paused)
     except (OSError, ValueError):
-        return (f"{' and '.join(tickers)} · Check failed.",), tickers
+        return (f"{' and '.join(tickers)} · Check failed.",), tickers, False
     lines = tuple(f"{ticker} · " + failures.get(ticker, "Yahoo history saved.") for ticker in tickers)
-    return lines, tuple(ticker for ticker in tickers if ticker in failures)
+    pending = tuple(ticker for ticker in tickers if ticker in failures and failures[ticker] != RESTORE_HISTORY)
+    return lines, pending, not failures
 
 
 def _refresh(tracked, *, profile_key, project_root, today, user_agent):
@@ -46,8 +47,8 @@ def _refresh(tracked, *, profile_key, project_root, today, user_agent):
         suffix = f" · {close_date}" if close_date else ""
         lines.append(f"{row['ticker']} · SEC {filing} · Yahoo {price}{suffix}")
 
-    funds, pending = check_funds(BENCHMARK_TICKERS, **scope, today=today, company_results=results)
-    if pending:
+    funds, pending, complete = check_funds(BENCHMARK_TICKERS, **scope, today=today, company_results=results)
+    if not complete:
         lines.append("Company results were saved.")
     return (*lines, *funds), pending
 
@@ -92,9 +93,9 @@ def render_price_refresh(st, tracked, *, profile_key, project_root, today):
         pending = {t: rev for t, rev in current.items() if saved[t] == rev}
         if pending and retry == (key, pending):
             with st.spinner("Retrying benchmark prices…"):
-                lines, failed = check_funds(tuple(pending), profile_key=profile_key, project_root=project_root,
-                                            today=today)
-            pending = _pending_revisions(failed, tracked, profile_key, project_root)
+                lines, retryable, _ = check_funds(tuple(pending), profile_key=profile_key,
+                                                  project_root=project_root, today=today)
+            pending = _pending_revisions(retryable, tracked, profile_key, project_root)
         for line in lines:
             st.caption(line)
         if pending:

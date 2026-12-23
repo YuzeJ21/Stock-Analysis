@@ -217,17 +217,25 @@ After an interruption, filing links retain their original dates. Saving older
 research cannot displace a more recently observed, verified amendment.
 Charts and opening returns check the prices and dates used for the comparison.
 
-The local history covers one of ten dates. The saved closes now require a
-refresh. SEC and Yahoo hostnames did not resolve in this session. The sandbox
-also prevented the local server from binding to its port during the earlier
-startup check. Live verification, desktop and phone browser journeys, a
-separate owner recovery copy and the full release suite remain open.
+**December 23 recovery rehearsal**
+
+A temporary owner-only copy on the Mac passed the [restore check](../LOCAL_PROFILE_RECOVERY.md)
+with `--verify-positions`. Position dates, saved Monitor records and benchmark
+histories matched the source. All seven portfolio sections opened offline.
+A fresh session returned to Overview with historical mode off. Both copies
+kept their original fingerprints throughout the review. The temporary copy
+was removed. Durable recovery from separate encrypted storage remains open.
+
+A failed Monitor save now leaves that observation out of subsequent checks
+and daily scores. If a fund’s saved Yahoo history is unreadable, restore a
+verified copy before comparing it. A later response could omit a known split.
+The private report carries verification warnings alongside the affected results.
 
 **Next evidence to collect**
 
 1. Check the combined action on the intended Mac across the existing ten-day target. Confirm a delayed price, an independent benchmark failure and recovery without changing earlier attempt counts.
 2. A synthetic interruption and restart preserved the previous filing restriction. Verify the same sequence when a real filing changes. Keep saved transcriptions separate from Workbench evidence.
-3. A synthetic recovery copy reopened both position versions. [Verify a separate owner copy](../LOCAL_PROFILE_RECOVERY.md) with `--verify-positions` on the intended machine. Check the declared position dates and split history in Monitor before resuming daily use.
+3. Verify a durable restore from owner-controlled encrypted storage. Check launch and reopening in desktop and phone browsers, then run the full release suite.
 
 ## Daily use targets
 
@@ -238,4 +246,4 @@ The active delivery target is the private Mac workflow. Verify the launcher, sav
 | Source reliability | Import validation, peer review consistency, dated checks, partial retries and offline reopening | Check four explicitly verified companies over ten sessions. Target 38 of 40 eligible checks per source. Report failures, older data and deferrals separately. |
 | Daily research | Local shortlist, watchlist, dated briefs, issuer notes search, thesis deadlines and review history | Complete at least eight of ten scheduled owner reviews, with a median under two active minutes. Count interrupted attempts and measure provider wait separately. |
 | Company research | Reported earnings, operating drivers, annual thresholds, historical comparisons, scenario sensitivities and reverse DCF | Confirm each additional field and comparison against issuer filings. Keep missing tags and incompatible definitions withheld. |
-| Release and recovery | Isolated tests for restarts, list changes, exact replay and recovery | Verify cold start, reopening, occupied port, real desktop and phone journeys and backup recovery on the intended Mac. |
+| Release and recovery | Offline reopening from a separate temporary copy, plus synthetic tests for damaged histories and failed writes | Verify cold start, occupied port, desktop and phone journeys and durable recovery from separate encrypted storage. |

@@ -238,6 +238,43 @@ def test_failed_atomic_publication_preserves_prior_refresh(tmp_path, sources, mo
     assert _status(_open(tmp_path))["close_date"] == "2026-11-10"
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_failed_save_cannot_seed_later_checks_or_hide_a_pending_retry(tmp_path, sources, monkeypatch, retry):
+    app = _open(tmp_path)
+    if retry:
+        sources.update(outage="Yahoo")
+        _refresh(app)
+    sources.update(day=11, outage=None, calls=[])
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise OSError("private filesystem error")
+
+        patch.setattr(personal_refresh_store, "_publish_private_file", fail)
+        _refresh(app, "retry" if retry else "check")
+    assert any("could not be saved" in warning.value.lower() for warning in app.warning)
+    assert not monitor.latest_refresh_status(app.session_state, "local") and not app.table
+    assert app.session_state["personal-sec-filings:local:unverified"] == ((FICT.ticker, FICT.sec_cik),)
+    sources["calls"].clear()
+    app.run()
+    assert not app.exception and not sources["calls"]
+    assert "personal-sec-filings:local:unverified" not in app.session_state
+    if retry:
+        assert _status(app)["price_status"] == "unavailable"
+        assert any(button.label == "Retry incomplete checks" for button in app.button)
+    else:
+        assert not app.table and not monitor.latest_refresh_status(app.session_state, "local")
+
+    sources.update(day=12, outage="Yahoo")
+    _refresh(app, "retry" if retry else "check")
+    reopened = _open(tmp_path)
+    assert sources["calls"] == [PROFILE, price_source_url(FICT.ticker)]
+    assert _status(reopened)["close"] is None and _status(reopened)["price_success_at"] is None
+    rows = reopened.session_state["personal-sec-filings:local"][1]
+    assert [item["last_attempt_at"] for item in rows[0]["_history"]] == (
+        ["2026-11-10T22:00:00Z", "2026-11-12T22:00:00Z"] if retry else ["2026-11-12T22:00:00Z"])
+    assert "0 verified" in monitor.daily_check_summary(rows)[2]
+
+
 @pytest.mark.parametrize("change", ["checksum", "unsafe_link", "wrong_issuer", "mode", "negative_price",
                                     "malformed_split", "retained_pre_split_bar", "pending_with_price"])
 def test_reject_invalid_or_unsafe_history(tmp_path, sources, change):

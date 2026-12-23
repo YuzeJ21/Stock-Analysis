@@ -95,3 +95,38 @@ def test_unusable_copy_fails_even_when_initial_fingerprint_matches(tmp_path, cap
     assert recovery.main(_args(tmp_path, digest)) == 1
     out, err = capsys.readouterr()
     assert not out and "Position recovery could not be verified" in err and "FICT" not in err
+
+
+@pytest.mark.parametrize("damage", ["yahoo", "external", "wrong_fund", "malformed", None])
+def test_recovery_reads_every_existing_benchmark_even_if_stale_or_unused(tmp_path, monkeypatch, capsys, damage):
+    from datetime import timedelta
+
+    from src import holdings_benchmarks as funds
+    from test_holdings_benchmarks import CSV, NOW, SOURCE, _split_fetch
+
+    _build(tmp_path)
+    scope = dict(profile_key="local", project_root=tmp_path, today=NOW.date())
+    monkeypatch.setattr(funds, "_now", lambda: NOW)
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    # A valid restriction with no post-split closes must still be restorable.
+    failures = funds.refresh_benchmarks(**scope, fetcher=_split_fetch(3, before_close=True))
+    assert "two post-split closes" in failures["QQQ"]
+    monkeypatch.setattr(funds, "_now", lambda: NOW + timedelta(days=30))
+    monkeypatch.setattr(funds, "fetch_benchmark_prices", lambda *a, **k: pytest.fail("Unexpected provider call"))
+    directory = _path(tmp_path).parent
+    if damage in ("yahoo", "external"):
+        (directory / funds._filename("QQQ", damage)).write_bytes(b"private damaged record")
+    elif damage == "wrong_fund":
+        (directory / funds._filename("SPY", "yahoo")).write_bytes(
+            (directory / funds._filename("QQQ", "yahoo")).read_bytes())
+    elif damage == "malformed":
+        (directory / funds._filename("SPY", "yahoo")).write_bytes(b'{}')
+    count, digest = recovery.fingerprint_local_profile(tmp_path)
+    assert recovery.main(_args(tmp_path, digest)) == int(damage is not None)
+    out, err = capsys.readouterr()
+    if damage:
+        assert not out and "benchmark" in err.lower()
+    else:
+        assert "3 benchmark histories" in out and not err
+    assert all(value not in err + out for value in ("QQQ", "SPY", "FICT", str(tmp_path), "private damaged record"))
+    assert recovery.fingerprint_local_profile(tmp_path) == (count, digest)
