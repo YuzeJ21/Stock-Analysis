@@ -7,7 +7,8 @@ import re
 
 from src.company_sec_online_preview import _iso_date
 from src.holdings_profile import (
-    Position, PositionHistoryFull, load_position_profile, position_changes, positions_enabled, save_positions,
+    Position, PositionChange, PositionHistoryFull, load_position_profile, position_changes, positions_enabled,
+    save_positions,
 )
 from src.personal_refresh_store import RefreshConflict
 
@@ -24,13 +25,21 @@ def _number(text):
     value = Decimal(text.replace(",", ""))
     if value and not Decimal("1e-20") <= value <= Decimal("1e20"):
         raise ValueError("Number out of range")
-    return float(value)
+    stored = float(value)
+    if Decimal(str(stored)) != value:
+        raise ValueError("Too many significant digits")
+    return stored
 
 
 def _snapshot_name(history, index):
     item = history[index]
     state = "Confirmed" if item.confirmed else "Provisional"
     return f"{item.as_of} · Save {index + 1} · {state} · {len(item.positions)} holdings"
+
+
+def _difference(change):
+    delta = change.shares_delta
+    return format(delta, "+f").removesuffix(".0") if delta else "0"
 
 
 def _comparison(before, after):
@@ -48,7 +57,7 @@ def _comparison(before, after):
                 "Shares" if change.shares_delta else "Basis")
         rows.append({"Company": change.identity[0], "CIK": change.identity[1], "Change": kind,
                      "Earlier shares": quantity(old), "Later shares": quantity(new),
-                     "Difference": format(change.shares_delta, "+f") if change.shares_delta else "0",
+                     "Difference": _difference(change),
                      "Earlier cost/share ($)": basis(old), "Later cost/share ($)": basis(new)})
     return rows
 
@@ -84,10 +93,7 @@ def _history(st, profile, checks, today):
 def _paste_amount(text):
     if len(text) > 32 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
         raise ValueError
-    value = _number(text)
-    if Decimal(str(value)) != Decimal(text):
-        raise ValueError
-    return value
+    return _number(text)
 
 
 def _paste_rows(text, tracked, profile):
@@ -114,19 +120,30 @@ def _paste_rows(text, tracked, profile):
         except ValueError:
             raise ValueError(f"Row {number} needs positive shares and a nonnegative USD cost or unknown.") from None
     combined = existing | updates
+    return tuple(combined.values()), _preview_rows(tracked, existing, combined, updates)
+
+
+def _preview_rows(tracked, existing, proposed, updates=None):
+    """Show every pasted or retained row for paste, and just the changes for individual edits."""
     preview = []
-    for issuer in tracked:
-        key = issuer.ticker, issuer.sec_cik
-        old, new = existing.get(key), combined.get(key)
-        change = ("Watchlist only" if new is None else "Retained" if key not in updates else
+    identities = [(issuer.ticker, issuer.sec_cik) for issuer in tracked]
+    # Include any previously saved companies explicitly removed during reconciliation.
+    identities.extend(key for key in existing if key not in identities)
+    for key in identities:
+        old, new = existing.get(key), proposed.get(key)
+        if updates is None and new == old:
+            continue
+        change = ("Removed" if old and new is None else "Watchlist only" if new is None else
+                  "Retained" if updates is not None and key not in updates else
                   "Added" if old is None else "Unchanged" if old == new else "Updated")
-        if old and old.cost_basis is not None and new.cost_basis is None:
+        if old and new and old.cost_basis is not None and new.cost_basis is None:
             change = "Cost cleared" if old.shares == new.shares else "Shares updated, cost cleared"
         preview.append({"Ticker": key[0], "CIK": key[1], "Change": change,
                         "Saved shares": str(old.shares) if old else "—",
                         "New shares": str(new.shares) if new else "—",
+                        "Difference": _difference(PositionChange(key, old, new)) if old or new else "—",
                         "Saved cost/share ($)": _cost_label(old), "New cost/share ($)": _cost_label(new)})
-    return tuple(combined.values()), preview
+    return preview
 
 
 def _cost_label(row):
@@ -169,26 +186,42 @@ def _review_splits(st, profile, checks, as_of, draft, *, mode):
     return reviewed
 
 
-def _paste_form(st, tracked, profile, checks):
+def _position_date(st, profile):
+    # Position storage uses the Mac's calendar day. Market freshness uses UTC.
+    today = date.today()
+    saved = date.fromisoformat(profile.as_of) if profile.as_of else None
+    earliest = saved or date(1900, 1, 1)
+    if saved and not profile.confirmed:
+        st.caption(f"Provisional positions from {saved} · Check the quantities and costs before confirming.")
+    as_of = st.date_input("Positions as of", key=f"holdings:{profile.revision}:date", format="YYYY-MM-DD",
+                          value=saved if saved and not profile.confirmed else today,
+                          min_value=earliest, max_value=today)
+    if not as_of or not earliest <= as_of <= today:
+        st.error("Choose a valid position date.")
+        return None
+    if as_of == saved:
+        st.caption(f"Correction for {as_of} · Performance uses the final save on this date. "
+                   "Earlier versions stay in Position history.")
+    elif saved:
+        st.caption(f"Update for {as_of} · This date applies to all holdings. "
+                   f"Choose {saved} to correct the previous sheet instead.")
+    return as_of
+
+
+def _paste_form(st, tracked, profile, checks, as_of):
     prefix = f"holdings-paste:{profile.revision}"
     st.caption("Paste only manually prepared rows. Use the exact header with commas or tabs, uppercase tracked "
                "tickers and plain decimals without thousands separators. Enter unknown to clear a cost explicitly. "
                "Omitted holdings keep their shares and cost. Use individual fields for removals.")
     st.code(_HEADER, language=None)
-    effective = date.fromisoformat(profile.as_of) if profile.as_of else date(1900, 1, 1)
-    if profile.as_of:
-        state = "Confirmed" if profile.confirmed else "Provisional"
-        st.caption(f"{state} positions from {profile.as_of}. Use the same date for a correction or a later date for an update.")
-    as_of = st.date_input("Positions as of", key=prefix + ":date", format="YYYY-MM-DD",
-                          value=date.today(), min_value=effective, max_value=date.today())
     text = st.text_area("Position rows", key=prefix + ":rows")
+    if as_of is None:
+        st.session_state.pop(_PREVIEW, None)
+        return None
     token = sha256(f"{prefix}:{as_of}:{text}".encode()).hexdigest()
     if st.session_state.get(_PREVIEW) != token:
         st.session_state.pop(_PREVIEW, None)
     if not st.button("Preview positions", key=prefix + ":preview") and _PREVIEW not in st.session_state:
-        return None
-    if not as_of or not effective <= as_of <= date.today():
-        st.error("Choose a valid position date.")
         return None
     try:
         rows, preview = _paste_rows(text, tracked, profile)
@@ -209,64 +242,72 @@ def _paste_form(st, tracked, profile, checks):
     return None
 
 
-def _form(st, tracked, profile, checks):
-    previous = {row.identity: row for row in profile.positions}
+def _field_rows(inputs):
+    rows = []
+    for issuer, quantity, cost in inputs:
+        try:
+            rows.append(Position(issuer.ticker, issuer.sec_cik, _number(quantity), _number(cost) if cost else None))
+        except ValueError:
+            raise ValueError(
+                f"Check {issuer.ticker}. Enter positive shares and a nonnegative cost per share, "
+                "or leave the cost blank. Avoid excess precision. Select Remove to clear a saved holding."
+            ) from None
+    return rows
+
+
+def _form(st, tracked, profile, checks, as_of):
+    previous = {row.identity: row for row in profile.positions + profile.unmatched}
     prefix = f"holdings:{profile.revision}"
     inputs = []
-    with st.form(prefix, border=False, enter_to_submit=False):
-        if profile.as_of and not profile.confirmed:
-            st.caption(f"Provisional positions from {profile.as_of} · Check the quantities and costs before confirming.")
-        st.caption("Enter positive shares, including fractions. Leave shares blank for watchlist-only companies. "
-                   "Leave unknown costs blank. A zero means the shares cost $0.")
-        position_date = date.fromisoformat(profile.as_of) if profile.as_of else date.today()
-        if profile.as_of:
-            st.caption("Use the same date for a correction or a later date for an update. Earlier saves stay private.")
-        as_of = st.date_input("Positions as of", key=f"{prefix}:date", format="YYYY-MM-DD",
-                              value=position_date, min_value=position_date if profile.as_of else date(1900, 1, 1),
-                              max_value=date.today())
-        for issuer in tracked:
-            ticker, cik = issuer.ticker, issuer.sec_cik
-            saved = previous.get((ticker, cik))
-            shares, basis, action = st.columns((3, 4, 2), vertical_alignment="bottom")
-            quantity = shares.text_input(f"{ticker} shares", value=str(saved.shares) if saved else "",
-                                         key=f"{prefix}:{cik}:shares", max_chars=32, help=f"SEC CIK {cik}")
-            cost = basis.text_input(f"{ticker} cost per share (USD)",
-                                    value=str(saved.cost_basis) if saved and saved.cost_basis is not None else "",
-                                    key=f"{prefix}:{cik}:cost", max_chars=32)
-            if saved and action.checkbox(f"Remove {ticker}", key=f"{prefix}:{cik}:remove"):
-                continue
-            if saved or quantity.strip() or cost.strip():
-                inputs.append((issuer, quantity.strip(), cost.strip()))
-        remove = False
-        if profile.unmatched:
-            names = ", ".join(f"{row.ticker} (CIK {row.sec_cik})" for row in profile.unmatched)
-            st.warning(f"Saved positions outside this list · {names}. Track the same issuers again or "
-                       "remove these positions to restore portfolio totals.")
-            remove = st.checkbox("Remove the unmatched positions when saving", key=f"{prefix}:unmatched")
-        draft = [((issuer.ticker, issuer.sec_cik), qty, cost) for issuer, qty, cost in inputs]
-        reviewed = _review_splits(st, profile, checks, as_of, draft, mode="fields")
-        if not st.form_submit_button("Confirm and save positions", type="primary", key=f"{prefix}:save"):
-            return None
-        if not reviewed:
-            st.error("Positions unchanged. Check each post-split holding above and submit again.")
-            return None
+    st.caption("Enter positive shares, including fractions. Leave shares blank for watchlist-only companies. "
+               "Leave unknown costs blank. A zero means the shares cost $0.")
+    for issuer in tracked:
+        ticker, cik = issuer.ticker, issuer.sec_cik
+        saved = previous.get((ticker, cik))
+        shares, basis, action = st.columns((3, 4, 2), vertical_alignment="bottom")
+        quantity = shares.text_input(f"{ticker} shares", value=str(saved.shares) if saved else "",
+                                     key=f"{prefix}:{cik}:shares", max_chars=32, help=f"SEC CIK {cik}")
+        cost = basis.text_input(f"{ticker} cost per share (USD)",
+                                value=str(saved.cost_basis) if saved and saved.cost_basis is not None else "",
+                                key=f"{prefix}:{cik}:cost", max_chars=32)
+        if saved and action.checkbox(f"Remove {ticker}", key=f"{prefix}:{cik}:remove"):
+            continue
+        if saved or quantity.strip() or cost.strip():
+            inputs.append((issuer, quantity.strip(), cost.strip()))
+    remove = False
+    if profile.unmatched:
+        names = ", ".join(f"{row.ticker} (CIK {row.sec_cik})" for row in profile.unmatched)
+        st.warning(f"Saved positions outside this list · {names}. Track the same issuers again or "
+                   "remove these positions to restore portfolio totals.")
+        remove = st.checkbox("Remove the unmatched positions when saving", key=f"{prefix}:unmatched")
+    if as_of is None:
+        return None
+    draft = [((issuer.ticker, issuer.sec_cik), qty, cost) for issuer, qty, cost in inputs]
+    reviewed = _review_splits(st, profile, checks, as_of, draft, mode="fields")
+    try:
+        rows = _field_rows(inputs)
+    except ValueError as error:
+        rows = None
+        message = str(error)
+    if rows is not None and (not profile.unmatched or remove):
+        proposed = {row.identity: row for row in rows}
+        if proposed != previous:
+            st.markdown(f"**Review changes for {as_of}**")
+            st.dataframe(_preview_rows(tracked, previous, proposed), hide_index=True, width="stretch")
+    if not st.button("Confirm and save positions", type="primary", key=f"{prefix}:save"):
+        return None
+    if not reviewed:
+        st.error("Positions unchanged. Check each post-split holding above and submit again.")
+        return None
     if profile.unmatched and not remove:
         st.error("Track the previous issuer again or confirm removal of unmatched positions before saving.")
         return None
     if not inputs and not previous and not remove:
         st.error("Enter shares for at least one company.")
         return None
-    if not as_of:
-        st.error("Choose the date of these positions.")
+    if rows is None:
+        st.error(message)
         return None
-    rows = []
-    for issuer, quantity, cost in inputs:
-        try:
-            rows.append(Position(issuer.ticker, issuer.sec_cik, _number(quantity), _number(cost) if cost else None))
-        except ValueError:
-            st.error(f"Check {issuer.ticker}. Enter positive shares and a nonnegative cost per share, "
-                     "or leave the cost blank. Select Remove to clear a saved holding.")
-            return None
     return rows, as_of.isoformat(), remove
 
 
@@ -283,15 +324,16 @@ def render_positions_editor(st, tracked, *, profile_key, project_root, checks=No
     if not tracked and not profile.unmatched:
         return profile
     if st.session_state.pop("holdings-saved", None) == profile.revision:
-        st.success("Positions saved on this Mac.")
+        st.success(f"Positions saved on this Mac for {profile.as_of}.")
     _history(st, profile, None if profile.unmatched else checks, today or date.today())
     with st.expander("Edit positions" if profile.as_of else "Set up positions",
                      expanded=bool(profile.unmatched or not profile.positions or not profile.confirmed),
                      key="holdings-editor"):
+        as_of = _position_date(st, profile)
         paste = not profile.unmatched and st.toggle("Paste position rows", key="holdings-paste-mode:" + profile.revision)
         if not paste:
             st.session_state.pop(_PREVIEW, None)
-        draft = (_paste_form if paste else _form)(st, tracked, profile, checks)
+        draft = (_paste_form if paste else _form)(st, tracked, profile, checks, as_of)
         if draft is None:
             return profile
         rows, as_of, remove = draft

@@ -1,11 +1,13 @@
 """One explicit, private Monitor action for the tracked list and two comparison funds."""
 
+import fcntl
 from hashlib import sha256
 
-from src.holdings_benchmarks import BENCHMARK_TICKERS, refresh_benchmarks
+from src.holdings_benchmarks import BENCHMARK_TICKERS, _MAX_BYTES, _filename, refresh_benchmarks
 from src.holdings_profile import positions_enabled
 from src.personal_filing_check import clear_latest_sec_filing_check, refresh_tracked
-from src.personal_refresh_store import RefreshConflict, load_refresh, save_refresh
+from src.personal_refresh_store import RefreshConflict, _file_revision, _revision, load_refresh, save_refresh
+from src.personal_research_list import _list_directory
 
 
 _RESULT = "portfolio-price-check-result"
@@ -50,6 +52,30 @@ def _refresh(tracked, *, profile_key, project_root, today, user_agent):
     return (*lines, *funds), pending
 
 
+def _pending_revisions(tickers, tracked, profile_key, project_root):
+    """Bind each retry to the saved list and both fund sources, without reading price data."""
+    if not tickers:
+        return {}
+    pending = {}
+    try:
+        with _list_directory(project_root) as fd:
+            if fd is None:
+                return {}
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            revision = _revision(fd, profile_key, tracked)
+            if not revision:
+                return {}
+            for ticker in tickers:
+                try:
+                    pending[ticker] = (revision[0], _file_revision(fd, _filename(ticker, "yahoo"), _MAX_BYTES),
+                                       _file_revision(fd, _filename(ticker, "external"), _MAX_BYTES))
+                except (OSError, ValueError):
+                    continue
+    except (OSError, ValueError):
+        return {}
+    return pending
+
+
 def render_price_refresh(st, tracked, *, profile_key, project_root, today):
     """Update the earlier Monitor panels on a single rerun after an explicit check."""
     from src.online_research_tools_ui import sec_request_identification
@@ -59,15 +85,21 @@ def render_price_refresh(st, tracked, *, profile_key, project_root, today):
     if not tracked or not positions_enabled(profile_key):
         return
     tracked = tuple(tracked)
-    key = "hp-refresh-" + sha256(repr((project_root, profile_key, tracked)).encode()).hexdigest()[:20]
-    if retry and retry[0] == key:
-        with st.spinner("Retrying benchmark prices…"):
-            previous = (key, *check_funds(retry[1], profile_key=profile_key, project_root=project_root, today=today))
+    key = "hp-refresh-" + sha256(repr((project_root, profile_key, tracked, today)).encode()).hexdigest()[:20]
     if previous and previous[0] == key:
-        _, lines, pending = previous
+        _, lines, saved = previous
+        current = _pending_revisions(saved, tracked, profile_key, project_root)
+        pending = {t: rev for t, rev in current.items() if saved[t] == rev}
+        if pending and retry == (key, pending):
+            with st.spinner("Retrying benchmark prices…"):
+                lines, failed = check_funds(tuple(pending), profile_key=profile_key, project_root=project_root,
+                                            today=today)
+            pending = _pending_revisions(failed, tracked, profile_key, project_root)
         for line in lines:
             st.caption(line)
         if pending:
+            # Keep the action through ordinary reruns, never replay the click or stale result captions.
+            st.session_state[_RESULT] = (key, (), pending)
             st.button(f"Retry {' and '.join(pending)} only", key=key + "-retry-" + "-".join(pending),
                       help="Request only these fund prices. Company checks and their history stay unchanged.",
                       on_click=st.session_state.__setitem__, args=(_RETRY, (key, pending)))
@@ -90,5 +122,5 @@ def render_price_refresh(st, tracked, *, profile_key, project_root, today):
         st.warning("Could not verify or save the tracked checks. Check the private Monitor profile.")
         return
     clear_latest_sec_filing_check(st.session_state, profile_key)
-    st.session_state[_RESULT] = (key, lines, pending)
+    st.session_state[_RESULT] = (key, lines, _pending_revisions(pending, tracked, profile_key, project_root))
     st.rerun()

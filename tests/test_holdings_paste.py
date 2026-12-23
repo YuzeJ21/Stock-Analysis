@@ -97,6 +97,7 @@ def test_omitted_holding_needs_split_review_bound_to_each_preview(tmp_path, port
     app = _open_paste(tmp_path)
     app.session_state["test_checks"] = {first.identity: {"last_split": "2025-01-02"},
                                         second.identity: {"split_review_date": "2025-01-03"}}
+    app.date_input[0].set_value(date(2025, 1, 3))
     app.text_area[0].set_value(_HEADER + "\nMOCK,4,0")
     _button(app, "Preview positions").click().run()
     assert not app.exception and _button(app, "Confirm all holdings and save").disabled
@@ -142,12 +143,15 @@ def test_pre_split_correction_and_explicit_removal_do_not_require_review(tmp_pat
     tracked, previous = portfolio
     app = _start(tmp_path)
     app.session_state["test_checks"] = {previous.positions[0].identity: {"last_split": "2025-01-03"}}
-    app.date_input[0].set_value(date(2025, 1, 2))
+    app.date_input[0].set_value(date(2025, 1, 2)).run()
+    assert not _reviews(app) and any("remain excluded" in c.value for c in app.caption)
     _button(app, "Confirm and save positions").click().run()
-    assert not app.exception and not _reviews(app) and _load(tmp_path, tracked).as_of == "2025-01-02"
-    assert any("remain excluded" in c.value for c in app.caption)
+    assert not app.exception and not app.error and _load(tmp_path, tracked).as_of == "2025-01-02"
+    assert app.date_input[0].value == date.today() and len(_reviews(app)) == 1
     app.date_input[0].set_value(date(2025, 1, 4))
-    next(c for c in app.checkbox if c.label == "Remove FICT").check()
+    next(c for c in app.checkbox if c.label == "Remove FICT").check().run()
+    assert not _reviews(app) and app.dataframe[-1].value["Change"].tolist() == ["Removed"]
+    assert _load(tmp_path, tracked).positions == previous.positions
     _button(app, "Confirm and save positions").click().run()
     assert not app.exception and _load(tmp_path, tracked).positions == previous.positions[1:]
 
@@ -168,3 +172,82 @@ def test_reconciliation_uses_individual_fields_only(tmp_path, portfolio):
     app = _start(tmp_path)
     assert app.warning and not app.toggle and app.text_input and not app.text_area
     assert _path(tmp_path).read_bytes() == data
+
+
+@pytest.mark.parametrize("paste", [False, True])
+@pytest.mark.parametrize("correction", [False, True])
+def test_same_date_choice_and_performance_history_in_both_editors(tmp_path, paste, correction):
+    from src.holdings_profile import position_windows
+
+    tracked = _add(tmp_path)
+    first = _save(tmp_path, tracked, [_position(tracked[0], 10, 2)], as_of="2025-01-01")
+    app = _open_paste(tmp_path) if paste else _start(tmp_path)
+    today = date.today()
+    assert app.date_input[0].value == today
+    if correction:
+        app.date_input[0].set_value(date.fromisoformat(first.as_of)).run()
+    if paste:
+        app.text_area[0].set_value(_HEADER + "\nFICT,15,2")
+        _button(app, "Preview positions").click().run()
+    else:
+        app.text_input[0].set_value("15").run()
+    day = first.as_of if correction else today.isoformat()
+    action = "Correction" if correction else "Update"
+    assert any(f"{action} for {day}" in c.value for c in app.caption)
+    assert not app.exception and _load(tmp_path, tracked) == first
+    assert app.dataframe[0].value["Difference"].tolist() == ["+5"]
+    _button(app, "Confirm all holdings and save" if paste else "Confirm and save positions").click().run()
+    latest = _load(tmp_path, tracked)
+    assert not app.exception and latest.as_of == day
+    assert latest.history[:-1] == first.history and latest.positions[0].shares == 15
+    window = position_windows(latest.history, {"test": {"start": first.as_of, "end": today.isoformat()}})["test"]
+    assert window["opening"].positions[0].shares == (15 if correction else 10)
+    assert window["changes"] == ([] if correction else [(day, first.positions[0].identity, "More shares")])
+
+
+def test_provisional_date_and_explicit_update_survive_switching_editors(tmp_path, portfolio):
+    tracked, previous = portfolio
+    app = _open_paste(tmp_path)
+    assert app.date_input[0].value.isoformat() == previous.as_of
+    day = date(2025, 1, 5)
+    app.date_input[0].set_value(day).run()
+    app.toggle[0].set_value(False).run()
+    assert app.date_input[0].value == day
+    app.toggle[0].set_value(True).run()
+    assert app.date_input[0].value == day
+    assert not app.exception and _load(tmp_path, tracked) == previous
+
+
+@pytest.mark.parametrize("index,value", [(0, "2.0000000000000001"), (1, "9,007,199,254,740,993")])
+def test_manual_entries_reject_silent_rounding_like_paste(tmp_path, portfolio, index, value):
+    tracked, previous = portfolio
+    app = _start(tmp_path)
+    app.text_input[index].set_value(value)
+    _button(app, "Confirm and save positions").click().run()
+    assert not app.exception and app.error and _load(tmp_path, tracked) == previous
+    app.text_input[index].set_value("1.125e1").run()
+    assert not app.error and not app.exception and _load(tmp_path, tracked) == previous
+    _button(app, "Confirm and save positions").click().run()
+    new = _load(tmp_path, tracked).positions[0]
+    assert (new.shares, new.cost_basis)[index] == 11.25
+
+
+@pytest.mark.parametrize("paste", [False, True])
+def test_clearing_the_date_keeps_unsaved_values_but_invalidates_the_preview(tmp_path, portfolio, paste):
+    tracked, previous = portfolio
+    app = _open_paste(tmp_path) if paste else _start(tmp_path)
+    if paste:
+        app.text_area[0].set_value(_HEADER + "\nFICT,4,0")
+        _button(app, "Preview positions").click().run()
+    else:
+        app.text_input[0].set_value("4").run()
+    assert app.dataframe
+    app.date_input[0].set_value(None).run()
+    assert not app.exception and app.error and not app.dataframe
+    assert not any("save" in button.label for button in app.button)
+    app.date_input[0].set_value(date(2025, 1, 2)).run()
+    if paste:
+        assert not app.dataframe and app.text_area[0].value.endswith("FICT,4,0")
+    else:
+        assert app.text_input[0].value == "4" and app.dataframe
+    assert not app.exception and _load(tmp_path, tracked) == previous

@@ -46,6 +46,34 @@ def test_drawdown_is_measured_from_prior_high_even_after_recovery():
     assert view.performance(result).count("−25.00%") == 4
 
 
+@pytest.mark.parametrize("basis", [100, 0, None])
+@pytest.mark.parametrize("priced", [False, True])
+def test_unrealized_change_distinguishes_missing_prices_from_missing_basis(basis, priced):
+    position = Position(A.ticker, A.sec_cik, 1.5, basis)
+    profile = PositionProfile((position,), DAYS[0], True, (), "revision")
+    result = analyze_holdings(profile.positions, _prices() if priced else {}, today=TODAY)
+    if not priced:
+        assert result["totals"]["value"] is result["totals"]["pnl"] is None
+    for html in (view.overview(result), printable_review(result, {}, profile).decode()):
+        assert ("Incomplete cost basis" in html) == (basis is None)
+        if not priced and basis is not None:
+            assert "Check USD closing prices" in html
+        if priced and basis == 0:
+            assert "+$180.00" in html and "Zero cost basis" in html
+        if priced and basis == 100:
+            assert "+$30.00" in html and "+20.00%" in html
+
+
+def test_different_closing_dates_withhold_totals_even_with_complete_costs():
+    checks = _prices()
+    checks[B.identity] = _check(B, checks[B.identity]["closes"][:-1])
+    result = _review(checks)
+    assert all(row["pnl"] is not None for row in result["positions"])
+    assert result["totals"]["pnl"] is None
+    html = view.overview(result)
+    assert "Check USD closing prices" in html and "Incomplete cost basis" not in html
+
+
 def test_review_is_self_contained_and_escapes_external_labels():
     result = _review(_prices())
     profile = PositionProfile((A, B), DAYS[0], False, (), "private-revision-id")

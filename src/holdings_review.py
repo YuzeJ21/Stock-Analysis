@@ -84,10 +84,18 @@ def _card(label, number, context):
 def overview(result):
     totals, rows = result["totals"], result["positions"]
     h = result["horizons"]["21"]
+    # A price hold suppresses all basket totals, even when every cost is known.
+    if any(row["cost_basis"] is None for row in rows):
+        pnl_context = "Incomplete cost basis"
+    elif rows and totals["value"] is None:
+        pnl_context = "Check USD closing prices"
+    elif totals["cost"] == 0:
+        pnl_context = "Zero cost basis"
+    else:
+        pnl_context = pct(totals["pnl_pct"])
     cards = [
         _card("Stock value", money(totals["value"]), result["as_of"] or "Check price dates"),
-        _card("Unrealized change", money(totals["pnl"], signed=True),
-              pct(totals["pnl_pct"]) if totals["cost"] is not None else "Incomplete cost basis"),
+        _card("Unrealized change", money(totals["pnl"], signed=True), pnl_context),
         _card("21-session price return", pct(h["return_pct"]), money(h["pnl"], signed=True)),
         _card("21-session volatility", pct(totals["volatility_pct"], signed=False), "Annualized · historical"),
     ]

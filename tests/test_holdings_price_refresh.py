@@ -11,7 +11,7 @@ from src import holdings_price_refresh as prices
 from src import refresh_tracked as command
 from src.online_company_prices import price_source_url
 from src.personal_refresh_store import RefreshConflict, load_refresh
-from src.personal_research_list import load_research_list
+from src.personal_research_list import load_research_list, remove_research_issuer
 from test_holdings_benchmarks import _chart, _response
 from test_personal_filing_check import AGENT, FICT, OTHER, PROFILE
 from test_personal_refresh_store import _track, monitor_sources as monitor_sources
@@ -28,7 +28,7 @@ def _panel():
     root = Path(st.session_state["root"])
     tracked = load_research_list("local", project_root=root)
     render_price_refresh(st, tracked, profile_key=st.session_state.get("profile", "local"),
-                         project_root=root, today=date(2026, 11, 13))
+                         project_root=root, today=st.session_state.get("today", date(2026, 11, 13)))
 
 
 @pytest.fixture
@@ -226,6 +226,8 @@ def test_retry_one_fund_preserves_delayed_company_and_sibling_history(
     sources["calls"].clear()
 
     def retry():
+        panel.run()
+        assert not panel.exception and not sources["calls"] and "Yahoo history saved" not in _captions(panel)
         next(b for b in panel.button if b.label == f"Retry {failed} only").click().run()
         assert not panel.exception and sources["calls"] == [price_source_url(failed)]
         assert load_refresh("local", tracked, project_root=tmp_path) == (revision, before)
@@ -239,6 +241,47 @@ def test_retry_one_fund_preserves_delayed_company_and_sibling_history(
     assert not any(b.label.startswith("Retry") for b in panel.button)
     panel.run()
     assert not sources["calls"] and "Yahoo history saved" not in _captions(panel)
+
+
+@pytest.mark.parametrize("change", ["yahoo", "external", "next_day", "profile", "list_replaced"])
+def test_discard_old_retry_when_benchmark_or_scope_changes(tmp_path, sources, panel, change):
+    sources.update(failed_fund="QQQ")
+    panel.button[0].click().run()
+    retry = next(b for b in panel.button if b.label == "Retry QQQ only")
+    scope = dict(profile_key="local", project_root=tmp_path, today=sources["now"].date())
+    if change == "yahoo":
+        sources.update(failed_fund=None)
+        assert not funds.refresh_benchmarks(**scope, tickers=("QQQ",))
+    elif change == "external":
+        funds.import_benchmark_csv("QQQ", b"ticker,date,close\nQQQ,2026-11-11,50\nQQQ,2026-11-12,51\n",
+                                   source_url="https://stockanalysis.com/etf/qqq/history/", **scope)
+    elif change == "next_day":
+        panel.session_state["today"] = scope["today"] + timedelta(days=1)
+    elif change == "list_replaced":
+        _track(tmp_path, OTHER)
+        remove_research_issuer("local", OTHER.sec_cik, project_root=tmp_path)
+    else:
+        panel.session_state["profile"] = "default"
+    sources["calls"].clear()
+    retry.click().run()
+    assert not panel.exception and not sources["calls"]
+    assert not any(b.label.startswith("Retry") for b in panel.button)
+
+
+def test_recovered_fund_retires_only_its_retry_and_stale_pair_click_is_ignored(tmp_path, sources, panel):
+    sources.update(outage="Yahoo")
+    panel.button[0].click().run()
+    retry = next(b for b in panel.button if b.label == "Retry SPY and QQQ only")
+    sources.update(outage=None)
+    assert not funds.refresh_benchmarks(profile_key="local", project_root=tmp_path,
+                                        today=sources["now"].date(), tickers=("SPY",))
+    sources["calls"].clear()
+    retry.click().run()
+    assert not panel.exception and not sources["calls"]
+    assert [b.label for b in panel.button if b.label.startswith("Retry")] == ["Retry QQQ only"]
+    next(b for b in panel.button if b.label == "Retry QQQ only").click().run()
+    assert not panel.exception and sources["calls"] == [price_source_url("QQQ")]
+    assert not any(b.label.startswith("Retry") for b in panel.button)
 
 
 def test_fund_retry_after_rate_limit_is_explicit_and_does_not_follow_a_list_change(tmp_path, sources, panel):
