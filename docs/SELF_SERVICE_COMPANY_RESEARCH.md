@@ -72,6 +72,8 @@ Use **Retry financials only** when just the statements need another check. This 
 
 Opening results from **Daily research** starts with the business figures and your estimates. Clear **Hide price moves in this review** to reveal price reactions and portfolio contributions when ready. This affects only the Post-earnings panel. It records no judgment.
 
+**Cash after spending on property and equipment** compares operating cash flow and PP&E spending as a share of revenue. It appears for the inspected holding or watchlist company when both periods have matching definitions and verified direct figures. A rise in operating margin alongside a falling share of cash after PP&E prompts you to check collections and investment timing. The figures alone cannot explain the cause. Year-to-date cash flows cannot stand in for a single quarter.
+
 **Results vs my estimates** compares the displayed direct quarters with your locked personal estimates. Each row uses that holding’s quarter end, matching US GAAP figure and a current check of the original 10-Q. The difference is reported USD minus your estimate, including when the estimate is zero or negative. The coverage count includes each holding once. Choose a company in **Inspect filed results** to open its filing.
 
 **Management guidance and reported revenue** compares the checked result with each saved version of the matching quarterly revenue range. Your estimate is compared only with the latest version recorded strictly before you locked it. An earlier publication date alone cannot qualify a later transcription. The table distinguishes same-time entries, later records and retrospective entries. If the range changed, compare the movement of each bound separately.
@@ -159,7 +161,11 @@ Use **Track a company measure across quarters** to enter a figure such as quarte
 
 Use **Compare with another measure** to see whether two measures moved together over the same quarters. For example, compare deliveries with gross margin, then inspect the dated source for each value and baseline. Missing quarters and changed definitions leave the direction open. **Post-earnings review** also shows measures for the exact checked quarter and distinguishes entries saved after filing.
 
-With **All operating notes** selected, choose an **Unheld company to compare** if your watchlist includes an unheld company and you have a saved assumption that still matches current disclosures. Read the candidate thesis beside the roles and tests for the held companies. The price comparison requires 22 matching closes for all of them. Check how often the candidate fell when all linked holdings fell. The comparison leaves positions and weights unchanged.
+In **Company operating metrics**, choose an **Unheld company to compare**. If a topic filter is active, switch to **All operating notes** first. You can review the company on its own, even without operating notes. If a saved portfolio assumption matches current disclosures, choose it to see the roles and tests for the linked holdings, or choose **Company only**.
+
+Check when the SEC accepted the candidate's latest 10-Q or 10-K relative to your review. Compare revenue growth and the change in operating margin against each company's own year-ago period. Open **Check the business figures** to verify the filing dates and sources. A missing or amended latest report cannot bring back an older result.
+
+The separate price comparison requires 22 matching closes for all of them. Check how often the candidate fell when all linked holdings fell. The comparison leaves positions and weights unchanged.
 
 **Test a shared business change** appears when a question matches multiple holdings. Confirm the positions in Setup and use one verified closing date. Describe a development, choose the companies, explain each link and what would disprove it, then confirm the assumptions. The combined stock weight counts each company once. Enter a separate price move for each, including opposite moves or zero. Other prices stay flat. Price moves stay in this session.
 

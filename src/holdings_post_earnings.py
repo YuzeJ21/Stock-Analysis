@@ -3,12 +3,13 @@ from src import holdings_review as view
 from src.company_operating_metrics import _change, _metrics
 from src.company_sec_online_preview import REVENUE_LABELS, _utc_timestamp
 from src.holding_disclosures import original_period_filing
+from src.holdings_cash_quality import render_cash_bridge
 from src.holdings_concentration import stock_exposure
 from src.holdings_earnings_review import quarter_cells
 from src.holdings_event_moves import event_moves, filing_window, render_contributions, render_filing_moves
 from src.holdings_events_ui import _last_report
 from src.holdings_expectations import _direct_quarter, expectation_review, render_estimate_context
-from src.holdings_fundamentals import _amount, _inventory, _review, _source_retained
+from src.holdings_fundamentals import _amount, _inventory, _review, _source_retained, reconcile_period
 from src.monitor_brief import note_query, research_values
 from src.online_filing_context import same_filing_metadata
 from src.reported_earnings import _adjacent_quarters
@@ -357,7 +358,7 @@ def _release_history(st, companies, summaries, coverage, pairs, snapshots, inven
 
 def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, benchmarks, *,
                          coverage, incomplete, entries, reports, result, now, project_root, summaries=None,
-                         timing_available=False):
+                         timing_available=False, versions=None):
     if not _private_evidence_available() or profile.unmatched or not issuers:
         return
     held = {p.identity for p in profile.positions}
@@ -496,6 +497,16 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
             st.caption(period.prior_issue)
         if coverage[key] != "Checked":
             st.caption("Saved results only. Refresh the SEC check before treating this as the latest filing.")
+        elif period.cash_bridge:
+            checked = _checked_inventory(issuer, inventories.get(key), checks.get(key, {}), coverage[key], now)
+            if checked and original_period_filing(checked, period.end) == anchor:
+                reconciled, _ = reconcile_period(period, snapshots[key], checked, (versions or {}).get(key, ()), now)
+                if reconciled and reconciled.cash_bridge:
+                    render_cash_bridge(st, issuer.ticker, reconciled)
+                else:
+                    st.caption("Cash comparison withheld. Retained copies of the filing disagree.")
+            else:
+                st.caption("Refresh the filing check before comparing cash generation.")
         with st.container(horizontal=True):
             st.link_button(f"Open {issuer.ticker} {period.form}", period.source_url, key="hp-post-source")
             if (period.prior_source and period.revenue_yoy_pct is not None

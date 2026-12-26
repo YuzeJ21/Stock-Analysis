@@ -2,10 +2,94 @@
 from hashlib import sha256
 
 from src import holdings_review as view
+from src.company_sec_online_preview import REVENUE_LABELS, _utc_timestamp
+from src.holding_disclosures import original_period_filing
 from src.holdings_analytics import _pairs, _window, checked_session_prices
+from src.holdings_cash_quality import render_cash_bridge
 from src.holdings_explanation_search import _terms
-from src.holdings_intelligence import render_thesis_context
+from src.holdings_fundamentals import _amount, reconcile_period
+from src.holdings_intelligence import _recorded, render_thesis_context
+from src.holdings_post_earnings import _checked_inventory, _filing
 from src.monitor_brief import note_query
+from src.verified_workbench_evidence import _private_evidence_available
+
+
+def latest_statement(issuer, snapshot, raw, check, status, now, *, history=()):
+    """Choose by fiscal end, never substitute an older quarter for a held annual result."""
+    checked = _checked_inventory(issuer, raw, check, status, now)
+    if not checked or not _private_evidence_available():
+        return None, "Refresh the filing check in Monitor."
+    if not snapshot:
+        return None, "Save statements in Workbench."
+    saved = _utc_timestamp(snapshot.get("saved_at"))
+    observed = _utc_timestamp(snapshot.get("observed_at"))
+    if not saved or not observed or not observed <= saved <= now:
+        return None, "Verify the dates of the saved statements."
+    if _utc_timestamp(checked["observed_at"]) < observed:
+        return None, "Refresh the filing check after the saved statements."
+    ends = [r["period_end"] for rows in checked["periods"].values() for r in rows]
+    ends.extend(g["period_end"] for g in checked.get("metadata_gaps", ()) if g["period_end"])
+    newest = original_period_filing(checked, max(ends)) if ends else None
+    if not newest:
+        return None, "Check the newest filing for missing information or amendments."
+    kind = "quarterly" if newest["form"] == "10-Q" else "annual"
+    period, anchor, issue = _filing(issuer, snapshot, checked, kind, now)
+    if not period or anchor != newest or _utc_timestamp(anchor["accepted_at"]) > observed:
+        return None, issue or "Refresh the latest statements in Workbench."
+    if period.revenue is None or period.revenue_label == REVENUE_LABELS["SalesRevenueGoodsNet"]:
+        return None, "Comparable company revenue is unavailable."
+    period, issue = reconcile_period(period, snapshot, checked, history, now)
+    if not period:
+        return None, issue
+    return (period, _utc_timestamp(anchor["accepted_at"])), ""
+
+
+def _business_changes(st, watchlist, key, links, thesis, follow, now):
+    company, _, load = watchlist[key]
+    candidate, issue = load()
+    if not candidate:
+        st.caption(f"{company.ticker} · {issue}")
+        return
+    current, accepted = candidate
+    rows, sources, gaps = [], [], []
+    for identity in (key, *(link.identity for link in links)):
+        ticker = identity[0]
+        result, reason = (candidate, "") if identity == key else watchlist[identity][2]()
+        if not result:
+            rows.append((ticker, "Check needed", "—", "—", "—", "—"))
+            gaps.append(f"{ticker} · {reason}")
+            continue
+        period, _ = result
+        margin, prior = period.operating_margin_pct, period.prior_operating_margin_pct
+        change = margin - prior if margin is not None and prior is not None else None
+        rows.append((ticker, f"{period.form} · {period.end}", _amount(period.revenue),
+                     view.pct(period.revenue_yoy_pct), view.pct(margin, signed=False), view.pct(change, unit=" pp")))
+        sources.append((ticker, period))
+        if period.prior_issue:
+            gaps.append(f"{ticker} · {period.prior_issue}")
+    columns = ("Company", "Period end", "Revenue ($)", "Year over year", "Operating margin", "Margin change")
+    st.html(view._wrap(view._table("Watchlist business changes", columns, rows)))
+    st.caption("Each row compares its own latest periodic filing with the same period a year earlier. "
+               "Fiscal calendars and business models can differ. A dash means no verified comparison or figure.")
+    for gap in gaps:
+        st.caption(gap)
+    if thesis:
+        review = follow.journal.latest_thesis_review
+        baseline = _recorded(thesis)
+        if review and baseline < _recorded(review) <= now:
+            baseline = _recorded(review)
+        timing = "after" if accepted > baseline else "on or before"
+        st.caption(f"{company.ticker} · SEC accepted the {current.form} on {accepted:%Y-%m-%d %H:%M} UTC, "
+                   f"{timing} your latest thesis or review. Check whether the result changes your view.")
+    render_cash_bridge(st, company.ticker, current)
+    with st.expander("Check the business figures"):
+        for ticker, period in sources:
+            with st.container(horizontal=True):
+                st.link_button(f"{ticker} · {period.form} · {period.end}", period.source_url,
+                               key="hp-fit-source-" + ticker)
+                if period.prior_source:
+                    st.link_button(f"{ticker} · Prior year · {period.prior_end}", period.prior_source,
+                                   key="hp-fit-prior-" + ticker)
 
 
 def _paths(candidate, linked, checks, as_of, now):
@@ -54,35 +138,51 @@ def _co_movement(st, candidate, linked, checks, profile, now):
 
 def render_candidate(st, watchlist, profile, choices, revision, checks, now):
     held = {p.identity: p for p in profile.positions}
-    candidates = {(c.ticker, c.sec_cik): (c, f) for c, f in watchlist if (c.ticker, c.sec_cik) not in held}
-    choices = [r for r in choices if all(link.identity in held for link in r.links)]
-    if not candidates or not choices:
+    candidates = {k: v for k, v in watchlist.items() if k not in held}
+    choices = [r for r in choices if all(link.identity in held and link.identity in watchlist for link in r.links)]
+    if not candidates:
         return
     scope = profile.revision, revision, tuple(candidates), tuple(r.saved_at for r in choices)
     prefix = "hp-watchlist-fit-" + sha256(repr(scope).encode()).hexdigest()[:24]
     key = st.selectbox("Unheld company to compare", tuple(candidates), index=None, format_func=lambda k: k[0],
-                       placeholder="Test a watchlist company against a saved assumption", key=prefix)
+                       placeholder="Review a watchlist company without adding a position", key=prefix)
     if not key:
         return
-    company, follow = candidates[key]
-    option = st.selectbox("Saved assumption to test", range(len(choices)), key=prefix + "-" + key[1],
-                          format_func=lambda i: f"#{i + 1} · {choices[i].question} · {choices[i].saved_at[:10]} · "
-                                                + ", ".join(link.ticker for link in choices[i].links))
-    row = choices[option]
-    st.caption("Only saved links that still match the held companies and their disclosures appear here. "
-               "The watchlist company stays outside your positions and exposure totals.")
-    st.text(f"Portfolio assumption · {row.event}", width="stretch")
-    for link in row.links:
-        st.text(f"{link.ticker} · {link.role}\nWhat would disprove it · {link.test}", width="stretch")
-    if thesis := render_thesis_context(st, company, follow, now):
+    company, follow, _ = candidates[key]
+    row = None
+    if choices:
+        def label(i):
+            if i == len(choices):
+                return "Company only"
+            entry = choices[i]
+            names = ", ".join(link.ticker for link in entry.links)
+            return f"#{i + 1} · {entry.question} · {entry.saved_at[:10]} · {names}"
+
+        option = st.selectbox("Saved assumption to test", range(len(choices) + 1), key=prefix + "-" + key[1],
+                              format_func=label)
+        if option < len(choices):
+            row = choices[option]
+    st.caption("The watchlist company stays outside your positions and exposure totals.")
+    if row:
+        st.text(f"Portfolio assumption · {row.event}", width="stretch")
+        for link in row.links:
+            st.text(f"{link.ticker} · {link.role}\nWhat would disprove it · {link.test}", width="stretch")
+    thesis = render_thesis_context(st, company, follow, now)
+    if thesis and row:
         terms = _terms(row.event)
         for link in row.links:
             terms |= _terms(link.role) | _terms(link.test)
         shared = sorted(terms & _terms(thesis.summary))
         if shared:
             st.text("Shared wording to check · " + ", ".join(shared), width="stretch")
-    st.caption(f"Would this change help or hurt {key[0]}? What evidence would separate its exposure from "
-               "the linked holdings? Matching words alone cannot establish a dependency.")
+    _business_changes(st, watchlist, key, row.links if row else (), thesis, follow, now)
+    if row:
+        st.caption(f"Would this change help or hurt {key[0]}? What evidence would separate its exposure from "
+                   "the linked holdings? Matching words alone cannot establish a dependency.")
+    elif not choices:
+        st.caption("To compare against a portfolio assumption, save a shared business change with "
+                   "current disclosure references for at least two holdings.")
     st.button(f"Open {key[0]} research notes", key=prefix + "-notes-" + key[1],
               on_click=st.query_params.from_dict, args=(note_query(company),))
-    _co_movement(st, company, [held[link.identity] for link in row.links], checks, profile, now)
+    if row:
+        _co_movement(st, company, [held[link.identity] for link in row.links], checks, profile, now)

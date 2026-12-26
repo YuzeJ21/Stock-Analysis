@@ -1,5 +1,6 @@
 """Local Research portfolio view. No implicit provider calls or order actions."""
 from datetime import date, datetime, timezone
+from functools import partial
 from html import escape
 from pathlib import Path
 
@@ -90,6 +91,33 @@ def _apply_prior_filing_checks(state, issuers, inventories, *, now):
         selected[key] = inventory
         prior.add(key)
     return selected, prior
+
+
+def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions, incomplete, scope, now):
+    """Defer reading an unheld company's private research until the owner selects it."""
+    from src.holdings_dashboard import _filing_status
+    from src.holdings_watchlist_fit import latest_statement
+
+    def load(issuer, evidence):
+        key = issuer.ticker, issuer.sec_cik
+        check = checks.get(key, {})
+        status = _filing_status(check, issuer, evidence, now, incomplete=key in incomplete, update=updates.get(key))
+        if status != "Checked":
+            return None, "Refresh the filing check in Monitor."
+        if key in held:
+            saved, packets, history = snapshots, inventories, versions
+        else:
+            history = {}
+            saved, raw, unavailable = _saved_research(st.warning, (issuer,), scope, history=history)
+            packets, prior = _apply_prior_filing_checks(
+                st.session_state, (issuer,), _inventories(st.session_state, (issuer,), raw), now=now)
+            if key in unavailable or key in prior:
+                return None, "Verify saved research and the latest filing check."
+        return latest_statement(issuer, saved.get(key), packets.get(key), check, status, now,
+                                history=history.get(key, ()))
+
+    return {(i.ticker, i.sec_cik): (i, follow, partial(load, i, evidence))
+            for i, evidence, follow in rows if i == evidence.issuer}
 
 
 def _status(profile):
@@ -514,7 +542,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                     render_post_earnings(st, issuers, profile, verified, inventories, checks, benchmarks,
                                          coverage=coverage, incomplete=incomplete, entries=estimates,
                                          reports=reports, result=result, now=now, project_root=project_root,
-                                         summaries=summaries, timing_available=calendar is not None)
+                                         summaries=summaries, timing_available=calendar is not None, versions=versions)
                     inbox = render_review_inbox(st, issuers, rows, updates, checks, profile=profile,
                                                 today=today, inventories=inventories, **scope)
                 with coverage_panel:
@@ -545,7 +573,9 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                 verified = {k: v for k, v in snapshots.items() if k not in unavailable}
                 render_operating_metrics(st, issuers, summaries, eligible, **scope,
                                          profile=profile, checks=checks, focus=hypothesis_focus,
-                                         watchlist=tuple((i, follow) for i, _, follow in rows),
+                                         watchlist=_watchlist(st, rows, updates, checks,
+                                                              {p.identity for p in profile.positions},
+                                                              verified, eligible, versions, incomplete, scope, now),
                                          snapshots={k: v for k, v in verified.items() if k not in incomplete},
                                          revision=profile.revision, now=datetime.now(timezone.utc))
                 render_earnings_review(st, issuers, verified, today=today, inventories=inventories,

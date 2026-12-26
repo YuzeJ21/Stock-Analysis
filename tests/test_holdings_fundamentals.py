@@ -57,6 +57,21 @@ def _text(app):
     return " ".join(x.value for x in [*app.markdown, *app.caption, *app.info])
 
 
+def test_cash_comparison_excludes_cumulative_quarters_and_keeps_valid_profit_changes():
+    context = _context()
+    rows = _periods(_snapshot(context))
+    assert rows["quarterly"].cash_bridge is None
+    annual = rows["annual"].cash_bridge
+    assert annual.current.operations == 20
+    assert round(annual.current.remaining - annual.prior.remaining, 2) == 12
+    prior = next(r for r in context["business_trend"]["periods"] if r["period_end"] == "2024-12-31")
+    del prior["fields"]["capital_expenditures"]
+    changed = _periods(_snapshot(context))["annual"]
+    assert changed.cash_bridge is None
+    assert changed.prior_operating_margin_pct == rows["annual"].prior_operating_margin_pct
+    assert changed.revenue_yoy_pct == 25
+
+
 def test_exact_direct_periods_include_qualified_earnings_yoy_and_cash(tmp_path):
     saved = save_research_context(_context(), profile_key="local", ticker="FICT", sec_cik=CIK,
                                   project_root=tmp_path)

@@ -95,9 +95,9 @@ def render_overlap(st, root, profile, checks, now, evidence_for, *, watchlist=()
         rows, revision = load_hypotheses(root)
     except (OSError, ValueError, RecursionError):
         st.caption("Saved hypotheses unavailable. Check the private history before comparing assumptions.")
-        return
+        rows, revision = (), None
     choices = [match for _, _, match in _current_groups(rows, evidence_for) if match]
-    if choices and watchlist:
+    if watchlist:
         from src.holdings_watchlist_fit import render_candidate
         render_candidate(st, watchlist, profile, choices, revision, checks, now)
     if len(choices) < 2 or not st.checkbox("Compare overlap across saved assumptions", key="hp-business-overlap"):

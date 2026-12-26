@@ -414,7 +414,7 @@ def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key
             from src.holdings_business_history import render_business_history
             render_business_history(st, issuers, profile, project_root, now)
         matches = _notes(st, issuers, summaries, project_root)
-        if matches is None and confirmed and checks is not None and summaries:
+        if matches is None and confirmed and checks is not None and (summaries or watchlist):
             from src.holdings_hypothesis_ui import render_overlap
             held = tuple(p.identity for p in profile.positions)
             render_overlap(st, project_root, profile, checks, now,

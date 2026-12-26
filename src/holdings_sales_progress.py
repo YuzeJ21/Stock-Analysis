@@ -4,11 +4,10 @@ from decimal import Decimal, localcontext
 
 from src.company_operating_metrics import _same_year_interval
 from src.company_sec_online_preview import _utc_timestamp
-from src.holdings_fundamentals import _source_retained
+from src.holdings_fundamentals import _source_retained, conflicting_facts
 from src.holdings_portfolio_valuation import _numbers
 from src.holdings_valuation import _annual
 from src.online_filing_context import validated_filing_inventory
-from src.online_research_context_store import _timestamp, _validate_snapshot
 from src.verified_workbench_evidence import _verified_periods
 
 
@@ -54,29 +53,7 @@ def sales_base(context, *, saves=(), inventory=None, now=None):
 
 
 def _conflicting_fields(saves, checked, periods, cutoff):
-    """An independently verified filing fact can conflict even in a save without peer prices."""
-    scope = dict(profile_key="local", ticker=checked["ticker"], sec_cik=checked["sec_cik"])
-    expected = {(p.accession, p.end): p for p in periods}
-    conflicts = set()
-    for save in saves:
-        try:
-            context = _validate_snapshot(save, scope=scope)["context"]
-            observed = _timestamp(context["observed_at"])
-            if not observed <= _timestamp(save["saved_at"]) <= cutoff:
-                continue
-            for other in _verified_periods(context, as_of=observed, current_only=False):
-                target = expected.get((other.accession, other.end))
-                if (other.kind != "annual" or not target
-                        or not _source_retained(other, context["filing_inventory"], checked)):
-                    continue
-                for name in ("revenue", "operating_income"):
-                    fact = other.facts.get(name)
-                    if fact and (other.start != target.start or other.currency != target.currency
-                                 or fact != target.facts.get(name)):
-                        conflicts.add(name)
-        except _INVALID:
-            continue
-    return conflicts
+    return {name for _, name in conflicting_facts(saves, checked, periods, cutoff)}
 
 
 def sales_progress(before, after, inventory, *, saves=(), now=None):

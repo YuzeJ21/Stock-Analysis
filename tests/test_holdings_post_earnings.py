@@ -123,6 +123,48 @@ def test_private_measure_review_matches_exact_checked_quarter_and_keeps_transcri
     assert history.read_bytes() == b"damaged" and load_position_profile("local", tracked, project_root=tmp_path) == profile
 
 
+def test_cash_bridge_checks_both_periods_before_challenging_margin_improvement(tmp_path, portfolio, review):
+    from test_online_research_tools import reseal_inventory
+
+    def heavier_spending(facts, filings):
+        _after_close(facts, filings)
+        facts["PaymentsToAcquirePropertyPlantAndEquipment"]["units"]["USD"][-1]["val"] = 36
+        facts["OperatingIncomeLoss"]["units"]["USD"][-3]["val"] = -10
+
+    saved, packets = review
+    stamp = (_NOW - timedelta(minutes=20)).isoformat()
+    context = _context(heavier_spending)
+    saved[KEY] = _snapshot(context)
+    inv = context["filing_inventory"]
+    packets[KEY] = reseal_inventory(json.loads(json.dumps(inv).replace(inv["observed_at"], stamp)))
+    check = portfolio[1][KEY]
+    check["filing_success_at"] = stamp
+    app = _open(tmp_path)
+
+    def bridge():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Cash after investment"' in h.proto.body)
+
+    assert not bridge()
+    app.radio(key="hp-post-period").set_value("Fiscal years")
+    table = bridge()
+    assert all(word in table for word in ("2024-12-31", "2025-12-31", "Operating cash", "PP&amp;E",
+                                          "+11.67 pp", "+19.00 pp", "−7.33 pp", "−4.00%"))
+    assert any("Operating margin rose" in c.value and "cash" in c.value for c in app.caption)
+    assert "2023-12-31" in table and "15.00%" in table and "−10.00%" in table
+    assert any("both year-over-year comparisons" in c.value for c in app.caption)
+    older = next(r for r in context["business_trend"]["periods"] if r["period_end"] == "2023-12-31")
+    del older["fields"]["cash_from_operations"]
+    saved[KEY] = _snapshot(context)
+    shorter = bridge()
+    assert "2023-12-31" not in shorter and "−7.33 pp" in shorter
+    assert any("earlier comparison is unavailable" in c.value for c in app.caption)
+    assert not any("both year-over-year comparisons" in c.value for c in app.caption)
+    check["filing_success_at"] = _NOW.isoformat()
+    assert not bridge() and not any("Operating margin rose" in c.value for c in app.caption)
+    assert any("Operating margin ·" in c.value for c in app.caption)
+
+
 def test_later_results_filing_links_the_source_without_replacing_periods_or_moves(tmp_path, portfolio, review):
     quarter = _filing("2025-09-30", "2025-11-03", "0000001234-25-000003", "10-Q")
     quarter["acceptanceDateTime"] = "2025-11-03T22:11:00Z"

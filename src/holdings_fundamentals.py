@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timezone
 from html import escape
 from math import isfinite
@@ -11,8 +11,9 @@ from urllib.parse import urlencode
 
 from src.company_operating_metrics import _metrics, _same_year_interval
 from src.company_sec_online_preview import _utc_timestamp
+from src.holdings_cash_quality import CashBridge, EarlierCash, cash_bridge
 from src.online_filing_context import same_filing_metadata, validated_filing_inventory
-from src.online_research_context_store import _validate_snapshot
+from src.online_research_context_store import _timestamp, _validate_snapshot
 from src.personal_research_list import _workbench_query
 from src.reported_earnings import attach_reported_earnings
 from src.sec_operating_drivers_ui import _topics
@@ -44,6 +45,7 @@ class HoldingPeriod:
     diluted_eps: float | None
     prior_issue: str = ""
     prior_operating_margin_pct: float | None = None
+    cash_bridge: CashBridge | None = None
 
 
 def _earnings(context, period):
@@ -90,6 +92,76 @@ def filing_versions_retained(saved, checked, kind, end, accession):
                 and all(same_filing_metadata(a, b) for a, b in zip(before, after, strict=True)))
 
 
+def conflicting_facts(saves, checked, periods, cutoff):
+    """Compare the same filed facts across retained observations, even those without peer prices."""
+    scope = dict(profile_key="local", ticker=checked["ticker"], sec_cik=checked["sec_cik"])
+    expected = {(p.kind, p.accession, p.end): p for p in periods}
+    conflicts = set()
+    for save in saves:
+        try:
+            context = _validate_snapshot(save, scope=scope)["context"]
+            observed = _timestamp(context["observed_at"])
+            if not observed <= _timestamp(save["saved_at"]) <= cutoff:
+                continue
+            for other in _verified_periods(context, as_of=observed, current_only=False):
+                target = expected.get((other.kind, other.accession, other.end))
+                if not target or not _source_retained(other, context["filing_inventory"], checked):
+                    continue
+                for name in target.facts.keys() & other.facts.keys():
+                    if (other.start != target.start or other.currency != target.currency
+                            or other.facts[name] != target.facts[name]):
+                        conflicts.add((target.end, name))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError, RecursionError):
+            continue
+    return conflicts
+
+
+def reconcile_period(period, snapshot, checked, history, now):
+    """A disagreement in one component must not discard unrelated verified figures."""
+    others = [s for s in history if s is not snapshot]
+    if not others:
+        return period, ""
+    observed = _utc_timestamp(snapshot["observed_at"])
+    ends = {period.end, period.prior_end}
+    earlier = period.cash_bridge and period.cash_bridge.earlier
+    if earlier:
+        ends.add(earlier.end)
+    matches = [p for p in _verified_periods(snapshot["context"], as_of=observed, current_only=False)
+               if p.kind == period.kind and p.end in ends]
+    conflicts = conflicting_facts(others, checked, matches, now)
+    if (period.end, "revenue") in conflicts:
+        return None, "Saved copies of the same filing contain conflicting revenue."
+    if (period.prior_end, "revenue") in conflicts:
+        period = replace(period, revenue_yoy_pct=None, prior_operating_margin_pct=None, prior_source=None,
+                         prior_issue="Saved copies disagree about prior revenue.")
+    if (period.end, "operating_income") in conflicts:
+        period = replace(period, operating_income=None, operating_margin_pct=None, prior_operating_margin_pct=None,
+                         prior_issue="Saved copies disagree about operating income.")
+    elif (period.prior_end, "operating_income") in conflicts:
+        period = replace(period, prior_operating_margin_pct=None,
+                         prior_issue="Saved copies disagree about prior operating income.")
+    if any(end in (period.end, period.prior_end) and field in ("revenue", "cash_from_operations", "capital_expenditures")
+           for end, field in conflicts):
+        period = replace(period, cash_bridge=None)
+    elif earlier and (period.prior_operating_margin_pct is None or any(end == earlier.end for end, _ in conflicts)):
+        period = replace(period, cash_bridge=replace(period.cash_bridge, earlier=None))
+    return period, ""
+
+
+def _earlier_cash(prior, previous, history, saved, checked):
+    matches = [p for p in history if _same_year_interval(p, prior)]
+    if len(matches) != 1 or not _source_retained(matches[0], saved, checked):
+        return None
+    older = matches[0]
+    metrics = _metrics((older,))
+    margin = metrics.get("operating_income_ratio")
+    if not margin or margin.definitions != previous["operating_income_ratio"].definitions:
+        return None
+    bridge = cash_bridge(metrics, previous)
+    if bridge:
+        return EarlierCash(older.end, older.source_url, bridge.prior, margin.value)
+
+
 def _period_row(context, period, history, checked):
     metrics = _metrics((period,))
     earnings = _earnings(context, period)
@@ -98,7 +170,7 @@ def _period_row(context, period, history, checked):
         return metrics[key].value if key in metrics else None
 
     matches = [p for p in history if _same_year_interval(p, period)]
-    growth = prior_end = prior_url = prior_margin = None
+    growth = prior_end = prior_url = prior_margin = cash = None
     prior_issue = ""
     if len(matches) == 1:
         prior = matches[0]
@@ -113,17 +185,22 @@ def _period_row(context, period, history, checked):
             if isfinite(change):
                 growth, prior_end, prior_url = change, prior.end, prior.source_url
                 margin = metrics.get("operating_income_ratio")
-                earlier = _metrics((prior,)).get("operating_income_ratio")
+                previous = _metrics((prior,))
+                cash = cash_bridge(previous, metrics)
+                earlier = previous.get("operating_income_ratio")
                 if (margin and earlier and earlier.definitions == margin.definitions
                         and isfinite(margin.value - earlier.value)):
                     prior_margin = earlier.value
+                    if cash:
+                        first = _earlier_cash(prior, previous, history, context["filing_inventory"], checked)
+                        cash = replace(cash, earlier=first)
     return HoldingPeriod(
         period.kind, period.start, period.end, period.currency, period.form, period.accession,
         period.source_url, period.filed, period.observed_at, value("revenue"),
         metrics["revenue"].label if "revenue" in metrics else "Revenue", growth, prior_end, prior_url,
         value("operating_income"), value("operating_income_ratio"), value("cash_from_operations"),
         value("capital_expenditures"), value("cash_generation"), earnings.get("net_income", {}).get("value"),
-        earnings.get("diluted_eps", {}).get("value"), prior_issue, prior_margin,
+        earnings.get("diluted_eps", {}).get("value"), prior_issue, prior_margin, cash,
     )
 
 
