@@ -8,6 +8,7 @@ from streamlit.testing.v1 import AppTest
 
 from src.holdings_earnings_hurdle import required_earnings
 from test_holdings_pe_alerts import _inputs
+from test_holdings_sales_progress import sales_pair as sales_pair
 from test_holdings_valuation import _with_references
 from test_holdings_valuation_bridge import pair as pair
 
@@ -78,6 +79,42 @@ def private_hurdle(tmp_path, monkeypatch, pair):
                                               ticker=issuer.ticker, sec_cik=issuer.sec_cik)
 
     return profile, now, capture(old), capture
+
+
+def test_draft_growth_requires_consistent_filed_sales_even_in_saves_without_peers(sales_pair, private_hurdle):
+    from src.online_research_context_store import _snapshot
+    from test_holdings_valuation import PEER_NOW
+
+    profile, clock, _, capture = private_hurdle
+    clock[0] = PEER_NOW
+    issuer, _, current = sales_pair
+    data = dict(_inputs((issuer, current)), saves=[capture(current)])
+    app = AppTest.from_function(_app, default_timeout=15)
+    for key, value in dict(profile=profile, data=data, coverage="Checked").items():
+        app.session_state[key] = value
+
+    def edit(**fields):
+        for w in app.number_input:
+            name = w.key.rsplit("-", 1)[-1] if w.key else ""
+            if name in fields:
+                w.set_value(fields[name])
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Operating requirements at exit" in h.proto.body)
+
+    edit()
+    edit(years=3, rate=0., low=20., high=25.)
+    next(c for c in app.checkbox if c.label.startswith("Test sales")).check().run()
+    assert "Annual sales growth" in edit(revenue=.00024, margin=25., shares=.00005)
+    other = deepcopy(current)
+    other.update(source_revision="conflicting-annual-sales", peer_read_through={"status": "not_requested"})
+    period = next(r for r in other["business_trend"]["periods"] if r["period_end"] == "2025-12-31")
+    period["fields"]["revenue"]["value"] += 1
+    data["saves"].append(_snapshot(other))
+    table = edit()
+    assert "Margin at my sales" in table and "Annual sales growth" not in table
+    assert not any("Filed annual revenue" in c.value for c in app.caption)
+    assert any("Sales growth unavailable" in c.value for c in app.caption)
 
 
 def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_filing(tmp_path, pair, private_hurdle):
@@ -171,6 +208,100 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     assert _path(tmp_path).read_bytes() == position_file and store.saved_hurdles(tmp_path)[0] == (first, updated)
 
 
+def test_filed_eps_checks_the_original_one_year_hurdle_only_with_comparable_evidence(
+        tmp_path, pair, private_hurdle):
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from src.online_research_context_store import _snapshot
+    from test_holdings_valuation import PEER_NOW
+
+    issuer, _, current = pair
+    profile, clock, old, capture = private_hurdle
+    key = profile.positions[0].identity
+    save_hurdle(tmp_path, profile.revision, None, None, key, old, (1, 0., 16., 25.))
+    # A later version still predates the 10-K, but the fiscal year was already over.
+    clock[0] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    save_hurdle(tmp_path, profile.revision, None, saved_hurdles(tmp_path)[1], key, old, (1, 0., 20., 25.))
+    stored = saved_hurdles(tmp_path)
+    clock[0] = PEER_NOW
+    latest = capture(current)
+    data = dict(_inputs((issuer, current)), saves=[latest, old])
+    app = AppTest.from_function(_app, default_timeout=15)
+    for name, value in dict(profile=profile, root=tmp_path, data=data, coverage="Checked").items():
+        app.session_state[name] = value
+
+    def outcome():
+        app.run()
+        assert not app.exception
+        tables = [h.proto.body for h in app.get("html")]
+        assert any('aria-label="Original earnings requirement"' in h for h in tables)
+        assert not any(b.label.startswith("Start a draft from this version") for b in app.button)
+        return "".join(h for h in tables if 'aria-label="Filed EPS against the saved hurdle"' in h)
+
+    assert not outcome()
+    next(s for s in app.selectbox if s.label == "My saved assumptions").select(1)
+    table = outcome()
+    # The original $20 close fixes the hurdles even though the new close is $30.
+    assert "$1.00" in table and "$1.20" not in table and "$1.88" not in table
+    for cells in (("16.00×", "$1.25", "−$0.25"), ("25.00×", "$0.80", "+$0.20")):
+        assert any(all(cell in row for cell in cells) for row in table.split("</tr>"))
+    app.session_state["coverage"] = "Check needed"
+    assert not outcome()
+    app.session_state["coverage"] = "Checked"
+    conflict = deepcopy(current)
+    conflict["peer_read_through"]["subject"]["earnings_context"].update(prior_eps=.5, growth_fraction=1.)
+    app.session_state["data"] = dict(data, saves=[latest, _snapshot(conflict), old])
+    assert not outcome()
+    split = deepcopy(current)
+    split["peer_read_through"]["subject"]["last_split"] = "2025-11-05"
+    app.session_state["data"] = dict(data, saves=[_snapshot(split), old])
+    assert not outcome()
+    assert saved_hurdles(tmp_path) == stored
+
+
+@pytest.mark.parametrize("margin, planned, sales_effect, residual", [
+    (25., "$1.20", "−$0.45", "+$0.25"),
+    (0., "$0.00", "$0.00", "+$1.00"),
+    (-25., "−$1.20", "+$0.45", "+$1.75"),
+])
+def test_completed_operating_plan_separates_sales_effect_from_unexplained_eps(
+        tmp_path, sales_pair, private_hurdle, margin, planned, sales_effect, residual):
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from src.online_research_context_store import _snapshot
+    from test_holdings_valuation import PEER_NOW
+
+    profile, clock, old, capture = private_hurdle
+    issuer, _, current = sales_pair
+    save_hurdle(tmp_path, profile.revision, None, None, profile.positions[0].identity, old, (1, 0., 20., 25.),
+                operating=(.00024, margin, .00005))
+    original = saved_hurdles(tmp_path)
+    clock[0] = PEER_NOW
+    data = dict(_inputs((issuer, current)), saves=[capture(current), old])
+    app = AppTest.from_function(_app, default_timeout=15)
+    for key, value in dict(profile=profile, root=tmp_path, data=data, coverage="Checked").items():
+        app.session_state[key] = value
+
+    def bridge():
+        app.run()
+        assert not app.exception
+        tables = [h.proto.body for h in app.get("html")]
+        assert any("Filed EPS against the saved hurdle" in t for t in tables)
+        return "".join(t for t in tables if 'aria-label="Filed EPS against my operating plan"' in t)
+
+    comparison = bridge()
+    assert all(value in comparison for value in (planned, sales_effect, residual, "$1.00"))
+    assert any("$240.00" in c.value and "$150.00" in c.value and "−$90.00" in c.value for c in app.caption)
+    assert any("cannot separate" in c.value and "share count" in c.value for c in app.caption)
+    if margin > 0:
+        other = deepcopy(current)
+        other.update(source_revision="sales-conflict", peer_read_through={"status": "not_requested"})
+        prior = next(r for r in other["business_trend"]["periods"] if r["period_end"] == "2024-12-31")
+        prior["fields"]["revenue"]["value"] += 1
+        data["saves"].insert(1, _snapshot(other))
+        assert not bridge()
+        assert any("Sales comparison unavailable" in c.value for c in app.caption)
+    assert saved_hurdles(tmp_path) == original
+
+
 def test_pinned_close_survives_long_history_but_amendment_and_split_hold_current_comparison(
         tmp_path, private_hurdle, pair):
     from dataclasses import replace
@@ -211,6 +342,182 @@ def test_pinned_close_survives_long_history_but_amendment_and_split_hold_current
     assert "original filing changed" in _comparison_issue(issuer, original, history, inventory, subject, PEER_NOW)
 
 
+def test_operating_versions_preserve_bare_entries_and_reject_partial_or_duplicate_plans(tmp_path, private_hurdle):
+    import json
+
+    from src import holdings_hurdle_store as store
+    from test_holdings_profile import _path
+
+    profile, clock, old, _ = private_hurdle
+    path = _path(tmp_path).with_name(store._FILE)
+
+    def save(operating=None):
+        clock[0] += timedelta(seconds=1)
+        return store.save_hurdle(tmp_path, profile.revision, None, store.saved_hurdles(tmp_path)[1],
+                                 profile.positions[0].identity, old, (3, 0., 20., 25.), operating=operating)
+
+    bare = save()
+    previous = json.loads(path.read_bytes())
+    assert previous["schema"] == "earnings-hurdles-v1" and bare.operating is None
+    for bad in [(1, 2), (1, 2, 3, 4), (0, 1, 1), (1, 1, -1), (1, float("nan"), 1), (1, False, 1), "123"]:
+        with pytest.raises(ValueError):
+            save(bad)
+    assert json.loads(path.read_bytes()) == previous
+    with_loss = save((800., -5., 50.))
+    newer = save((900., 20., 50.))
+    original = path.read_bytes()
+    assert json.loads(original)["entries"][0] == previous["entries"][0]
+    assert json.loads(original)["schema"] == "earnings-hurdles-v2"
+    assert store.saved_hurdles(tmp_path)[0] == (bare, with_loss, newer)
+    assert with_loss.operating == (800., -5., 50.) and newer.operating == (900., 20., 50.)
+    for duplicate in (None, with_loss.operating, newer.operating):
+        with pytest.raises(ValueError):
+            save(duplicate)
+    assert path.read_bytes() == original
+
+
+def test_operating_plan_is_opt_in_rechecked_on_edit_and_replayed_only_with_its_original(
+        tmp_path, private_hurdle, pair):
+    from src import holdings_hurdle_store as store
+    from test_holdings_valuation import PEER_NOW
+
+    issuer, _, current = pair
+    profile, clock, old, capture = private_hurdle
+    data = _inputs((issuer, current))
+    initial = dict(data, inventory=old["context"]["filing_inventory"], saves=[old],
+                   check=dict(data["check"], close=20., close_date="2025-10-30", closes=[("2025-10-30", 20.)],
+                              price_success_at=clock[0].isoformat()))
+
+    def open_view(view):
+        app = AppTest.from_function(_app, default_timeout=15)
+        for key, value in dict(profile=profile, root=tmp_path, now=clock[0], data=view, coverage="Checked").items():
+            app.session_state[key] = value
+        app.run()
+        assert not app.exception
+        return app
+
+    app = open_view(initial)
+
+    def edit(**fields):
+        for w in app.number_input:
+            name = w.key.rsplit("-", 1)[-1] if w.key else ""
+            if name in fields:
+                w.set_value(fields[name])
+        app.run()
+        assert not app.exception
+
+    def button():
+        return next(b for b in app.button if b.label == "Save valuation assumptions")
+
+    def approve():
+        next(c for c in app.checkbox if c.label.startswith("I reviewed the assumptions")).check().run()
+        assert not app.exception and not button().disabled
+
+    edit(years=3, rate=0., low=20., high=25.)
+    next(c for c in app.checkbox if c.label.startswith("Test sales")).check().run()
+    edit(revenue=900., shares=50., margin=25.)
+    approve()
+    include = next(c for c in app.checkbox if c.label.startswith("Include sales"))
+    assert not include.value
+    include.check().run()
+    assert button().disabled
+    approve()
+    edit(margin=20.)
+    assert button().disabled and not store.saved_hurdles(tmp_path)[0]
+    approve()
+    button().click().run()
+    assert not app.exception and app.success
+    stored = store.saved_hurdles(tmp_path)
+    record, = stored[0]
+    assert record.operating == (900., 20., 50.)
+    clock[0] = PEER_NOW
+    data["saves"] = [capture(current), old]
+    app = open_view(data)
+
+    def replay():
+        return "".join(h.proto.body for h in app.get("html") if "Saved operating assumptions" in h.proto.body)
+
+    assert "+$2.60" in replay() and "+$2.80" in replay()
+    next(b for b in app.button if b.label.startswith("Start a draft")).click().run()
+    assert not app.exception and button().disabled
+    assert not next(c for c in app.checkbox if c.label.startswith("Include sales")).value
+    copied = {w.key.rsplit("-", 1)[-1]: w.value for w in app.number_input if w.key.startswith("hp-hurdle-")}
+    assert copied == dict(years=2, rate=0., low=20., high=25., revenue=900., shares=50., margin=20.)
+    def changes():
+        return "".join(h.proto.body for h in app.get("html") if "Operating changes at draft requirements" in h.proto.body)
+
+    assert not changes()
+    edit(margin=10.)
+    assert "+$2.60" in replay()
+    assert all(v in changes() for v in ("Earnings margin", "−$1.80", "+$0.30", "+$0.60"))
+    assert "Diluted shares" not in changes()
+    edit(revenue=1200., shares=80., low=15.)
+    assert all(v in changes() for v in ("Sales", "Diluted shares", "15.00×", "+$1.20", "−$2.40", "−$0.90",
+                                         "−$0.50", "+$0.30"))
+    assert any("My EPS change −$2.10" in t.value for t in app.text)
+    assert button().disabled and store.saved_hurdles(tmp_path) == stored
+    assert any("Sales progress unavailable" in c.value for c in app.caption)
+    assert not any("Annual sales since saving" in h.proto.body for h in app.get("html"))
+    edit(years=3)
+    next(c for c in app.checkbox if c.label.startswith("Test sales")).check().run()
+    edit(revenue=1200., margin=10., shares=80.)
+    assert not changes()
+    app.session_state["data"] = dict(data, saves=data["saves"][:1])
+    app.run()
+    assert not app.exception and not replay() and store.saved_hurdles(tmp_path) == stored
+
+
+@pytest.mark.parametrize("margin", [25., 0.])
+def test_new_annual_sales_revisit_preserves_the_original_sales_goal_and_isolates_the_new_close(
+        tmp_path, sales_pair, private_hurdle, margin):
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from test_holdings_valuation import PEER_NOW
+
+    profile, clock, old, capture = private_hurdle
+    issuer, _, current = sales_pair
+    save_hurdle(tmp_path, profile.revision, None, None, profile.positions[0].identity, old, (3, 0., 20., 25.),
+                operating=(.00024, margin, .00005))
+    original = saved_hurdles(tmp_path)
+    clock[0] = PEER_NOW
+    data = _inputs((issuer, current))
+    data["saves"] = [capture(current), old]
+    app = AppTest.from_function(_app, default_timeout=15)
+    for key, value in dict(profile=profile, root=tmp_path, data=data, coverage="Checked").items():
+        app.session_state[key] = value
+
+    def progress():
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Annual sales since saving" in h.proto.body)
+
+    table = progress()
+    assert all(s in table for s in ("My sales assumption", "+25.99%", "+26.49%", "−0.99 pp"))
+    assert any("$120.00" in c.value and "$150.00" in c.value and "+25.00%" in c.value for c in app.caption)
+    assert any("Operating margin" in c.value and "−4.17%" in c.value and "13.33%" in c.value
+               and "+17.50 pp" in c.value and "diluted" in c.value for c in app.caption)
+    if margin > 0:
+        assert all(s in table for s in ("20.00×", "25.00×", "+15.47%", "+41.42%", "$0.0002", "$0.0003"))
+        from src.online_research_context_store import _snapshot
+        other = deepcopy(current)
+        other.update(source_revision="without-peers", peer_read_through={"status": "not_requested"})
+        prior = next(r for r in other["business_trend"]["periods"] if r["period_end"] == "2024-12-31")
+        prior["fields"]["operating_income"]["value"] -= 1
+        data["saves"].insert(1, _snapshot(deepcopy(other)))
+        assert progress() == table
+        assert any("Operating margin withheld" in c.value for c in app.caption)
+        prior["fields"]["revenue"]["value"] += 1
+        data["saves"][1] = _snapshot(other)
+        assert not progress()
+        assert any("Sales progress unavailable" in c.value for c in app.caption)
+        assert any("Saved operating assumptions" in h.proto.body for h in app.get("html"))
+    else:
+        assert "20.00×" not in table and "+41.42%" not in table
+    app.session_state["coverage"] = "Over 24h old"
+    assert not progress()
+    assert any("Saved operating assumptions" in h.proto.body for h in app.get("html"))
+    assert saved_hurdles(tmp_path) == original
+
+
 def test_no_stale_wrong_issuer_or_unreadable_overwrite(tmp_path, private_hurdle, pair):
     from src import holdings_hurdle_store as store
     from test_holdings_profile import _path
@@ -243,6 +550,23 @@ def test_no_stale_wrong_issuer_or_unreadable_overwrite(tmp_path, private_hurdle,
         store.saved_hurdles(tmp_path)
     with pytest.raises(ValueError):
         save()
+
+
+def test_plan_changes_include_losses_and_separate_margin_from_dilution():
+    from decimal import Decimal
+    from src.holdings_earnings_hurdle import _operating_steps
+
+    _, _, cases = required_earnings(30, 2, date(2025, 12, 31), date(2026, 7, 2), 2, 0, 15, 20)
+    original = (100, -10, 10)
+    draft = (200, 0, 20)
+    rows = _operating_steps(cases, original, draft)
+    assert [row[1] for row in rows] == [-1, -2, 0, 0]
+    assert [row[2] for row in rows] == [None, -1, 2, 0]
+    assert rows[-1][3:] == (-2, Decimal("-1.5"))
+    assert sum(row[2] for row in rows[1:]) == rows[-1][1] - rows[0][1]
+    assert _operating_steps(cases, original, original) == ()
+    with pytest.raises(ValueError):
+        _operating_steps(cases, (1000, 150, 1), (1e20, 1, 1e3))
 
 
 def test_partial_year_price_growth_is_independent_of_the_number_of_fiscal_periods():

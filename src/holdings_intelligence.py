@@ -33,6 +33,39 @@ def _recorded(entry):
     return _parse_timestamp("recorded_at", entry.recorded_at).astimezone(timezone.utc)
 
 
+def render_thesis_context(st, issuer, follow, now):
+    """Display only the active revision's notes. Publication and owner recording have distinct dates."""
+    journal = follow.journal
+    if follow.note_status == "unavailable" or (journal and (
+            journal.profile_key != "local" or journal.ticker != issuer.ticker)):
+        st.warning("The saved journal could not be verified.")
+        return
+    if not journal or not journal.current_thesis:
+        st.caption("No saved thesis.")
+        return
+    thesis = journal.current_thesis
+    if _recorded(thesis) > now:
+        st.warning("Check the date of the current thesis.")
+        return
+    st.caption(f"{issuer.ticker} · Thesis recorded {thesis.recorded_at}")
+    st.text(thesis.summary, width="stretch")
+    review = journal.latest_thesis_review
+    if review and _recorded(review) <= now:
+        st.text(f"{journal.thesis_disposition or 'Review'} · {review.recorded_at}\n{review.summary}", width="stretch")
+    else:
+        review = None
+    for label, rows in (("Supports", journal.supporting_evidence), ("Challenges", journal.conflicting_evidence),
+                        ("Revisit if", journal.invalidation_conditions)):
+        item = next((r for r in reversed(rows) if r.thesis_id == thesis.thesis_id
+                     and _recorded(thesis) < _recorded(r) <= now), None)
+        if not item:
+            continue
+        when = "Recorded after review" if review and _recorded(item) > _recorded(review) else "Recorded"
+        st.text(f"{label} · {item.summary}\n{item.source} · {item.source_ref} · Published {item.source_published_at}"
+                f"\n{when} {item.recorded_at}", width="stretch")
+    return thesis
+
+
 def review_signals(issuer, follow, inventory, *, now):
     """Compare SEC acceptance times with the owner's active revision or later explicit review."""
     journal = follow.journal
@@ -99,7 +132,7 @@ def overview_expectations(st, project_root):
 
 
 def render_intelligence(st, issuers, rows, inventories, result, *, now, confirmed, snapshots, entries, project_root,
-                        checks, benchmarks, prior_checks=()):
+                        checks, benchmarks, prior_checks=(), coverage=None):
     if (result["historical"] or result.get("history_unverified") or not _private_evidence_available()):
         return
     try:
@@ -160,6 +193,11 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
                 heading = " · ".join(item.reasons) or ("Check evidence" if item.gap else "No new prompt in saved data")
                 st.markdown(f"**{issuer.ticker}** · {heading}")
                 if item.estimates and item.estimates.lines:
+                    from src.holdings_post_earnings import _checked_inventory
+                    identity = issuer.ticker, issuer.sec_cik
+                    if not _checked_inventory(issuer, inventories.get(identity), checks.get(identity, {}),
+                                              (coverage or {}).get(identity), now):
+                        st.caption("Saved comparison only. Refresh the filing check before assessing this result.")
                     st.caption(item.estimates.source_label)
                     for line in item.estimates.lines:
                         st.text(line, width="stretch")

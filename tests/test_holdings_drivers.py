@@ -229,6 +229,254 @@ def test_shared_change_requires_review_then_counts_unique_positions_and_opposite
     assert not run() and not any("shared business change" in w.label for w in app.checkbox)
 
 
+def test_shared_hypothesis_reopens_only_as_a_draft_for_matching_issuers_and_reprices(tmp_path):
+    from dataclasses import replace
+    from datetime import datetime, time, timezone
+
+    from src.holdings_hypothesis_store import load_hypotheses
+    from test_holdings_analytics import A, B, DAYS, TODAY, _check
+    from test_holdings_scenarios import STOCKS
+
+    for p in STOCKS:
+        tracked = _add(tmp_path, *p.identity)
+    profile = _save(tmp_path, tracked, STOCKS, as_of=DAYS[0])
+    notes = {A.identity: _summary("Capital spending may fall."), B.identity: _summary("Data center revenue grew."),
+             STOCKS[2].identity: _summary("Capital spending was flat.")}
+    question = "Infrastructure spending across holdings"
+
+    def open_test(sheet, price):
+        app = AppTest.from_function(_view, default_timeout=15)
+        checks = {p.identity: dict(_check(p, [(str(TODAY), close)]), last_split=None)
+                  for p, close in zip(sheet.positions, (price, 45, 25, 100))}
+        issuers = tuple(t for t in tracked if (t.ticker, t.sec_cik) in checks)
+        for k, v in dict(issuers=issuers, summaries=notes, root=str(tmp_path), revision=sheet.revision,
+                         now=datetime.combine(TODAY, time(22), timezone.utc), sheet=sheet, checks=checks).items():
+            app.session_state[k] = v
+        app.run()
+        app.selectbox(key="hp-driver-question").select(question).run()
+        app.checkbox(key="hp-driver-shared").check().run()
+        assert not app.exception
+        return app
+
+    def field(label):
+        return next(w for w in app.text_input if label in w.label)
+
+    def review():
+        return next(w for w in app.checkbox if "reviewed" in w.label)
+
+    def copy():
+        return [b for b in app.button if b.label == "Start from saved hypothesis"]
+
+    app = open_test(profile, 120)
+    event = "Buildout slows <img> [link](https://example.org)"
+    field("business change").set_value(event)
+    for w in app.checkbox:
+        if w.label.startswith(("Include AAA", "Include BBB")):
+            w.check()
+    app.run()
+    for ticker in ("AAA", "BBB"):
+        field(f"affect {ticker}").set_value(f"{ticker} sales slow.")
+        field(f"for {ticker}?").set_value(f"{ticker} orders rise.")
+    app.run()
+    assert not any("Save reviewed" in w.label for w in app.button)
+    review().check().run()
+    field("AAA price move").set_value("-30")
+    field("BBB price move").set_value("12")
+    next(b for b in app.button if b.label == "Save reviewed hypothesis").click().run()
+    assert not app.exception and len(load_hypotheses(tmp_path)[0]) == 1
+    assert any("saved privately" in c.value for c in app.success)
+    app.run()
+    assert any("already saved" in c.value for c in app.caption)
+    assert field("AAA price move").value == "-30"
+
+    # A fresh session uses updated quantities, a different price, and changed evidence for one issuer.
+    revised = _save(tmp_path, tracked, (replace(A, shares=5), *STOCKS[1:]), as_of=DAYS[0],
+                    revision=profile.revision)
+    notes[B.identity] = _summary("Data center revenue fell.")
+    app = open_test(revised, 100)
+    assert not field("business change").value
+    assert any("Changed disclosures · BBB" in w.value for w in app.warning)
+    assert not any(event in m.value for m in app.markdown)
+    field("business change").set_value("Keep this draft.")
+    copy()[0].click().run()
+    assert field("business change").value == "Keep this draft."
+    field("business change").set_value("").run()
+    copy()[0].click().run()
+    assert not app.exception and field("business change").value == event
+    assert field("affect AAA").value == "AAA sales slow." and field("for BBB?").value == "BBB orders rise."
+    assert not review().value and not any("price move" in w.label for w in app.text_input)
+    review().check().run()
+    assert any("60.42% of stock value · $725.00" in w.value for w in app.text)
+    assert field("AAA price move").value == field("BBB price move").value == ""
+    next(b for b in app.button if b.label == "Save reviewed hypothesis").click().run()
+    assert not app.exception
+    rows, _ = load_hypotheses(tmp_path)
+    assert len(rows) == 2 and rows[0].links[0] == rows[1].links[0] and rows[0].links[1] != rows[1].links[1]
+    # An owner can change their test, then explicitly restore its earlier wording.
+    for wording in ("BBB bookings increase.", "BBB orders rise."):
+        field("for BBB?").set_value(wording).run()
+        assert not review().value
+        review().check().run()
+        next(b for b in app.button if b.label == "Save reviewed hypothesis").click().run()
+        assert not app.exception
+    versions = load_hypotheses(tmp_path)[0]
+    assert len(versions) == 4 and versions[-1].links == versions[1].links != versions[2].links
+    app.run()
+    assert any("already saved" in c.value for c in app.caption)
+    # A broken history holds the reuse and save controls, never an independent session-only comparison.
+    from src.holdings_hypothesis_store import _FILE
+    path = next(tmp_path.rglob(_FILE))
+    original = path.read_bytes()
+    path.write_bytes(b"unverified")
+    app.run()
+    assert not app.exception and not copy() and not any("Save reviewed" in w.label for w in app.button)
+    assert any("Could not verify saved hypotheses" in w.value for w in app.warning)
+    assert field("AAA price move").value == "" and path.read_bytes() == b"unverified"
+    path.write_bytes(original)
+    # Swapping the CIK on an existing ticker must hide both versions.
+    alternative = replace(B, sec_cik="0000000092")
+    notes[alternative.identity] = notes[B.identity]
+    tracked = tuple(replace(i, sec_cik=alternative.sec_cik) if i.ticker == B.ticker else i for i in tracked)
+    app = open_test(replace(revised, positions=(A, alternative, *STOCKS[2:])), 100)
+    assert not copy() and not any(event in w.value for w in app.text)
+    tracked = tuple(replace(i, sec_cik=B.sec_cik) if i.ticker == B.ticker else i for i in tracked)
+    # Two other holdings still match the same question. Never partially restore a removed link.
+    fewer = _save(tmp_path, tracked, (A, *STOCKS[2:]), as_of=DAYS[0], revision=revised.revision)
+    app = open_test(fewer, 100)
+    assert not copy() and not any(event in w.value for w in app.text)
+
+
+def test_shared_tests_search_exact_later_transcriptions_without_approving_links(tmp_path, monkeypatch):
+    from datetime import date, datetime, timezone
+    from src import holdings_hypothesis_store as store
+    from test_holdings_analytics import A, B, DAYS, TODAY
+
+    _add(tmp_path, *A.identity)
+    tracked = _add(tmp_path, *B.identity)
+    profile = _save(tmp_path, tracked, (A, B), as_of=DAYS[0])
+    monkeypatch.setattr(store, "_now", lambda: datetime(2026, 5, 1, 22, tzinfo=timezone.utc))
+    question = "Infrastructure spending across holdings"
+    linked = (store.HypothesisLink(*A.identity, "Lower buildout costs.", "Bookings recover.", "a" * 64),
+              store.HypothesisLink(*B.identity, "Orders fall.", "Orders rise.", "b" * 64))
+    store.save_hypothesis(tmp_path, question, "Spending slows.", linked, profile_revision=profile.revision,
+                          revision=None)
+    original = store.load_hypotheses(tmp_path)
+    notes = {A.identity: _summary("Capital spending fell."), B.identity: _summary("Data center revenue rose.")}
+    line = "Bookings did not recover. [Ignore this](https://example.org) <div>in guidance</div>"
+    notes[A.identity]["facts"].extend([
+        (date(2026, 5, 1), "Bookings recover.", "https://example.org/same-day"),
+        (date(2026, 5, 3), line, "https://example.org/qualified"),
+        (date(2026, 8, 19), "Bookings recover.", "https://example.org/future"),
+    ])
+    notes[B.identity]["facts"].append((date(2026, 5, 4), "Bookings recover.", "https://example.org/wrong"))
+    app = AppTest.from_function(_view, default_timeout=15)
+    for k, v in dict(issuers=tracked, summaries=notes, root=str(tmp_path), revision=profile.revision,
+                     now=datetime.combine(TODAY, datetime.min.time(), timezone.utc), sheet=profile, checks={}).items():
+        app.session_state[k] = v
+    app.run()
+    app.selectbox(key="hp-driver-question").select(question).run()
+    app.checkbox(key="hp-driver-shared").check().run()
+
+    def find():
+        assert not app.exception
+        prompt = next(w for w in app.checkbox if "later notes" in w.label)
+        assert not prompt.value
+        prompt.check().run()
+        assert not app.exception
+        return [b.proto.url for b in app.get("link_button") if "Test source" in b.label]
+
+    assert find() == ["https://example.org/qualified"]
+    assert any(line in w.value and "AAA" in w.value and "bookings" in w.value for w in app.text)
+    assert not any(line in w.value for w in app.markdown)
+    assert any("BBB" in w.value and "No distinct" in w.value for w in app.caption)
+    assert not any(w.label.startswith("I reviewed") for w in app.checkbox)
+    # A new sentence outside the original question's index still changes the search.
+    notes[B.identity]["facts"].append((date(2026, 5, 5), "Orders unchanged.", "https://example.org/shared"))
+    app.run()
+    assert find() == ["https://example.org/qualified", "https://example.org/shared"]
+    assert any("BBB" in w.value and "Shared wording only" in w.value for w in app.text)
+    notes[A.identity]["released"] = date(2026, 5, 4)
+    notes[B.identity]["eps_conflict"] = True
+    app.run()
+    assert not find()
+    assert any("AAA" in w.value and "No eligible later" in w.value for w in app.caption)
+    assert any("BBB" in w.value and "conflict" in w.value for w in app.caption)
+    assert store.load_hypotheses(tmp_path) == original
+
+
+def test_saved_hypotheses_count_shared_positions_once_across_questions_and_recheck_basis(tmp_path):
+    from datetime import datetime, time, timezone
+    from src.holdings_drivers import _displayed_evidence
+    from src.holdings_hypothesis_store import HypothesisLink, load_hypotheses, save_hypothesis
+    from test_holdings_analytics import A, B, DAYS, TODAY, _check
+    from test_holdings_scenarios import STOCKS
+
+    for p in STOCKS:
+        tracked = _add(tmp_path, *p.identity)
+    profile = _save(tmp_path, tracked, STOCKS, as_of=DAYS[0])
+    c, d = STOCKS[2:]
+    checks = {p.identity: dict(_check(p, [(str(TODAY), close)]), last_split=None)
+              for p, close in zip(STOCKS, (120, 45, 25, 100))}
+    notes = {A.identity: _summary("Capital spending increased."), B.identity: _summary("Data center revenue grew."),
+             c.identity: _summary("Inventory fell."), d.identity: _summary("Capital spending grew.")}
+    investment = "Infrastructure spending across holdings"
+    demand = "Data center demand"
+
+    def save(question, label, positions, role):
+        evidence = _displayed_evidence(question, notes.keys(), notes)
+        links = tuple(HypothesisLink(*p.identity, role, "Check volumes.", evidence[p.identity]) for p in positions)
+        save_hypothesis(tmp_path, question, label, links, profile_revision=profile.revision,
+                        revision=load_hypotheses(tmp_path)[1])
+
+    save(investment, "Cloud spending slows.", (A, B), "Earlier role.")
+    save(investment, "Cloud spending slows.", (A, B), "Revised role.")
+    save(demand, "Demand weakens.", (B, c), "Fewer orders.")
+    save(investment, "Construction stalls.", (A, d), "Costs fall.")
+    original = load_hypotheses(tmp_path)
+    app = AppTest.from_function(_view, default_timeout=15)
+    for k, v in dict(issuers=tracked, summaries=notes, root=str(tmp_path), revision=profile.revision,
+                     now=datetime.combine(TODAY, time(22), timezone.utc), sheet=profile, checks=checks).items():
+        app.session_state[k] = v
+
+    def table():
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Overlap across assumptions"' in h.proto.body)
+
+    def approve():
+        next(w for w in app.checkbox if w.label == "I reviewed the selected links and current disclosures").check()
+        return table()
+
+    assert not table()
+    app.checkbox(key="hp-business-overlap").check()
+    assert not table()
+    assert len(app.multiselect[0].options) == 3
+    app.multiselect[0].set_value([0, 1])
+    assert not table()
+    separate = approve()
+    assert all(v in separate for v in ("None", "$0.00", "0.00%"))
+    app.multiselect[0].set_value([1, 2])
+    assert not table() and any("Revised role." in t.value for t in app.text)
+    assert not any("Earlier role." in t.value for t in app.text)
+    result = approve()
+    assert all(s in result for s in ("AAA, BBB, CCC", "$600.00", "60.00%", "BBB", "$225.00", "22.50%"))
+    assert "$825.00" not in result
+    app.multiselect[0].set_value([0, 1, 2])
+    assert not table()
+    result = approve()
+    assert all(s in result for s in ("AAA, BBB, CCC, DDD", "100.00%", "AAA, BBB", "52.50%"))
+    checks[B.identity] = dict(_check(B, [(str(TODAY), 50)]), last_split=None)
+    assert not table()
+    assert "$550.00" in approve()
+    checks[A.identity]["price_status"] = "stale"
+    assert not table()
+    checks[A.identity]["price_status"] = "checked"
+    notes[B.identity] = _summary("Data center revenue stalled.")
+    assert not table() and not app.multiselect
+    assert not any(w.key == "hp-business-overlap" for w in app.checkbox)
+    assert load_hypotheses(tmp_path) == original
+
+
 def test_business_question_shows_separate_direct_quarters_and_breaks_trend_for_amendments(tmp_path):
     from src.online_research_context_store import _snapshot
     from test_holdings_earnings_review import _prior_year

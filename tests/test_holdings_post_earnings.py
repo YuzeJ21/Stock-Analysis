@@ -59,6 +59,70 @@ def _results(hour=13, *, form="8-K", item="2.02,9.01", number=30):
     return dict(row, acceptanceDateTime=f"2026-03-01T{hour:02d}:00:00Z")
 
 
+def test_private_measure_review_matches_exact_checked_quarter_and_keeps_transcriptions_separate(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_business_store as store
+    from test_holdings_business_store import READING
+    from test_online_research_tools import reseal_inventory
+
+    tracked, checks = portfolio
+    previous = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, previous.positions, as_of=previous.as_of, project_root=tmp_path)
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    raw = review[1][KEY]
+    observed = (_NOW - timedelta(hours=1)).isoformat()
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(raw).replace(raw["observed_at"], observed)))
+    checks[KEY]["filing_success_at"] = observed
+    row = replace(READING, start="2025-07-01", end="2025-09-30", published="2025-11-03",
+                  excerpt="Private wording <script>inert</script>", amount="25")
+    clock = [_NOW.replace(year=2025, month=11, day=3)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+
+    def append(**fields):
+        clock[0] += timedelta(seconds=1)
+        draft = replace(row, **fields, saved_at=clock[0].isoformat())
+        store.save_reading(tmp_path, draft, profile_revision=profile.revision, revision=store.load_readings(tmp_path)[1])
+
+    append(start="2025-04-01", end="2025-06-30", amount="20")
+    append(ticker="MOCK", sec_cik="0000005678", metric="Other issuer")
+    append(start="2025-07-02", metric="Another interval")
+    append(metric="Customers", unit="Count", amount="200", timing="Quarter end", excerpt="Reached 200.")
+    append(amount="30", excerpt="Superseded wording")
+    clock[0] = _NOW - timedelta(minutes=1)
+    append()
+    records = store.load_readings(tmp_path)
+    app = _open(tmp_path)
+
+    def measures():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="My quarterly measures"' in h.proto.body)
+
+    table = measures()
+    assert all(t in table for t in ("Net deposits", "Customers", "+5 (+25.00%)", "Quarter end",
+                                    "Saved after filing", "Saved before filing"))
+    assert "Other issuer" not in table and "Another interval" not in table
+    assert not any("Superseded wording" in t.value for t in app.text)
+    assert any(row.excerpt in t.value for t in app.text)
+    assert not any(row.excerpt in t.value for t in app.markdown)
+    assert any(b.proto.url == row.source for b in app.get("link_button"))
+    assert store.load_readings(tmp_path) == records
+    append(definition="Transfers only.", amount="10", excerpt="Corrected to ten.")
+    assert "Basis changed" in measures() and not any(row.excerpt in t.value for t in app.text)
+    app.radio(key="hp-post-period").set_value("Fiscal years")
+    assert not measures()
+    app.radio(key="hp-post-period").set_value("Direct quarters")
+    checks[KEY]["filing_success_at"] = (_NOW - timedelta(hours=1, seconds=1)).isoformat()
+    assert not measures()
+    checks[KEY]["filing_success_at"] = observed
+    history = tmp_path / "outputs/local/personal-research-lists" / store._FILE
+    assert history.is_file()
+    history.write_bytes(b"damaged")
+    assert not measures() and any("operating measures" in w.value for w in app.warning)
+    assert any(b.proto.label == "Open FICT 10-Q" and b.proto.url == raw["latest"]["quarterly"]["source_url"]
+               for b in app.get("link_button"))
+    assert history.read_bytes() == b"damaged" and load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
 def test_later_results_filing_links_the_source_without_replacing_periods_or_moves(tmp_path, portfolio, review):
     quarter = _filing("2025-09-30", "2025-11-03", "0000001234-25-000003", "10-Q")
     quarter["acceptanceDateTime"] = "2025-11-03T22:11:00Z"
@@ -510,6 +574,8 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
                                     "$140.00", "$130.00", "$0.00", "+$147.00"))
     assert all(v not in table for v in ("SAMP", "TEST", "77,777", "88,888", "99,999"))
     assert any("2 of 4 holdings" in c.value and "locked estimates" in c.value for c in app.caption)
+    assert table.count("No thesis link") == 3
+    assert any("3 without a thesis link · 2 unmatched or held" in c.value for c in app.caption)
     explanations = [t.value for t in app.text if "Revenue effect" in t.value]
     assert any("Contract renewals cover expenses." in t.value and "Check seasonal volume." in t.value for t in app.text)
     assert any("My range · USD 8 to 11 · USD 2 above my range" in c.value for c in app.caption)
@@ -521,6 +587,11 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     table = comparisons()
     assert ">FICT</th>" not in table and ">MOCK</th>" in table
     assert not any("above my range" in c.value for c in app.caption)
+    detail = [t.value for t in app.text if t.value.startswith("My estimate · ")]
+    assert len(detail) == 2 and all("Expected USD" in t and "Reported USD" not in t and "Difference" not in t
+                                    for t in detail)
+    assert any("Contract renewals cover expenses." in t.value for t in app.text)
+    assert any("Refresh the filing check" in c.value for c in app.caption)
     assert not any("Revenue effect" in t.value for t in app.text)
     app.radio(key="hp-post-period").set_value("Fiscal years")
     assert not comparisons()
@@ -549,11 +620,18 @@ def test_daily_review_opens_the_exact_estimate_and_rechecks_before_switching_iss
     app = _open(tmp_path)
     target = "hp-daily-results-" + second[1]
     assert "2025-09-28" in app.button(key=target).label
-    _render(app)
+    assert "1 session" in _render(app)
     app.radio(key="hp-post-period").set_value("Fiscal years")
     _render(app)
     app.button(key=target).click().run()
     assert not app.exception and app.radio(key="hp-post-period").value == "Direct quarters"
+    assert app.selectbox(key="hp-post-issuer").value == second
+    assert app.checkbox(key="hp-post-business-first").value
+    assert "1 session" not in _render(app)
+    assert not any(c.key == "hp-post-contribution" for c in app.checkbox)
+    assert any("Results vs my estimates" in h.proto.body for h in app.get("html"))
+    app.checkbox(key="hp-post-business-first").uncheck()
+    assert "1 session" in _render(app)
     assert app.selectbox(key="hp-post-issuer").value == second
     assert any("Check renewals at this issuer." in t.value for t in app.text)
     assert any(b.proto.url == inventories[second]["latest"]["quarterly"]["source_url"]
@@ -565,6 +643,31 @@ def test_daily_review_opens_the_exact_estimate_and_rechecks_before_switching_iss
     assert any("Results changed" in w.value for w in app.warning)
     assert not any(s.key == "hp-post-issuer" for s in app.selectbox)
     assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_business_first_skips_price_and_exposure_work_but_keeps_filing_and_estimate(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence, holdings_post_earnings as post
+    from test_online_research_tools import reseal_inventory
+
+    old = review[1][KEY]
+    stamp = (_NOW - timedelta(hours=1)).isoformat()
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
+    portfolio[1][KEY]["filing_success_at"] = stamp
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: (ENTRY,))
+    app = _open(tmp_path)
+    assert "+10.00%" in _render(app)
+    app.checkbox(key="hp-post-business-first").check()
+    with monkeypatch.context() as hiding:
+        for name in ("event_moves", "render_filing_moves", "render_contributions", "_exposure"):
+            hiding.setattr(post, name, lambda *a, **k: pytest.fail("Unexpected market reaction"))
+        html = _render(app)
+        assert "1 session" not in html and "5 sessions" not in html
+        assert all(v in html for v in ("Revenue YoY", "Net income", "0.89", "SEC check"))
+        assert any("Results vs my estimates" in h.proto.body for h in app.get("html"))
+        assert any(b.proto.label == "Open FICT 10-Q" for b in app.get("link_button"))
+    app.checkbox(key="hp-post-business-first").uncheck()
+    assert "5 sessions" in _render(app)
 
 
 def test_challenge_distinguishes_personal_beats_from_growth_and_withholds_changed_evidence(
@@ -596,8 +699,10 @@ def test_challenge_distinguishes_personal_beats_from_growth_and_withholds_change
     html = table()
     assert all(t in html for t in ("Above my estimate, still below last year", "Below my estimate, still above last year",
                                     "$17.00", "$13.00", "+$3.00", "−$4.00", "−$10.00", "+$30.00"))
+    assert "Absolute error saved" in html and "+$1.00" in html and "+$20.00" in html
     assert any("13.08% margin" in t.value and "10.00%" in t.value and "+3.08 pp" in t.value for t in app.text)
     assert any("opposite directions" in t.value for t in app.text)
+    assert not any("Operating profit change" in t.value for t in app.text)
     assert any("My competing explanation" in t.value and owner_text in t.value for t in app.text)
     assert owner_text not in html and not any(owner_text in m.value for m in app.markdown)
     assert any("000000123424000003/report.htm" in b.proto.url for b in app.get("link_button"))
@@ -616,6 +721,56 @@ def test_challenge_distinguishes_personal_beats_from_growth_and_withholds_change
     controls()[0].check()
     assert not table() and any("No matching prior-year 10-Q" in c.value for c in app.caption)
     assert not any("Fixed revenue test" in t.value for t in app.text)
+
+
+@pytest.mark.parametrize("old_profit,expected", [
+    (10, ("+$3.00", "+$3.00", "$0.00", "−$7.00", "offset")),
+    (-5, ("+$18.00", "−$1.50", "+$19.50", "−$22.00", "offset")),
+    (20, ("−$7.00", "+$6.00", "−$13.00", "+$3.00", "costs")),
+])
+def test_challenge_reconciles_operating_change_to_income(tmp_path, portfolio, review, monkeypatch,
+                                                         old_profit, expected):
+    from src import holdings_intelligence
+    from test_online_research_tools import reseal_inventory
+
+    def operating_pair(facts, filings):
+        _after_close(facts, filings)
+        prior = facts["Revenues"]["units"]["USD"][-1]
+        facts["OperatingIncomeLoss"]["units"]["USD"].append(dict(prior, val=old_profit))
+
+    saved = review[0][KEY] = _snapshot(_context(operating_pair))
+    old = saved["context"]["filing_inventory"]
+    observed = (_NOW - timedelta(hours=1)).isoformat()
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], observed)))
+    portfolio[1][KEY]["filing_success_at"] = observed
+    entries = (ENTRY, replace(ENTRY, basis="Revenues", usd="140"))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: entries)
+    app = _open(tmp_path)
+    _render(app)
+    next(w for w in app.checkbox if w.label == "Challenge my estimates against last year").check()
+    _render(app)
+    text = "\n".join(t.value for t in app.text)
+    change, revenue, margin, remainder, question = expected
+    assert f"Operating profit change {change}" in text
+    assert f"Revenue at prior operating margin {revenue}" in text
+    assert f"Operating margin effect {margin}" in text
+    assert f"Remaining change {remainder}" in text and "Net income change −$4.00" in text
+    assert f"{old_profit}.00% to 10.00%".replace("-", "−") in text
+    assert any("Next test" in t.value and question in t.value for t in app.text)
+    if old_profit == 10:
+        from src.holdings_earnings_challenge import _operating_change
+        from src.holdings_expectations import expectation_review, prior_year_estimate_basis
+
+        inventory = review[1][KEY]
+        prior = prior_year_estimate_basis(FICT, entries, saved, inventory, _NOW)
+        comparison = expectation_review(FICT, entries, saved, inventory, now=_NOW, baseline=None, incomplete=False)
+        figures = [(f, prior.figures[f.basis]) for f in comparison.figures]
+        for changed in (replace(comparison, source_url=""), replace(comparison, accepted_at=None),
+                        replace(comparison, figures=(figures[0][0], replace(figures[1][0], reported=1)))):
+            assert not _operating_change(FICT, changed, prior.period, *figures, saved, inventory, _NOW)
+    portfolio[1][KEY]["filing_status"] = "unavailable"
+    _render(app)
+    assert not any("Operating profit change" in t.value for t in app.text)
 
 
 def test_challenge_handles_prior_losses_equalities_and_no_sales():

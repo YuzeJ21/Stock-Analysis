@@ -126,6 +126,23 @@ def test_next_estimate_recalls_only_the_confirmed_comparable_lesson(tmp_path, po
     assert linked.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == records
 
 
+def test_legacy_lessons_keep_point_errors_and_never_supply_missing_forecast_bounds():
+    from decimal import Decimal
+
+    from src.holdings_earnings_challenge import _lesson_comparison
+
+    old = estimates.MatchedEstimate(ENTRY, Decimal("8"))
+    current = estimates.MatchedEstimate(replace(ENTRY, low_usd="-2", high_usd="11"), Decimal("-2.25"))
+    headers, rows, note = _lesson_comparison(old, current)
+    assert len(headers) == 8 and rows[0][-3:] == ("—", "—", "—")
+    assert rows[1][-3:] == ("−$2.00 to $11.00", "$13.00", "−$0.25") and not note
+    same_width = estimates.MatchedEstimate(current.entry, Decimal("11"))
+    _, rows, note = _lesson_comparison(current, same_width)
+    assert rows[1][-1] == "Inside" and not note
+    headers, rows, note = _lesson_comparison(old, old)
+    assert len(headers) == len(rows[0]) == 5 and not note
+
+
 def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hindsight(
         tmp_path, portfolio, review, monkeypatch):
     from src.holding_disclosures import original_period_filing
@@ -141,8 +158,9 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
                                (2025, "NetIncomeLoss", "10"), (2025, "Revenues", "121")):
         with monkeypatch.context() as clock:
             clock.setattr(estimates, "_now", lambda: BEFORE.replace(year=year))
+            bounds = dict(low_usd="12" if year == 2024 else "6", high_usd="14") if basis == "NetIncomeLoss" else {}
             estimates._save(tmp_path, ids, estimates.expectations(tmp_path)[1], KEY, f"{year}-07-01", f"{year}-09-30",
-                            basis, value, reason=f"Customer retention in {year}.", thesis_ref=ref)
+                            basis, value, reason=f"Customer retention in {year}.", thesis_ref=ref, **bounds)
     snapshot = review[0][KEY]
 
     def refresh(old):
@@ -176,6 +194,9 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
 
     table, = challenge()
     assert all(t in table for t in ("2024-09-30", "2025-09-30", "+$4.00", "+$3.00"))
+    assert all(t in table for t in ("$12.00 to $14.00", "$6.00 to $14.00", "$2.00", "$8.00", "Inside"))
+    assert table.count("+$3.00") == 2
+    assert any("inside a wider range" in c.value for c in app.caption)
     assert any("Check gross retention." in t.value for t in app.text)
     assert not any("Later hindsight" in t.value for t in app.text)
     assert any("Both estimates were below" in c.value for c in app.caption)
@@ -188,6 +209,7 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
 
     refresh(_context(amended)["filing_inventory"])
     assert not challenge()
+    assert not any("inside a wider range" in c.value for c in app.caption)
     assert not any("Check gross retention." in t.value for t in app.text)
     assert paths.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == locked
 
@@ -198,9 +220,15 @@ def test_separate_confirmed_assessments_share_a_filing_and_keep_the_original_the
     profile = load_position_profile("local", portfolio[0], project_root=tmp_path)
     app = _open(tmp_path)
     _render(app)
+    def progress():
+        return next(c.value for c in app.caption if "assessments confirmed" in c.value)
+
+    assert "0 of 2 eligible assessments confirmed · 2 open" in progress()
     _preview(app, "Net income")
     assert not linked.outcomes.exists()
+    assert "0 of 2 eligible assessments confirmed" in progress()
     _confirm(app)
+    assert "1 of 2 eligible assessments confirmed · 1 open" in progress()
     first, = load_outcomes(linked.outcomes)
     assert first.original_thesis_entry_id == "entry-one" and first.outcome_state == "mixed"
     assert first.observation_start == BEFORE.isoformat() and first.observation_end == first.source_published_at
@@ -214,11 +242,36 @@ def test_separate_confirmed_assessments_share_a_filing_and_keep_the_original_the
     assert not any(w.label == "Assess my Net income assumption" for w in app.checkbox)
     _preview(app, "Revenue")
     _confirm(app)
+    assert "2 of 2 eligible assessments confirmed · 0 open" in progress()
     earlier, later = load_outcomes(linked.outcomes)
     assert earlier == first and "Revenues" in later.source_ref
     assert later.outcome_id != first.outcome_id and first.observation_start == later.observation_start
     assert linked.journal.read_bytes() == journal and estimates.expectations(tmp_path) == locked
     assert load_position_profile("local", portfolio[0], project_root=tmp_path) == profile
+
+
+def test_revised_result_cannot_reopen_a_previously_assessed_estimate(tmp_path, portfolio, linked, review):
+    from src.online_research_context_store import _snapshot
+
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    _confirm(app)
+    saved = linked.outcomes.read_bytes()
+
+    def corrected(facts, filings):
+        _after_close(facts, filings)
+        facts["NetIncomeLoss"]["units"]["USD"][2]["val"] = 14
+
+    review[0][KEY] = _snapshot(_context(corrected))
+    _render(app)
+    assert not any(c.label == "Assess my Net income assumption" for c in app.checkbox)
+    assert any(c.label == "Assess my Revenue assumption" for c in app.checkbox)
+    assert not any("Separate pricing from retention." in t.value for t in app.text)
+    body = next(h.proto.body for h in app.get("html") if 'aria-label="Results vs my estimates"' in h.proto.body)
+    assert "Check Notes" in body and "$14.00" in body
+    assert any("0 of 1 eligible assessments confirmed · 1 open · 1 to verify" in c.value for c in app.caption)
+    assert linked.outcomes.read_bytes() == saved
 
 
 @pytest.mark.parametrize("same_issuer", [True, False])

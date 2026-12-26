@@ -24,13 +24,16 @@ def read_history(fd, name, schema, kind, now):
         raw = stream.read(_LIMIT + 1)
     packet = _json_object(raw, _BAD)
     if (len(raw) != info.st_size or packet.pop("sha256", None) != sha256(_json(packet)).hexdigest()
-            or set(packet) != {"schema", "entries"} or packet["schema"] != schema
+            or set(packet) != {"schema", "entries"}
             or not isinstance(packet["entries"], list) or not packet["entries"]):
         raise ValueError(_BAD)
     try:
         rows = tuple(kind(**entry) for entry in packet["entries"])
     except (TypeError, AttributeError, OverflowError) as exc:
         raise ValueError(_BAD) from exc
+    # Histories with optional fields keep old rows intact and version the file by its contents.
+    if packet["schema"] != (schema(rows) if callable(schema) else schema):
+        raise ValueError(_BAD)
     times = [_utc_timestamp(row.saved_at) for row in rows]
     if times[-1] > now or any(a >= b for a, b in zip(times, times[1:])):
         raise ValueError(_BAD)

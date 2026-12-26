@@ -206,6 +206,7 @@ def test_two_locked_estimates_prompt_once_then_clear_after_review_without_rewrit
     assert not app.exception
     assert any("Portfolio intelligence · 1 of 4" in e.label for e in app.expander)
     assert any("FICT" in m.value and "Results vs my estimates" in m.value for m in app.markdown)
+    assert any("Saved comparison only" in c.value for c in app.caption)
     assert any("Net income" in t.value and "Difference +3 (+30.00%)" in t.value for t in app.text)
     assert any("Revenue" in t.value and "Difference +5 (+4.00%)" in t.value for t in app.text)
     assert sum("Open results for 2025-09-30" in b.proto.label for b in app.get("link_button")) == 1

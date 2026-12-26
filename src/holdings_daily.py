@@ -29,7 +29,8 @@ def _open_detail(state, panel):
     state["hp-" + panel] = True
 
 
-def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now, result_targets):
+def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now, result_targets,
+                 assumptions=()):
     if result["historical"] or result.get("history_unverified") or not _private_evidence_available():
         return
     positions = {(r["ticker"], r["sec_cik"]): r for r in result["positions"]}
@@ -58,6 +59,19 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
             gaps.append("No entered earnings dates")
         elif len(active) < len(states):
             gaps.append(f"Upcoming dates on file for {len(active)} of {len(states)} holdings")
+
+    if assumptions is None:
+        gaps.append("Shared assumption history unavailable")
+    elif assumptions:
+        for key in {key for target in assumptions for key in target.missing}:
+            if key in reasons:
+                reasons[key].append("Shared assumption · Missing disclosure match")
+        for key in {key for target in assumptions for key in target.changed}:
+            if key in reasons:
+                reasons[key].append("Shared assumption · Disclosure text or status changed")
+        for key in {key for target in assumptions for key in target.wording}:
+            if key in reasons:
+                reasons[key].append("Shared assumption · Later note matches test wording")
 
     if alerts is None:
         gaps.append("Alert settings unavailable")
@@ -140,6 +154,18 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         lines.append("<small>" + view._e("   |   ".join(gaps)) + "</small>")
     lines.append("</section>")
     st.html(view._wrap("".join(lines)))
+    if assumptions:
+        index = 0
+        if len(assumptions) > 1:
+            def describe(n):
+                item = assumptions[n]
+                return f"#{n + 1} · {item.question} · {', '.join(item.names)} · Saved {item.saved_at[:10]}"
+
+            index = st.selectbox("Assumptions to revisit", range(len(assumptions)), format_func=describe,
+                                 key="hp-daily-assumptions")
+        selected = assumptions[index]
+        st.button(f"Review shared assumption · {', '.join(selected.names)}", key="hp-daily-hypothesis",
+                  on_click=st.session_state.update, args=({"hp-section": "Financials", "hp-hypothesis-focus": selected},))
     if links or result_targets:
         with st.container(horizontal=True):
             for key, target in result_targets.items():

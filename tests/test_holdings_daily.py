@@ -129,6 +129,262 @@ def test_same_holding_counts_once_across_signals_and_opens_detail_without_writes
     assert journal.read_bytes() == original
 
 
+def test_changed_shared_assumption_opens_exact_saved_reasoning_with_fresh_review(tmp_path, sheet, portfolio,
+                                                                              monkeypatch):
+    from src.holdings_hypothesis_store import HypothesisLink, load_hypotheses, save_hypothesis
+    from src.holdings_hypothesis_ui import disclosure_digest
+    from src.holdings_drivers import note_rows
+    from test_holdings_drivers import _summary
+    from test_holdings_review_ui import _capture_reports, _section
+
+    tracked, checks = portfolio
+    current = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    first, second, third, _ = [p.identity for p in current.positions]
+    notes = {first: _summary("Capital spending may fall."), second: _summary("Data center revenue grew."),
+             third: _summary("Data center deliveries held steady.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **k: (notes, []))
+    downloads = _capture_reports(monkeypatch)
+    question = "Infrastructure spending across holdings"
+
+    def link(key):
+        evidence = disclosure_digest(notes[key]["status"],
+                                     note_rows(notes[key], focus=("Capital spending", "Data center")))
+        return HypothesisLink(*key, "Private role", "Private disproof", evidence)
+
+    def save(event, key):
+        revision = load_hypotheses(tmp_path)[1]
+        save_hypothesis(tmp_path, question, event, (link(first), link(key)),
+                        profile_revision=current.revision, revision=revision)
+
+    save("Original idea", second)
+    save("Different idea", third)
+    records = load_hypotheses(tmp_path)
+    app = _open(tmp_path)
+    assert "Shared assumption" not in _daily(app)
+    notes[second] = _summary("Data center revenue fell.")
+    app.run()
+    assert "1 of 4 holdings to review" in _daily(app)
+    assert "MOCK</strong> · Shared assumption" in _daily(app)
+    assert not any(w.key == "hp-daily-events" for w in app.button)
+    assert not any("Private disproof" in d or "Original idea" in d for d in downloads)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and app.radio(key="hp-section").value == "Financials"
+    assert app.selectbox(key="hp-driver-question").value == question
+    assert any(t.value == "Original idea" for t in app.text)
+    assert any("Changed disclosures · MOCK" in w.value for w in app.warning)
+    assert not any(w.value for w in app.checkbox if "Include " in w.label)
+    assert not any(w.value == "Different idea" for w in app.text)
+    _section(app, "Overview")
+    checks[second]["price_status"] = "stale"
+    app.run()
+    assert "Shared assumption" in _daily(app) and "of stock value" not in _daily(app)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any(t.value == "Original idea" for t in app.text)
+    assert not any(b.label == "Start from saved hypothesis" for b in app.button)
+    _section(app, "Overview")
+    notes[second] = _summary("Data center revenue unchanged.")
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("Shared assumptions changed" in w.value for w in app.warning)
+    assert not any(w.value == "Original idea" for w in app.text)
+    assert load_hypotheses(tmp_path) == records
+    save("Original idea", second)
+    _section(app, "Overview")
+    assert "Shared assumption" not in _daily(app)
+    notes[second] = _summary("Data center revenue grew.")
+    app.run()
+    assert "Shared assumption" not in _daily(app)
+    # Only the first issuer differs from the most recent version of both ideas.
+    notes[second] = _summary("Data center revenue unchanged.")
+    notes[first] = _summary("Capital spending may rise.")
+    app.run()
+    assert "1 of 4 holdings to review" in _daily(app) and _daily(app).count("Shared assumption") == 1
+    assert len(app.selectbox(key="hp-daily-assumptions").options) == 2
+    app.selectbox(key="hp-daily-assumptions").select(1).run()
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any(w.value == "Different idea" for w in app.text)
+
+
+def test_missing_topic_or_disclosure_keeps_the_original_test_visible_only_while_held(tmp_path, sheet, portfolio,
+                                                                                   monkeypatch):
+    from src.holdings_hypothesis_store import HypothesisLink, load_hypotheses, save_hypothesis
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_review_ui import _section
+
+    tracked, _ = portfolio
+    current = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    first, second, third, _ = [p.identity for p in current.positions]
+    notes = {first: _summary("Capital spending grew."), second: _summary("Data center orders grew."),
+             third: _summary("Data center revenue fell.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **k: (notes, []))
+    question = "Infrastructure spending across holdings"
+    digests = _displayed_evidence(question, notes, notes)
+    links = tuple(HypothesisLink(*key, "Original role.", "Check new orders.", digests[key]) for key in (first, second))
+    save_hypothesis(tmp_path, question, "Lower spending.", links, profile_revision=current.revision, revision=None)
+    untouched = load_hypotheses(tmp_path)
+    notes[second] = _summary("Gross margin doubled.")
+    app = _open(tmp_path)
+    assert "MOCK</strong> · Shared assumption · Missing disclosure match" in _daily(app)
+    assert "Check new orders." not in _daily(app)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("MOCK · No matching topic" in w.value for w in app.caption)
+    assert any("Check new orders." in w.value for w in app.text)
+    assert not any(b.label == "Start from saved hypothesis" for b in app.button)
+    assert not any(w.value for w in app.checkbox if w.key == "hp-driver-shared")
+    notes.clear()
+    _section(app, "Overview")
+    assert "2 of 4 holdings to review" in _daily(app)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("MOCK · No local disclosure" in w.value for w in app.caption)
+    assert any("Check new orders." in w.value for w in app.text)
+    save_positions("local", tracked, sheet.positions[1:], as_of="2026-12-14", project_root=tmp_path)
+    _section(app, "Overview")
+    assert "Shared assumption" not in _daily(app)
+    assert not any(b.key == "hp-daily-hypothesis" for b in app.button)
+    assert load_hypotheses(tmp_path) == untouched
+
+
+def test_later_disproof_wording_outside_the_topic_is_a_separate_dated_lead(tmp_path, sheet, portfolio, monkeypatch):
+    from datetime import date
+    from src import holdings_hypothesis_store as store
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_review_ui import _section
+
+    tracked, _ = portfolio
+    current = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    first, second = [p.identity for p in current.positions[:2]]
+    notes = {first: _summary("Capital spending grew."), second: _summary("Data center orders grew.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **k: (notes, []))
+    question = "Infrastructure spending across holdings"
+    digests = _displayed_evidence(question, notes, notes)
+    links = (store.HypothesisLink(*first, "Construction slows.", "Bookings recover.", digests[first]),
+             store.HypothesisLink(*second, "Orders decline.", "Orders rise.", digests[second]))
+    with monkeypatch.context() as clock:
+        clock.setattr(store, "_now", lambda: _NOW.replace(month=5, day=1))
+        store.save_hypothesis(tmp_path, question, "Spending slows.", links,
+                              profile_revision=current.revision, revision=None)
+    saved = store.load_hypotheses(tmp_path)
+    notes[first]["facts"].append((date(2026, 5, 1), "Bookings recover.", "https://example.org/same"))
+    notes[second]["facts"].append((date(2026, 5, 5), "Bookings recover. Orders rise.", "https://example.org/other"))
+    app = _open(tmp_path)
+    assert "Shared assumption" not in _daily(app)
+    note = "Bookings did not recover."
+    notes[first]["facts"].append((date(2026, 6, 1), note, "https://example.org/later"))
+    assert _displayed_evidence(question, notes, notes) == digests
+    app.run()
+    assert "FICT</strong> · Shared assumption · Later note matches test wording" in _daily(app)
+    assert "Disclosure text or status changed" not in _daily(app) and note not in _daily(app)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("Bookings recover." in t.value for t in app.text)
+    assert not next(c for c in app.checkbox if "later notes" in c.label).value
+    assert not any("Changed disclosures" in w.value for w in app.warning)
+    _section(app, "Overview")
+    notes[first]["facts"][-1] = (date(2026, 6, 1), "Bookings recover.", "https://example.org/later")
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("Shared assumptions changed" in w.value for w in app.warning)
+    notes[first]["eps_conflict"] = True
+    _section(app, "Overview")
+    assert "Shared assumption" not in _daily(app)
+    assert store.load_hypotheses(tmp_path) == saved
+
+
+def test_daily_wording_review_is_private_per_issuer_and_reopens_on_changed_passages(
+        tmp_path, sheet, portfolio, monkeypatch):
+    from datetime import date
+    from src import holdings_hypothesis_store as store, holdings_test_review_store as memory
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_review_ui import _section
+
+    tracked, checks = portfolio
+    current = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    first, second = [p.identity for p in current.positions[:2]]
+    notes = {first: _summary("Capital spending grew."), second: _summary("Data center orders grew.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **k: (notes, []))
+    monkeypatch.setattr(memory, "_now", lambda: _NOW)
+    question = "Infrastructure spending across holdings"
+    digests = _displayed_evidence(question, notes, notes)
+    links = (store.HypothesisLink(*first, "Expansion slows.", "Bookings grew.", digests[first]),
+             store.HypothesisLink(*second, "Orders rise.", "Renewals rose.", digests[second]))
+    monkeypatch.setattr(store, "_now", lambda: _NOW.replace(month=5, day=1))
+    store.save_hypothesis(tmp_path, question, "Spending falls.", links,
+                          profile_revision=current.revision, revision=None)
+    original = store.load_hypotheses(tmp_path)
+    today = date(2026, 6, 1)
+    notes[first]["facts"].extend([(today, "Bookings grew.", "https://example.org/a"),
+                                  (today, "Bookings fell.", "https://example.org/b"),
+                                  (today, "Bookings were previously flat.", "https://example.org/c")])
+    notes[second]["facts"].append((today, "Renewals rose.", "https://example.org/d"))
+    checks[first]["price_status"] = "stale"
+    owner_note = "Scope differs. <script>keep this private</script>"
+    cue = "Shared assumption · Later note matches test wording"
+    app = _open(tmp_path)
+
+    def run():
+        app.session_state["hp-drivers"] = True
+        app.run()
+        assert not app.exception
+
+    def inspect():
+        app.button(key="hp-daily-hypothesis").click().run()
+        assert not app.exception
+        prompt = next(c for c in app.checkbox if "later notes" in c.label)
+        prompt.check()
+        run()
+
+    def control(group, label):
+        return next(w for w in group if w.label == label)
+
+    def enter():
+        control(app.text_input, "My interpretation of the FICT passages").set_value(owner_note)
+        run()
+        assert control(app.button, "Record FICT review").disabled
+        control(app.checkbox, "I checked all 3 FICT passages against their sources").check()
+        run()
+        assert not control(app.button, "Record FICT review").disabled
+
+    assert _daily(app).count(cue) == 2
+    inspect()
+    assert all(any(passage in w.value for w in app.text) for _, passage, _ in notes[first]["facts"][1:])
+    assert not any(b.label == "Start from saved hypothesis" for b in app.button)
+    enter()
+    notes[first]["facts"][-1] = (today, "Bookings were flat in May.", "https://example.org/c")
+    control(app.button, "Record FICT review").click()
+    run()
+    assert memory.load_test_reviews(tmp_path) == ((), None)
+    next(c for c in app.checkbox if "later notes" in c.label).check()
+    run()
+    other = "Renewals are still unclear."
+    control(app.text_input, "My interpretation of the MOCK passages").set_value(other)
+    enter()
+    control(app.checkbox, "I checked the MOCK passage against its source").check()
+    run()
+    control(app.button, "Record FICT review").click()
+    run()
+    saved = memory.load_test_reviews(tmp_path)
+    assert len(saved[0]) == 1 and saved[0][0].identity == first
+    run()
+    assert control(app.text_input, "My interpretation of the MOCK passages").value == other
+    assert control(app.button, "Record MOCK review").disabled
+    app = _open(tmp_path)
+    assert _daily(app).count(cue) == 1 and "MOCK</strong> · " + cue in _daily(app) and owner_note not in _daily(app)
+    inspect()
+    assert any(owner_note in t.value for t in app.text) and not any(owner_note in w.value for w in app.markdown)
+    assert not any(b.label == "Record FICT review" for b in app.button)
+    notes[first]["facts"][0] = (today, "Capital spending fell.", "https://example.org/revised")
+    _section(app, "Overview")
+    assert _daily(app).count(cue) == 1 and "Disclosure text or status changed" in _daily(app)
+    notes[first]["facts"][-1] = (today, "Bookings were flat in May.", "https://example.org/new-source")
+    app.run()
+    assert _daily(app).count(cue) == 2
+    inspect()
+    assert any("Previous interpretation" in t.value and owner_note in t.value for t in app.text)
+    assert not control(app.text_input, "My interpretation of the FICT passages").value
+    assert memory.load_test_reviews(tmp_path) == saved and store.load_hypotheses(tmp_path) == original
+    assert load_position_profile("local", tracked, project_root=tmp_path) == current
+
+
 def test_portfolio_limits_stay_separate_and_failed_checks_do_not_look_clear(tmp_path, sheet, portfolio):
     tracked, checks = portfolio
     profile = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)

@@ -147,7 +147,7 @@ def test_post_earnings_uses_only_guidance_on_file_before_the_lock(tmp_path, port
     with monkeypatch.context() as clock:
         clock.setattr(forecasts, "_now", lambda: locked)
         forecasts._save(tmp_path, tuple(p.identity for p in original.positions), None, KEY,
-                        earlier.start, earlier.end, earlier.basis, "127")
+                        earlier.start, earlier.end, earlier.basis, "127", low_usd="123", high_usd="130")
 
     def add(row):
         with monkeypatch.context() as clock:
@@ -169,6 +169,13 @@ def test_post_earnings_uses_only_guidance_on_file_before_the_lock(tmp_path, port
     assert "$2.00 above" in html and "$5.00 above" in html and "$1.00 above" in html
     assert html.count("Within range") == 1
     assert any("Lower bound +$18.00" in t.value and "Upper bound +$4.00" in t.value for t in app.text)
+    threshold = next(t.value for t in app.text if "Equal absolute error" in t.value)
+    assert "$126.00" in threshold and "above" in threshold
+    assert "My absolute error $3.00" in threshold and "Boundary error $5.00" in threshold
+    assert "$2.00 closer" in threshold
+    separation = next(t.value for t in app.text if "Ranges at lock" in t.value)
+    assert "Overlap $123.00 to $125.00" in separation and "Only my range" in separation
+    assert "My width $7.00" in separation and "Guidance width $15.00" in separation
     assert {b.proto.url for b in app.get("link_button") if b.label.startswith("Guidance ")} == {
         earlier.source, later.source}
     assert guidance.saved_guidance(tmp_path) == records and expectations(tmp_path) == estimates
@@ -177,8 +184,40 @@ def test_post_earnings_uses_only_guidance_on_file_before_the_lock(tmp_path, port
     html = table()
     assert "Retrospective" in html and "Withdrawn" in html and "$2.00 above" in html
     assert not any("Latest range vs" in t.value for t in app.text)
+    assert any(t.value == threshold for t in app.text)
+    assert any(t.value == separation for t in app.text)
     checks[KEY]["filing_success_at"] = _NOW.isoformat()
     assert not table()
+    assert not any("Ranges at lock" in t.value for t in app.text)
+    assert not any("Equal absolute error" in t.value for t in app.text)
+
+
+@pytest.mark.parametrize("amount,label", [
+    ("123", "Both ranges"), ("125", "Both ranges"), ("130", "Only my range"),
+    ("110", "Only guidance"), ("99", "Neither range"), ("131", "Neither range"),
+])
+def test_range_outcome_keeps_inclusive_endpoints_and_ignores_withdrawals(amount, label):
+    from test_holdings_expectations import ENTRY
+
+    entry = replace(ENTRY, basis="Revenues", usd="127", low_usd="123", high_usd="130")
+    row = _guide()
+    assert label in guidance._range_outcome(entry, row, Decimal(amount))
+    assert not guidance._range_outcome(entry, replace(row, withdrawn=True, low="", high=""), Decimal(amount))
+    assert not guidance._range_outcome(replace(entry, low_usd="", high_usd=""), row, Decimal(amount))
+
+
+def test_outside_guidance_uses_nearest_boundary_and_preserves_exact_half_cents():
+    row = _guide()
+    test = guidance._boundary_test
+    assert not test(row, Decimal(110)) and not test(row, Decimal(125)) and not test(row, Decimal(120))
+    assert not test(replace(row, low="", high="", withdrawn=True), Decimal(99))
+    assert "$109.995" in test(row, Decimal("109.99"))
+    assert "below" in test(row, Decimal(100)) and "$105.00" in test(row, Decimal(100))
+    assert "Same absolute error" in test(row, Decimal(100), Decimal(105))
+    assert "$2.00 farther" in test(row, Decimal(100), Decimal(106))
+    assert "$10.00 closer" in test(row, Decimal(100), Decimal(90))
+    assert "$5.00 farther" in test(row, Decimal(130), Decimal(120))
+    assert "above" in test(replace(row, high=row.low), Decimal(115))
 
 
 def test_guidance_integrity_and_revision_order(tmp_path, portfolio, monkeypatch):
@@ -215,6 +254,7 @@ def test_guidance_integrity_and_revision_order(tmp_path, portfolio, monkeypatch)
 def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_and_backfilled_periods(
         tmp_path, portfolio, review, monkeypatch):
     from datetime import datetime
+    from src import holdings_expectations as forecasts
 
     tracked, checks = portfolio
     _refresh(review, checks, review[1][KEY])
@@ -236,6 +276,18 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
     add("2025-07-01", "2025-09-30", "2025-07-15", "110", "125")
     add("2025-07-01", "2025-09-30", "2025-08-15", "110", "126")
     add("2025-07-01", "2025-09-30", "2025-09-15", "110", "131")
+    ids = tuple(p.identity for p in profile.positions)
+    for start, end, locked, amount in [
+        ("2024-07-01", "2024-09-30", "2024-07-12", "95"),
+        ("2025-01-01", "2025-03-31", "2025-02-20", "108"),
+        ("2025-04-01", "2025-06-30", "2025-04-20", "122"),
+        ("2025-07-01", "2025-09-30", "2025-08-15", "128"),
+    ]:
+        with monkeypatch.context() as local:
+            stamp = datetime.fromisoformat(locked + "T22:00:00+00:00")
+            local.setattr(forecasts, "_now", lambda: stamp)
+            forecasts._save(tmp_path, ids, forecasts.expectations(tmp_path)[1], KEY, start, end, "Revenues", amount)
+    forecasts_saved = forecasts.expectations(tmp_path)
     clock[0] = _NOW
     saved = guidance.saved_guidance(tmp_path)
     app = _open(tmp_path)
@@ -251,8 +303,19 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
     assert html.count("2025-09-30") == 1 and all(s in html for s in (
         "Withdrawal recorded", "Retrospective entry", "+$6.00", "$5.00 above", "Closer", "$3.00 above", "Farther"))
     assert any("1 of 2 comparable quarters" in c.value and "1 of 2 revised quarters" in c.value for c in app.caption)
+    def departures():
+        return "".join(h.proto.body for h in app.get("html") if "Outside guidance at lock" in h.proto.body)
+
+    comparison = departures()
+    assert all(s in comparison for s in ("2025-06-30", "2025-09-30", "$125.00", "$121.00",
+                                          "Closer by $3.00", "Farther by $1.00"))
+    assert all(s not in comparison for s in ("2024-09-30", "2025-03-31", "$126.00", "$131.00"))
+    assert any("1 closer · 1 farther · 0 tied" in w.value for w in app.caption)
+    assert len([w for w in app.get("link_button") if w.label.startswith("Boundary source")]) == 2
     checks[KEY]["filing_comparison_incomplete"] = True
     held = table()
     assert "Closer" not in held and "Farther" not in held and held.count("Check 10-Q") == 2
+    assert not departures() and not any("1 closer" in w.value for w in app.caption)
+    assert forecasts.expectations(tmp_path) == forecasts_saved
     assert not any("comparable quarters" in c.value for c in app.caption)
     assert guidance.saved_guidance(tmp_path) == saved

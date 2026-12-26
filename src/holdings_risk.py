@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
+from itertools import pairwise
 from math import fsum, isclose, sqrt
 from statistics import fmean
 from sys import float_info
@@ -9,8 +10,8 @@ from sys import float_info
 import pandas as pd
 
 from src import holdings_review as view
-from src.holdings_analytics import opening_paths
-from src.holdings_concentration import leading_weight, stock_values, stock_weights
+from src.holdings_analytics import _pairs, opening_paths
+from src.holdings_concentration import leading_weight, stock_exposure, stock_values, stock_weights
 from src.review_metrics import TRADING_DAYS
 
 
@@ -205,6 +206,49 @@ def _loss_rows(values):
         return summary, detail
 
 
+def _pair_window(paths, values, interval):
+    """Keep joint declines even if other stocks more than offset the pair's loss."""
+    prices = {ticker: path["closes"][interval] for ticker, path in paths.items()}
+    periods = [(a, b, sum(a.values()), sum(b.values())) for a, b in pairwise(values[interval])]
+    result = {}
+    for pair in _pairs(prices):
+        names = pair["left"], pair["right"]
+        joint = [(100 * sum(b[n] - a[n] for n in names) / opening, 100 * (closing - opening) / opening)
+                 for a, b, opening, closing in periods if all(b[n] < a[n] for n in names)]
+        coefficient = pair["correlation"]
+        correlation = "—" if coefficient is None else f"{round(coefficient, 2) or 0:.2f}".replace("-", "−")
+        if joint:
+            count = len(joint)
+            contribution = _signed_change(sum(x for x, _ in joint) / count, " pp")
+            basket = _signed_change(sum(y for _, y in joint) / count, "%")
+        else:
+            contribution = basket = "—"
+        result[names] = correlation, len(joint), contribution, basket
+    return result
+
+
+def _pair_trends(paths, values):
+    if len(paths) < 2:
+        return ""
+    with localcontext() as ctx:
+        ctx.prec = 128
+        before = _pair_window(paths, values, slice(-21, -10))
+        after = _pair_window(paths, values, slice(-11, None))
+        weights = {names: stock_exposure(values[-1], names)[1] for names in after}
+    order = sorted(after, key=lambda names: (before[names][1] - after[names][1], -weights[names], names))
+    rows = [(" / ".join(names), view.pct(weights[names], signed=False),
+             *(f"{a} → {b}" for a, b in zip(before[names], after[names], strict=True))) for names in order]
+    columns = ("Pair", "End weight", "Correlation", "Both down out of 10", "Pair contribution", "Portfolio return")
+    return ('<details><summary>Which stocks fell together more often?</summary>'
+            '<small>Earlier 10 → latest 10. Pairs with the largest increase in shared declines appear first. '
+            'Correlation uses all ten daily returns and needs variation in both stocks.</small>'
+            '<div class="hp-trend">' + view._table("Pair trends", columns, rows) + '</div>'
+            '<small>The final two columns average only sessions when both stocks fell. Pair contribution uses '
+            'the full basket’s previous closing value, in percentage points. Portfolio return includes the other '
+            'holdings. A dash means no joint decline or an unavailable correlation. Pair weights overlap. '
+            'Short windows cannot establish a common cause.</small></details>')
+
+
 def _trend_table(window):
     """Only called after the 21-session paths reconcile with the displayed positions and totals."""
     dates = window["dates"]
@@ -238,6 +282,7 @@ def _trend_table(window):
         if not first_parts or not last_parts:
             html += " A dash in a contribution row means one period had no measurable variation."
         html += "</small>"
+    html += _pair_trends(window["holding_paths"], values)
     if declines := _drawdown_rows(earlier, recent):
         html += '<details><summary>Which holdings drove each drawdown?</summary>'
         html += view._table("Contributions to each drawdown",

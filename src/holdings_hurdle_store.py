@@ -17,6 +17,7 @@ from src.sec_research_review import _ticker
 
 _FILE = "local.earnings-hurdles.json"
 _SCHEMA = "earnings-hurdles-v1"
+_WITH_OPERATING = "earnings-hurdles-v2"
 _BAD = "Cannot verify private valuation assumptions"
 
 
@@ -53,6 +54,10 @@ class Hurdle:
     def inputs(self):
         return self.years, self.rate, self.low, self.high
 
+    @property
+    def operating(self):
+        return None
+
     def matches(self, snapshot):
         return (self.identity == (snapshot["ticker"], snapshot["sec_cik"])
                 and snapshot["profile_key"] == "local"
@@ -61,8 +66,34 @@ class Hurdle:
                 <= _utc_timestamp(self.saved_at))
 
 
+@dataclass(frozen=True)
+class OperatingHurdle(Hurdle):
+    revenue_m: float
+    margin_pct: float
+    shares_m: float
+
+    def __post_init__(self):
+        super().__post_init__()
+        _numbers(*self.operating)
+        if self.revenue_m <= 0 or self.shares_m <= 0:
+            raise ValueError(_BAD)
+
+    @property
+    def operating(self):
+        return self.revenue_m, self.margin_pct, self.shares_m
+
+
+def _schema(rows):
+    return _WITH_OPERATING if any(r.operating is not None for r in rows) else _SCHEMA
+
+
+def _record(**fields):
+    kind = OperatingHurdle if "revenue_m" in fields else Hurdle
+    return kind(**fields)
+
+
 def _read(fd):
-    return read_history(fd, _FILE, _SCHEMA, Hurdle, _now())
+    return read_history(fd, _FILE, _schema, _record, _now())
 
 
 def saved_hurdles(root):
@@ -75,8 +106,9 @@ def saved_hurdles(root):
         return _read(fd)
 
 
-def save_hurdle(root, profile_revision, monitor_revision, revision, key, snapshot, inputs):
-    if not positions_enabled("local"):
+def save_hurdle(root, profile_revision, monitor_revision, revision, key, snapshot, inputs, *, operating=None):
+    if (not positions_enabled("local") or not isinstance(inputs, tuple) or len(inputs) != 4
+            or (operating is not None and (not isinstance(operating, tuple) or len(operating) != 3))):
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
         if fd is None:
@@ -89,12 +121,14 @@ def save_hurdle(root, profile_revision, monitor_revision, revision, key, snapsho
             raise ValueError(_BAD)
         current = list_research_contexts(profile_key="local", ticker=key[0], sec_cik=key[1], project_root=root, limit=1)
         now = _now()
-        record = Hurdle(*key, snapshot["snapshot_id"], snapshot["snapshot_sha256"], *inputs, now.isoformat())
+        fields = (*key, snapshot["snapshot_id"], snapshot["snapshot_sha256"], *inputs, now.isoformat())
+        record = Hurdle(*fields) if operating is None else OperatingHurdle(*fields, *operating)
         if (not current or not record.matches(current[0]) or (rows and _utc_timestamp(rows[-1].saved_at) >= now)
-                or any(r.identity == key and r.snapshot_sha256 == record.snapshot_sha256 and r.inputs == inputs
-                       for r in rows)):
+                or any(r.identity == key and r.snapshot_sha256 == record.snapshot_sha256
+                       and r.inputs == inputs and r.operating == operating for r in rows)):
             raise ValueError(_BAD)
-        publish_history(fd, _FILE, _SCHEMA, (*rows, record))
+        updated = (*rows, record)
+        publish_history(fd, _FILE, _schema(updated), updated)
         if _read(fd)[0] != (*rows, record):
             raise ValueError(_BAD)
         return record

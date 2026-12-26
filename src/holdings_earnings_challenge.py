@@ -1,11 +1,11 @@
 """Test personal estimate differences against a second, independently dated comparison."""
-from decimal import localcontext
+from decimal import Decimal, localcontext
 from hashlib import sha256
 
 from src import holdings_review as view
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holdings_estimate_outcomes import _previous_lesson
-from src.holdings_expectations import _INCOME, prior_year_estimate_basis
+from src.holdings_expectations import _INCOME, _direct_quarter, _income_effects, prior_year_estimate_basis
 from src.holdings_scenarios import scenario_rate
 
 
@@ -38,6 +38,80 @@ def _margin_test(income, sales, previous):
                 f"Reported margin was {reported:,.2f}% · Change needed {scenario_rate(difference, unit=' pp')}.")
 
 
+def _operating_change(issuer, comparison, prior, income, sales, snapshot, inventory, now):
+    """Reconcile two reported years, independent of the personal estimate gap."""
+    profit, old_income = income
+    revenue, old_sales = sales
+    old_op = prior.facts.get("operating_income")
+    if (not old_op or old_op.definition != ("us-gaap", "OperatingIncomeLoss")
+            or min(old_sales, revenue.reported) <= 0 or comparison.gap or len(comparison.figures) != 2):
+        return None
+    current, _ = _direct_quarter(issuer, snapshot, inventory, now, comparison.end)
+    if (not current or current.period.source_url != comparison.source_url
+            or current.accepted_at != comparison.accepted_at
+            or any(not current.matches(f.entry) or current.figures[f.basis] != f.reported
+                   for f in comparison.figures)):
+        return None
+    new_op = current.period.facts.get("operating_income")
+    if not new_op or new_op.definition != old_op.definition:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 60
+        before, after = Decimal(str(old_op.value)), Decimal(str(new_op.value))
+        prior_margin, margin = 100 * before / old_sales, 100 * after / revenue.reported
+        sales_effect, margin_effect = _income_effects(old_sales, before, revenue.reported, after)
+        operating, total = after - before, profit.reported - old_income
+        remaining = total - operating
+        detail = (f"Operating margin · {view.pct(prior_margin, signed=False)} to {view.pct(margin, signed=False)} "
+                  f"({view.pct(margin - prior_margin, unit=' pp')})\n"
+                  f"Revenue at prior operating margin {view.exact_usd(sales_effect, signed=True)} · "
+                  f"Operating margin effect {view.exact_usd(margin_effect, signed=True)}\n"
+                  f"Operating profit change {view.exact_usd(operating, signed=True)} · "
+                  f"Remaining change {view.exact_usd(remaining, signed=True)} · "
+                  f"{profit.label} change {view.exact_usd(total, signed=True)}")
+    if operating * total <= 0 and operating:
+        question = "Which items offset the operating change? Check taxes, interest and other lines in both filings."
+    elif abs(remaining) > abs(operating):
+        question = "Most of the change lies outside operating profit. Which other items changed, and could they recur?"
+    elif abs(margin_effect) > abs(sales_effect):
+        question = "Which costs or shifts in sales mix could explain the change in operating margin?"
+    elif revenue.reported == old_sales:
+        question = "Did changes in price, volume or mix offset each other at unchanged revenue?"
+    else:
+        question = "How much of the revenue change came from price, volume or mix?"
+    return detail, question
+
+
+def _lesson_comparison(old, current):
+    """Keep point errors comparable when only one forecast included a range."""
+    headers = ("Quarter end", "Estimate", "Reported", "Gap", "Absolute gap")
+    figures = (old, current)
+    rows = [(figure.entry.end, view.exact_usd(figure.target), view.exact_usd(figure.reported),
+             view.exact_usd(figure.difference, signed=True), view.exact_usd(abs(figure.difference)))
+            for figure in figures]
+    if not any(figure.entry.low_usd for figure in figures):
+        return headers, rows, ""
+    headers += ("Locked range", "Width", "Gap outside range")
+    comparisons = []
+    for index, figure in enumerate(figures):
+        entry = figure.entry
+        if not entry.low_usd:
+            rows[index] += ("—", "—", "—")
+            continue
+        low, high = Decimal(entry.low_usd), Decimal(entry.high_usd)
+        distance = entry.range_distance(figure.reported)
+        comparisons.append((high - low, distance))
+        rows[index] += (f"{view.exact_usd(low)} to {view.exact_usd(high)}", view.exact_usd(high - low),
+                        view.exact_usd(distance, signed=True) if distance else "Inside")
+    note = ""
+    if len(comparisons) == 2:
+        (old_width, old_miss), (width, miss) = comparisons
+        if old_miss and not miss and width > old_width:
+            note = ("The later result fell inside a wider range. Compare the absolute gaps to see whether "
+                    "the point estimate also got closer.")
+    return headers, rows, note
+
+
 def _recall(st, issuer, comparison, entries, snapshot, inventory, now, root):
     for current in comparison.figures:
         entry = current.entry
@@ -55,11 +129,10 @@ def _recall(st, issuer, comparison, entries, snapshot, inventory, now, root):
         st.text(f"Lesson recorded {row.reviewed_at[:10]} · {row.learning}", width="stretch")
         if entry.reason:
             st.text(f"Assumption locked {entry.saved_at[:10]} · {entry.reason}", width="stretch")
-        rows = [(figure.entry.end, view.exact_usd(figure.target), view.exact_usd(figure.reported),
-                 view.exact_usd(figure.difference, signed=True), view.exact_usd(abs(figure.difference)))
-                for figure in (old, current)]
-        st.html(view._wrap(view._table("Forecast gaps before and after a lesson",
-                                       ("Quarter end", "Estimate", "Reported", "Gap", "Absolute gap"), rows)))
+        headers, rows, note = _lesson_comparison(old, current)
+        st.html(view._wrap(view._table("Forecast gaps before and after a lesson", headers, rows)))
+        if note:
+            st.caption(note)
         st.link_button(f"Lesson source · {entry.ticker} · {current.label} · 10-Q ended {old.entry.end}", url,
                        key="hp-lesson-source-" + row.outcome_id)
         if old.difference > 0 and current.difference > 0:
@@ -90,29 +163,40 @@ def render_challenge(st, issuer, comparison, snapshot, inventory, now, *, entrie
         verified[figure.basis] = (figure, previous)
         rows.append((figure.label, view.exact_usd(previous), view.exact_usd(figure.target),
                      view.exact_usd(figure.reported), view.exact_usd(figure.difference, signed=True),
-                     view.exact_usd(figure.reported - previous, signed=True), _interpretation(figure, previous)))
+                     view.exact_usd(figure.reported - previous, signed=True),
+                     view.exact_usd(figure.error_saved(previous), signed=True), _interpretation(figure, previous)))
     if not rows:
         return
     st.markdown(f"**{issuer.ticker} · Did the business and my estimate tell the same story?**")
     st.caption("Reported figures come from two direct quarters. The estimate is your assumption. "
-               "Both differences use the current reported amount as the starting point.")
-    headers = ("Figure", "Prior year", "My estimate", "Reported", "vs estimate", "vs prior year", "Interpretation")
+               "Both differences use the current reported amount as the starting point. Positive error saved "
+               "means your estimate was closer than repeating last year’s figure.")
+    headers = ("Figure", "Prior year", "My estimate", "Reported", "vs estimate", "vs prior year",
+               "Absolute error saved", "Interpretation")
     st.html(view._wrap(view._table("Estimate and prior-year comparisons", headers, rows)))
     with st.container(horizontal=True):
         st.link_button(f"Earlier 10-Q · {prior.start} to {prior.end}", prior.source_url, key=control + "-prior")
         st.link_button(f"Current 10-Q · {comparison.end}", comparison.source_url, key=control + "-current")
     income = next((pair for basis, pair in verified.items() if basis in _INCOME), None)
     sales = next((pair for basis, pair in verified.items() if basis not in _INCOME), None)
+    explanation = None
     if income and sales:
         if detail := _margin_test(income[0], sales[0], income[1]):
             st.text("Fixed revenue test · " + detail, width="stretch")
+        explanation = _operating_change(issuer, comparison, prior, income, sales, snapshot, inventory, now)
+        if explanation:
+            st.text("Year over year · " + explanation[0], width="stretch")
+            st.caption("Revenue and margin effects add to the operating change. The remainder is the change "
+                       "in reported income less the operating change. Its components need separate review.")
     for figure, _ in verified.values():
         entry = figure.entry
         if entry.alternative:
             locked = _utc_timestamp(entry.saved_at)
             st.text(f"My competing explanation · {figure.label} · Locked {locked:%Y-%m-%d %H:%M UTC}\n"
                     f"{entry.alternative}", width="stretch")
-    if income and sales and (income[0].reported - income[1]) * (sales[0].reported - sales[1]) < 0:
+    if explanation:
+        question = explanation[1]
+    elif income and sales and (income[0].reported - income[1]) * (sales[0].reported - sales[1]) < 0:
         question = ("Revenue and income moved in opposite directions year over year. "
                     "Did operating margin move with income, or did items below operating income explain the difference?")
     elif income:

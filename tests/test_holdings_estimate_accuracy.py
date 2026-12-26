@@ -67,6 +67,70 @@ def test_definition_and_timing_stay_separate_and_unmatched_periods_stay_in_cover
         assert not _summary(_open(tmp_path, NOW.date(), snapshots, (other,)))
 
 
+def test_forecast_comparison_uses_only_paired_errors_and_a_public_prior_at_lock(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from test_holdings_earnings_review import _prior_year
+
+    def view():
+        from pathlib import Path
+        import streamlit as st
+        from src.holdings_expectations import render_expectations
+        state = st.session_state
+        state["hp-expectations"] = True
+        render_expectations(st, (state.issuer,), state.snapshots, today=state.today, profile_key="local",
+                            inventories=state.checks, incomplete=state.incomplete, project_root=Path(state.root))
+
+    def amend(facts, filings):
+        _prior_year(facts, filings)
+        filings.append(_filing("2024-09-30", "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    sale = replace(ENTRY, basis="Revenues", usd="164", saved_at="2025-08-02T16:00:00Z")
+    _seed(tmp_path, monkeypatch, [FIRST, SECOND, ENTRY, FUTURE, sale])
+    original = _path(tmp_path).read_bytes()
+    context = _context(_prior_year)
+    app = AppTest.from_function(view, default_timeout=15)
+    for k, v in dict(root=str(tmp_path), today=NOW.date(), issuer=FICT, snapshots={KEY: _snapshot(context)},
+                     checks={KEY: context["filing_inventory"]}, incomplete=set()).items():
+        app.session_state[k] = v
+    app.run()
+    assert not app.exception
+    title = "My estimates versus last year"
+    assert not _summary(app, title)
+    app.checkbox(key="hp-estimate-baseline").check().run()
+    assert not app.exception
+    rows = _summary(app, title)
+    assert ["FICT", "Net income", "Before", "1 of 3", "$3.00", "$4.00", "+$1.00", "1 / 0 / 0"] in rows
+    assert ["FICT", "Revenue", "During", "1 of 1", "$34.00", "$30.00", "−$4.00", "0 / 0 / 1"] in rows
+    assert any("000000123424000003/report.htm" in b.proto.url for b in app.get("link_button"))
+    assert any("000000123425000003/report.htm" in b.proto.url for b in app.get("link_button"))
+    app.session_state["checks"] = {KEY: _context(amend)["filing_inventory"]}
+    app.run()
+    assert not app.exception and all(r[3].startswith("0 of ") and r[4:] == ["—"] * 4 for r in _summary(app, title))
+    assert len(_summary(app)) == 2
+    app.session_state["incomplete"] = {KEY}
+    app.session_state["checks"] = {KEY: context["filing_inventory"]}
+    app.run()
+    assert not app.exception and all(r[3].startswith("0 of ") for r in _summary(app, title))
+    assert _path(tmp_path).read_bytes() == original
+
+
+def test_prior_year_baseline_needs_a_filing_before_the_lock_even_for_a_tie_or_loss():
+    from decimal import Decimal
+    from test_holdings_earnings_review import _prior_year
+
+    context = _context(_prior_year)
+    packet = context["filing_inventory"]
+    def reference(entry):
+        return review.prior_year_estimate_basis(FICT, [entry], _snapshot(context), packet, NOW)
+
+    source = reference(ENTRY)
+    assert source and source.figures[ENTRY.basis] == 17
+    assert reference(replace(ENTRY, saved_at=source.accepted_at.isoformat())) is None
+    assert reference(replace(ENTRY, basis="ProfitLoss")) is None
+    assert review.MatchedEstimate(FIRST, Decimal("-10")).error_saved(Decimal("-14")) == 0
+    assert review.MatchedEstimate(FIRST, Decimal("-10")).error_saved(Decimal("0")) == 6
+
+
 def test_range_history_measures_misses_beyond_bounds_and_keeps_ineligible_quarters_visible(tmp_path, monkeypatch):
     def amend(facts, filings):
         filings.append(_filing(ENTRY.end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))

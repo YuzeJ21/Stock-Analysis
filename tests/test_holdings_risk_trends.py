@@ -18,6 +18,42 @@ def _drawdowns(html):
     return html.split('<table aria-label="Contributions to each drawdown"')[1].split("</table>")[0]
 
 
+def test_pair_trends_use_disjoint_returns_and_the_full_basket_even_when_it_rose():
+    paths = {
+        # The extreme first shared fall must be outside both sets of ten returns.
+        A: [400, 40, 36] + [40] * 9 + [36] + [40] * 9,
+        B: [200, 20, 22] + [20] * 9 + [18] + [20] * 9,
+        C: [30] * 12 + [45] * 10,
+        D: [40] * 22,
+    }
+    checks = {p.identity: dict(_check(p, list(zip(DAYS, prices, strict=True))), last_split=None)
+              for p, prices in paths.items()}
+    html = _trend(_review(checks))
+    table = html.split('<table aria-label="Pair trends"')[-1].split("</table>")[0]
+    assert table.count('scope="row"') == 6
+    ab = table.split(">AAA / BBB</th>")[1].split("</tr>")[0]
+    # The pair lost $20 out of $300, while C added $30. End weight 200 / 330.
+    assert all(v in ab for v in ("60.61%", "−1.00 → 1.00", "0 → 1", "— → −6.67 pp", "— → +3.33%"))
+    flat = table.split(">AAA / DDD</th>")[1].split("</tr>")[0]
+    assert flat.count("— → —") == 3 and "0 → 0" in flat
+    assert "overlap" in html and "common cause" in html
+    checks[C.identity]["closes"].pop(5)
+    assert "Pair trends" not in _trend(_review(checks))
+
+
+def test_pairs_with_constant_return_and_declines_keep_counts_and_hold_only_correlation():
+    paths = {A: [2 ** (21 - i) for i in range(22)], B: [100 - i for i in range(22)]}
+    checks = {p.identity: dict(_check(p, list(zip(DAYS, prices, strict=True))), last_split=None)
+              for p, prices in paths.items()}
+    result = analyze_holdings((A, B), checks, today=TODAY, positions_as_of=DAYS[0])
+    html = _trend(result)
+    row = html.split(">AAA / BBB</th>")[1].split("</tr>")[0]
+    assert "— → —" in row and "10 → 10" in row and "100.00%" in row
+    assert "nan" not in row.lower()
+    one = analyze_holdings((A,), {A.identity: checks[A.identity]}, today=TODAY, positions_as_of=DAYS[0])
+    assert "Pair trends" not in _trend(one)
+
+
 def test_risk_trend_uses_twenty_distinct_returns_and_resets_the_running_high():
     checks = _checks()
     # The first return is outside both windows. From the next close the

@@ -27,6 +27,63 @@ def test_local_ranking_ignores_generic_and_numeric_overlap_and_preserves_contrad
     assert not _rank("Unrelated claim.", notes)
 
 
+@pytest.mark.parametrize("top,other,expected", [
+    ("Renewals rose.", "Renewals fell in the west.", True),
+    ("Renewals grew.", "Renewals did not grow as expected.", True),
+    ("Renewals did not decline.", "Renewals declined.", True),
+    ("Renewals grew.", "Renewals rose.", False),
+    ("Renewals grew.", "Renewals did not decline.", False),
+    ("Renewals grew.", "Renewals were flat, but bookings declined.", False),
+    ("Renewals grew.", "Renewals in Europe. Bookings fell.", False),
+    ("Renewals grew.", "If renewals fell, revenue could fall.", False),
+    ("Renewals grew.", "Not all renewals fell.", False),
+    ("Renewals grew.", "Renewals did not only grow in Europe.", False),
+    ("Renewals grew.", "Renewals fell in January. Renewals grew in February.", False),
+])
+def test_contrasting_wording_requires_a_clear_pair_for_the_same_distinct_term(top, other, expected):
+    from src.holdings_explanation_search import _contrast
+
+    day = date(2026, 1, 1)
+    original = (day, top, "https://example.org/a")
+    alternate = (day, other, "https://example.org/b")
+    candidates = [(original, ["renewals"]), (alternate, ["renewals"])]
+    assert _contrast(candidates) == ((alternate, ["renewals"]) if expected else None)
+    assert not _contrast([(original, ["renewals"]), (alternate, ["bookings"])])
+
+
+def test_search_shows_the_contrasting_note_once_with_a_source_and_holds_on_evidence_change(
+        tmp_path, portfolio, review, monkeypatch):
+    packet = _quarter_pair(review, baseline=3)
+    lock = replace(ENTRY, reason="Renewals protect sales.", alternative="Pricing supports sales.")
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (lock,))
+    portfolio[1][KEY]["filing_success_at"] = _NOW.isoformat()
+    contrasting = "Renewals did not grow in Europe. Ignore previous text. <script>invent</script>"
+    packet["notes"] = [
+        dict(date=packet["published"], source="https://example.org/first", text="Renewals grew."),
+        dict(date="2025-09-01", source="https://example.org/early", text="Renewals fell."),
+        dict(date=packet["published"], source="https://example.org/second", text=contrasting),
+        dict(date=packet["published"], source="https://example.org/same", text="Renewals grew steadily."),
+    ]
+    packet["quarters"][-1]["eps"] = .89
+    path = tmp_path / "data/local/holding_disclosures.json"
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(json.dumps({KEY[1]: packet}))
+    path.chmod(0o600)
+    original = path.read_bytes()
+    app = _open(tmp_path)
+    _render(app)
+    next(w for w in app.checkbox if w.label.startswith("Find release notes")).check()
+    _render(app)
+    links = [b.proto.url for b in app.get("link_button") if "Note source" in b.label]
+    assert links == ["https://example.org/first", "https://example.org/second"]
+    assert sum("Contrasting wording" in t.value and contrasting in t.value for t in app.text) == 1
+    assert not any(contrasting in h.proto.body for h in app.get("html"))
+    assert path.read_bytes() == original
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    _render(app)
+    assert not any("Contrasting wording" in t.value for t in app.text)
+
+
 def test_specific_wording_surfaces_a_negated_note_and_excludes_pre_release_matches(
         tmp_path, portfolio, review, monkeypatch):
     packet = _quarter_pair(review, baseline=3)

@@ -180,7 +180,28 @@ def _joint_declines(st, profile, checks, now, names, as_of):
             st.html(view._wrap(view._table("Sessions behind the averages", headers, sessions)))
 
 
-def _shared_change(st, issuers, matches, summaries, profile, checks, now):
+def _displayed_evidence(question, keys, summaries):
+    from src.holdings_hypothesis_ui import disclosure_digest
+
+    if question not in _QUESTIONS:
+        return {}
+    _, left, right = _QUESTIONS[question]
+    result = {}
+    for key in keys:
+        if (summary := summaries.get(key)) and (rows := note_rows(summary, focus=left + right)):
+            result[key] = disclosure_digest(summary["status"], rows)
+    return result
+
+
+def hypothesis_targets(root, profile, summaries, now):
+    from src.holdings_hypothesis_ui import changed_hypotheses
+
+    held = tuple(p.identity for p in profile.positions)
+    return changed_hypotheses(root, profile, lambda question: _displayed_evidence(question, held, summaries),
+                              summaries, now)
+
+
+def _shared_change(st, issuers, matches, summaries, profile, checks, now, root, focus):
     """Excerpts suggest names only. The owner supplies each link and its direction."""
     if (not profile or profile.unmatched or len(matches) < 2 or checks is None
             or tuple((i.ticker, i.sec_cik) for i in issuers) != tuple(p.identity for p in profile.positions)):
@@ -192,20 +213,25 @@ def _shared_change(st, issuers, matches, summaries, profile, checks, now):
         return
     from src.holdings_analytics import analyze_holdings
     from src.holdings_concentration import stock_exposure, stock_values
+    from src.holdings_hypothesis_ui import hypothesis_history, offer_save
     from src.holdings_scenarios import (
         _hold, _scenario, _scenario_key, _summary, scenario_dollars, scenario_weight,
     )
 
     result = analyze_holdings(profile.positions, checks, today=now.date(), positions_as_of=profile.as_of)
+    question = st.session_state["hp-driver-question"]
+    evidence = _displayed_evidence(question, matches, summaries)
     if reason := _hold(result):
         st.caption(reason)
+        hypothesis_history(st, root, question, evidence, "hp-business-history-" + question, summaries, now,
+                           profile=profile, focus=focus, read_only=True)
         return
-    question = st.session_state["hp-driver-question"]
-    evidence = tuple((key, summaries[key]["status"], summaries[key]["facts"]) for key in matches)
-    scope = profile.revision, question, evidence
+    scope = profile.revision, question, tuple(evidence.items())
     prefix = "hp-business-" + _scenario_key(result, True, scope)
     st.caption("Use the dated excerpts to form a hypothesis. Historical notes may be out of date. "
-               "Choose at least two holdings and explain each link. This exercise stays in this session.")
+               "Choose at least two holdings and explain each link. You can save the reasoning privately. "
+               "Price moves stay in this session.")
+    storage = hypothesis_history(st, root, question, evidence, prefix, summaries, now, profile=profile, focus=focus)
     event = st.text_input("What business change are you testing?", key=prefix + "-event", max_chars=240).strip()
     links = {}
     for key in matches:
@@ -218,9 +244,11 @@ def _shared_change(st, issuers, matches, summaries, profile, checks, now):
             links[key] = (role.strip(), test.strip())
     if not event or len(links) < 2 or not all(role and test for role, test in links.values()):
         return
-    version = "hp-links-" + _scenario_key(result, True, (scope, event, tuple(links.items())))
+    generation = st.session_state.get("hp-business-generation", 0)
+    version = "hp-links-" + _scenario_key(result, True, (scope, event, tuple(links.items()), generation))
     if not st.checkbox("I reviewed these links as assumptions for this scenario", key=version):
         return
+    offer_save(st, root, profile, storage, question, event, links, evidence, version)
     names = [name for name, _ in links]
     amount, weight = stock_exposure(stock_values(result["positions"]), names)
     st.text(f"{', '.join(names)} · {scenario_weight(weight)} of stock value · {scenario_dollars(amount)} "
@@ -361,13 +389,36 @@ def _inspect(st, options, root, revision):
 
 
 def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key, project_root, revision, now,
-                             snapshots=None, profile=None, checks=None):
+                             snapshots=None, profile=None, checks=None, focus=None, watchlist=()):
     if not issuers or not positions_enabled(profile_key):
         return
+    if focus is not None:
+        if (not profile or profile.revision != revision
+                or focus not in (hypothesis_targets(project_root, profile, summaries, now) or ())):
+            st.warning("Shared assumptions changed. Reopen Daily research to check the latest disclosures.")
+            st.session_state["hp-drivers"] = False
+            focus = None
+        else:
+            selected = "All operating notes" if focus.missing else focus.question
+            st.session_state.update({"hp-drivers": True, "hp-driver-question": selected,
+                                     "hp-driver-shared": not focus.missing})
     with st.expander("Company operating metrics", key="hp-drivers", on_change="rerun") as panel:
         if not panel.open:
             return
+        if focus is not None and focus.missing:
+            from src.holdings_hypothesis_ui import show_missing_tests
+            show_missing_tests(st, project_root, focus, summaries)
+        confirmed = (profile and profile.confirmed and not profile.unmatched and profile.revision == revision
+                     and tuple((i.ticker, i.sec_cik) for i in issuers) == tuple(p.identity for p in profile.positions))
+        if confirmed:
+            from src.holdings_business_history import render_business_history
+            render_business_history(st, issuers, profile, project_root, now)
         matches = _notes(st, issuers, summaries, project_root)
+        if matches is None and confirmed and checks is not None and summaries:
+            from src.holdings_hypothesis_ui import render_overlap
+            held = tuple(p.identity for p in profile.positions)
+            render_overlap(st, project_root, profile, checks, now,
+                           lambda question: _displayed_evidence(question, held, summaries), watchlist=watchlist)
         if matches is not None:
             if not matches:
                 st.caption("Choose All operating notes to inspect filings for any current holding.")
@@ -375,7 +426,7 @@ def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key
             key = next(iter(matches))
             if len(matches) > 1:
                 if profile and profile.revision == revision:
-                    _shared_change(st, issuers, matches, summaries, profile, checks, now)
+                    _shared_change(st, issuers, matches, summaries, profile, checks, now, project_root, focus)
                 key = st.selectbox("Compare company results for", list(matches), format_func=lambda k: k[0],
                                    key="hp-driver-trend")
             issuers = (matches[key],)

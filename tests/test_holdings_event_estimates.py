@@ -35,8 +35,11 @@ def test_preview_only_uses_this_issuer_and_period_and_opens_the_exact_locked_ent
             bounds = dict(low_usd="142", high_usd="160") if amount == "156" else {}
             estimates._save(tmp_path, keys, estimates.expectations(tmp_path)[1], key, start, end, basis, amount, **bounds)
     original = events.announcements(tmp_path), estimates.expectations(tmp_path)
-    no_data = _preview(_open(tmp_path))
+    unverified = _open(tmp_path)
+    no_data = _preview(unverified)
     assert "156" in no_data and "+20.00%" not in no_data
+    assert any("My implied margin · 0.00%" in t.value for t in unverified.text)
+    assert not any("At last year’s margin" in t.value for t in unverified.text)
     save_research_context(_context(), profile_key="local", ticker=KEY[0], sec_cik=KEY[1], project_root=tmp_path)
     app = _open(tmp_path)
     preview = _preview(app)
@@ -45,6 +48,9 @@ def test_preview_only_uses_this_issuer_and_period_and_opens_the_exact_locked_ent
     assert preview.count("My range · USD 142 to 160") == 1 and "Within my range" not in preview
     assert "-13" in preview and "-100.00%" in preview
     assert "99137" not in preview and "88443" not in preview
+    comparison = next(t.value for t in app.text if "My implied margin" in t.value)
+    assert all(s in comparison for s in ("Net income", "0.00%", "Prior year 10.00%", "−10.00 pp",
+                                         "At last year’s margin", "+$2.60", "Margin effect −$15.60", "−$13.00"))
     assert any("2025-09-30" in link.proto.label and "000000123425000003/report.htm" in link.proto.url
                for link in app.get("link_button"))
     app.button(key="hp-event-estimates-" + KEY[1]).click().run()
@@ -53,6 +59,35 @@ def test_preview_only_uses_this_issuer_and_period_and_opens_the_exact_locked_ent
     assert "Revenue · USD 156" in text and "Net income · USD 0" in text
     assert "99137" not in text and "88443" not in text
     assert original == (events.announcements(tmp_path), estimates.expectations(tmp_path))
+
+
+def test_upcoming_revenue_test_uses_only_guidance_recorded_before_the_lock(tmp_path, sheet, monkeypatch):
+    from datetime import timedelta
+    from src import holdings_guidance as guidance
+
+    ids = tuple(p.identity for p in sheet.positions)
+    events._save(tmp_path, sheet.revision, None, KEY, replace(_event(), period=TARGET.end))
+    with monkeypatch.context() as clock:
+        clock.setattr(estimates, "_now", lambda: LOCKED)
+        estimates._save(tmp_path, ids, None, KEY, TARGET.start, TARGET.end, TARGET.basis, TARGET.usd)
+    original = guidance.Guidance(*KEY, TARGET.start, TARGET.end, TARGET.basis, "2026-06-01", "140", "150", False,
+                                 "Revenue guidance.", "https://example.org/original",
+                                 (LOCKED - timedelta(seconds=5)).isoformat())
+    rows = [original, replace(original, published="2026-06-02", high="166", saved_at=LOCKED.isoformat(),
+                              source="https://example.org/revision")]
+    monkeypatch.setattr(guidance, "saved_guidance", lambda root: (rows, None))
+    app = _open(tmp_path)
+    assert _preview(app)
+    threshold = next(t.value for t in app.text if "Equal absolute error" in t.value)
+    assert "$153.00" in threshold and "above" in threshold and "My absolute error" not in threshold
+    assert [b.proto.url for b in app.get("link_button") if "Guidance at lock" in b.label] == [original.source]
+    for override in (dict(start="2026-07-02"), dict(sec_cik=OTHER.sec_cik), dict(basis="SalesRevenueNet"),
+                     dict(saved_at=LOCKED.isoformat()), dict(withdrawn=True, low="", high="")):
+        rows[:] = [replace(original, **override)]
+        app.run()
+        assert not app.exception and _preview(app)
+        assert not any("Equal absolute error" in t.value for t in app.text)
+        assert not any("Guidance at lock" in b.label for b in app.get("link_button"))
 
 
 def test_earlier_estimates_do_not_follow_a_changed_period_or_issuer(tmp_path, sheet, monkeypatch):
@@ -78,10 +113,28 @@ def test_mixed_estimate_bases_and_changed_dates_do_not_share_an_unverified_compa
     app = _open(tmp_path)
     preview = _preview(app)
     assert "+20.00%" in preview and "Profit or loss" in preview and "-200.00%" not in preview
+    assumption = next(t.value for t in app.text if "My implied margin" in t.value)
+    assert "−8.33%" in assumption and "Prior year" not in assumption and "Margin effect" not in assumption
     entries[1] = replace(income, start="2026-07-02")
     app.run()
     assert not app.exception and not _preview(app)
+    assert not any("My implied margin" in t.value for t in app.text)
     assert any("conflicting start dates" in c.value for c in app.caption)
+
+
+def test_expected_margin_requires_one_positive_revenue_and_reconciles_losses_without_inferring_a_cause():
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    sales = replace(TARGET, usd="120")
+    income = replace(TARGET, basis="NetIncomeLoss", usd="-6")
+    prior = SimpleNamespace(figures={"Revenues": Decimal(90), "NetIncomeLoss": Decimal(-10)})
+    text = estimates._expected_margin([income, sales], prior)
+    assert all(s in text for s in ("−5.00%", "−11.11%", "+6.11 pp", "+$4.00", "−$3.33", "+$7.33"))
+    for pair in ([sales], [income, income], [income, replace(sales, usd="0")], [sales, sales]):
+        assert not estimates._expected_margin(pair, prior)
+    prior.figures["Revenues"] = Decimal(0)
+    assert "Prior year" not in estimates._expected_margin([sales, income], prior)
 
 
 @pytest.mark.parametrize("problem", ["issuer", "wrong year", "later acceptance", "amended", "two periods",

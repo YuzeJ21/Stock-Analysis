@@ -228,6 +228,8 @@ Start with a manual competing explanation and a next-quarter test. Let the owner
 
 #### Company questions to try
 
+Financials now preserves quarterly measures with the owner's definition, timing, unit, exact source wording and correction history. Changes require compatible fiscal intervals and an unchanged definition. Look at the original wording before attributing a change to business performance.
+
 Use optional templates by business model. The examples are proposed tests, independent of the current portfolio. A keyword can find a passage but cannot establish a metric.
 
 | Business | Primary question | Countermeasure or alternative explanation |
@@ -243,7 +245,11 @@ For a profitable issuer, solve required terminal diluted EPS as dated close × (
 
 Measure EPS growth from the verified annual base across the corresponding fiscal periods. Do not annualize one quarter. Hold the calculation for incompatible shares, splits, stale closes, losses or ambiguous filings. When a cash-flow model is more appropriate, use the existing enterprise-value scenario with explicit assumptions. Never treat a share price as enterprise value. Add revenue, margin and diluted share paths only once they reconcile with the per-share case.
 
-For a shared question such as slowing infrastructure spending, connect a buyer's capital expense and a supplier's revenue separately. Show supporting and contradictory passages for each. Measure position overlap once per holding, with an as-of date. Apply user-entered shocks through the existing scenario model only on request. Keep realized co-movement, economic dependence and hypothetical loss distinct.
+**Annual sales since saving** keeps the original dollar goal visible across adjacent 10-Ks. It separates growth still required to reach that goal from the change implied by the latest close and time left. The later filing must repeat the original sales and operating income under matching definitions. Conflicting income holds only the operating margin comparison. Conflicting sales hold both comparisons. The saved plan remains available. A diluted share comparison still needs direct, compatible share counts.
+
+**Shared assumptions** can be saved with a separate role and disproof test for each linked issuer. Daily research distinguishes changed excerpts, missing matches and later notes that share wording with a test. The owner can inspect every match and record an interpretation even with price gaps. This clears only that issuer's wording prompt for the reviewed passages and hypothesis version. Changed passages, sources or release details reopen it. Only a fresh review enables current exposure and new price moves. The overlap view counts each holding once across selected assumptions.
+
+**Forecast feedback** compares estimates outside guidance with the nearest boundary on record at lock. Review the absolute error by direction and timing across up to four comparable quarters. The results table separates confirmed assessments from open questions and holds previously assessed figures when the underlying result changes.
 
 #### AI contract and evaluation
 
@@ -252,7 +258,9 @@ For a shared question such as slowing infrastructure spending, connect a buyer's
 3. Compare manual review, a fixed question and the model draft on the same withheld fictional cases. Include contradictory facts, changed definitions, stale evidence, prior-period revisions, malicious instructions in a note and no evidence. Require zero invented figures or citations, zero future facts in earlier views, zero unauthorized writes and correct abstention on every blocked case. Review whether citations actually support each claim.
 4. Track the fraction of eligible closed questions with an original assumption, matched outcome and owner decision. Display unanswered and ineligible counts. Aim for a median under two active minutes for routine triage and under five for a matched earnings review. Measure edits and whether an accepted lesson changes the next test. Retain AI only if the owner finds more useful challenges or completes equivalent reviews faster without reducing accuracy. These are prospective targets.
 
-**Defer** broader screening, a generic chat panel, live news feeds, consensus integration and hosted operation. Revisit discovery once the owner can compare a candidate against the same assumptions already shared by current holdings. Automated rankings and trade recommendations remain out of scope under the [main roadmap](../../ROADMAP.md).
+**Watchlist comparisons** in Financials let the owner inspect one unheld company's thesis beside a saved, still-matching portfolio assumption and its disproof tests. Check the wording separately from 21 sessions of price co-movement. A candidate never enters position totals. The next discovery question is whether a change in the business weakens or strengthens the original candidate thesis.
+
+**Defer** broader screening, a generic chat panel, live news feeds, consensus integration and hosted operation. Automated rankings and trade recommendations remain out of scope under the [main roadmap](../../ROADMAP.md).
 
 ### Existing portfolio comparisons
 

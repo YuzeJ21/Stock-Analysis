@@ -5,7 +5,7 @@ from hashlib import sha256
 from src.company_research_notes import CompanyNotesScope, load_company_notes, notes_paths
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holding_disclosures import original_period_filing
-from src.holdings_expectations import MatchedEstimate, _direct_quarter, _read, _theses
+from src.holdings_expectations import MatchedEstimate, _direct_quarter, _read, _theses, _thesis_index
 from src.holdings_fundamentals import _inventory
 from src.holdings_profile import _profile, positions_enabled
 from src.personal_refresh_store import monitor_cache_revision
@@ -40,6 +40,44 @@ def _matches(row, figure, thesis, anchor, cutoff):
             and _parse_timestamp("reviewed_at", row.reviewed_at) <= cutoff)
 
 
+def _same_estimate(row, entry):
+    return (row.outcome_id.startswith("estimate-") and row.observation_start == entry.saved_at
+            and row.source_ref.endswith(f" · {entry.basis} · {entry.end}"))
+
+
+def _existing(outcomes, figure, thesis, anchor, now):
+    """A correction changes the result ID, but cannot make an assessed estimate new again."""
+    record_id = _assessment_id(figure, anchor)
+    candidates = [r for r in outcomes if r.outcome_id == record_id or _same_estimate(r, figure.entry)]
+    if not candidates:
+        return None
+    if len(candidates) != 1 or not _matches(candidates[0], figure, thesis, anchor, now):
+        raise ValueError("Check the previously assessed result in Notes.")
+    return candidates[0]
+
+
+def assessment_state(figure, anchor, root, now, cache):
+    """Classify only figures already matched to the currently checked original filing."""
+    entry = figure.entry
+    if not entry.thesis_ref:
+        return "No thesis link"
+    key = entry.ticker, entry.sec_cik
+    if key not in cache:
+        try:
+            notes = load_company_notes(CompanyNotesScope("local", *key), project_root=root)
+            cache[key] = _thesis_index(notes, key), notes.outcomes
+        except (OSError, ValueError, RecursionError):
+            cache[key] = {}, ()
+    theses, outcomes = cache[key]
+    thesis = theses.get(entry.thesis_ref)
+    if not thesis or _parse_timestamp("recorded_at", thesis.recorded_at) > _utc_timestamp(entry.saved_at):
+        return "Check Notes"
+    try:
+        return "Confirmed" if _existing(outcomes, figure, thesis, anchor, now) else "Open"
+    except ValueError:
+        return "Check Notes"
+
+
 def _previous_lesson(issuer, entries, snapshot, inventory, *, root, cutoff, start, basis, locked_at=None):
     """Determine what was known when estimating, but check filing integrity through today's cutoff."""
     key = issuer.ticker, issuer.sec_cik
@@ -54,9 +92,8 @@ def _previous_lesson(issuer, entries, snapshot, inventory, *, root, cutoff, star
         return None
     notes = load_company_notes(CompanyNotesScope("local", *key), project_root=root)
     for entry in sorted(candidates, key=lambda e: e.end, reverse=True):
-        rows = [r for r in notes.outcomes if r.outcome_id.startswith("estimate-")
-                and (not locked_at or _parse_timestamp("reviewed_at", r.reviewed_at) < locked_at)
-                and r.observation_start == entry.saved_at and r.source_ref.endswith(f" · {basis} · {entry.end}")]
+        rows = [r for r in notes.outcomes if _same_estimate(r, entry)
+                and (not locked_at or _parse_timestamp("reviewed_at", r.reviewed_at) < locked_at)]
         if not rows:
             continue
         checked = _inventory(issuer, inventory, cutoff)
@@ -135,17 +172,14 @@ def render_estimate_outcome(st, figure, thesis, anchor, *, profile, evidence, pr
     try:
         paths = notes_paths(scope, project_root=project_root)
         outcomes = load_company_notes(scope, project_root=project_root).outcomes
+        existing = _existing(outcomes, figure, thesis, anchor, now)
     except (OSError, ValueError, RecursionError):
         st.caption("Check the original thesis and outcomes in Notes before assessing this estimate.")
         return
-    existing = next((row for row in outcomes if row.outcome_id == record_id), None)
     if existing:
-        if _matches(existing, figure, thesis, anchor, now):
-            state = existing.outcome_state.replace("_", " ").capitalize()
-            st.text(f"My assessment · {state} · {existing.reviewed_at[:10]}\n{existing.summary}\n"
-                    f"Next test · {existing.learning}", width="stretch")
-        else:
-            st.caption("Check the original thesis revision in Notes.")
+        state = existing.outcome_state.replace("_", " ").capitalize()
+        st.text(f"My assessment · {state} · {existing.reviewed_at[:10]}\n{existing.summary}\n"
+                f"Next test · {existing.learning}", width="stretch")
         return
 
     stored = st.session_state.get("personal-sec-filings:local")

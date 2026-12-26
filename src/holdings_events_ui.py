@@ -280,9 +280,16 @@ def render_earnings_exposure(st, issuers, result, profile, inventories, *, incom
         render_event_moves(st, profile, dates, checks, benchmarks, summaries, now, filings=filings)
         if entries and dates:
             held = dict(zip(ids, issuers, strict=True))
+            guidance = ()
+            if active:
+                from src.holdings_guidance import saved_guidance
+                try:
+                    guidance, _ = saved_guidance(project_root)
+                except (OSError, ValueError, RecursionError):
+                    st.caption("Guidance at estimate lock unavailable. Check the private history in Financials.")
             recorded = (k for k in ids if k in dates)
             for key in sorted(recorded, key=lambda k: (k not in active, dates[k].report)):
                 render_event_estimates(st, held[key], dates[key].period, entries, snapshots.get(key), checked[key],
-                                       now, upcoming=key in active)
+                                       now, upcoming=key in active, guidance=guidance)
         _editor(st, project_root, profile, dates, revision, checked, today)
     return today, states, active
