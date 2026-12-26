@@ -29,7 +29,7 @@ def _open_detail(state, panel):
     state["hp-" + panel] = True
 
 
-def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now):
+def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now, result_targets):
     if result["historical"] or result.get("history_unverified") or not _private_evidence_available():
         return
     positions = {(r["ticker"], r["sec_cik"]): r for r in result["positions"]}
@@ -140,7 +140,11 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         lines.append("<small>" + view._e("   |   ".join(gaps)) + "</small>")
     lines.append("</section>")
     st.html(view._wrap("".join(lines)))
-    if links:
+    if links or result_targets:
         with st.container(horizontal=True):
+            for key, target in result_targets.items():
+                st.button(f"Review {key[0]} results · {target[0]}", key="hp-daily-results-" + key[1],
+                          help="Open the filed quarter with your original estimates and reasoning.",
+                          on_click=st.session_state.__setitem__, args=("hp-result-focus", (key, target)))
             for panel, name in links.items():
                 st.button(name, key="hp-daily-" + panel, on_click=_open_detail, args=(st.session_state, panel))

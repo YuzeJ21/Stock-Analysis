@@ -29,6 +29,8 @@ from src.verified_workbench_evidence import FilingPeriod, _PERIOD_DAYS, _verifie
 _FILE = "local.holding-expectations.json"
 _SCHEMA = "holding-expectations-v1"
 _WITH_REASONS = "holding-expectations-v2"
+_WITH_RANGES = "holding-expectations-v3"
+_USD = re.compile(r"-?[0-9]{1,16}(?:\.[0-9]{1,2})?")
 _LIMIT = 1024 * 1024
 _BAD = "Cannot verify private expectations"
 _INCOME = {"NetIncomeLoss": "Net income", "ProfitLoss": "Profit or loss including noncontrolling interests"}
@@ -37,6 +39,13 @@ _BASES = {**_INCOME, "Revenues": "Revenue", **{k: v for k, v in REVENUE_LABELS.i
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _valid_range(low, estimate, high):
+    if low == high == "":
+        return True
+    return (all(isinstance(s, str) and _USD.fullmatch(s) for s in (low, high))
+            and Decimal(low) < Decimal(high) and Decimal(low) <= Decimal(estimate) <= Decimal(high))
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,8 @@ class Expectation:
     reason: str = ""
     alternative: str = ""
     thesis_ref: str = ""
+    low_usd: str = ""
+    high_usd: str = ""
 
     def __post_init__(self):
         start, end, saved = _iso_date(self.start), _iso_date(self.end), _utc_timestamp(self.saved_at)
@@ -61,7 +72,8 @@ class Expectation:
         if (not _ticker(self.ticker) or not valid_notes_cik(self.sec_cik)
                 or not start or not end or not saved or saved.date() >= end
                 or not low <= (end - start).days <= high or self.basis not in _BASES
-                or not isinstance(self.usd, str) or not re.fullmatch(r"-?[0-9]{1,16}(?:\.[0-9]{1,2})?", self.usd)):
+                or not isinstance(self.usd, str) or not _USD.fullmatch(self.usd)
+                or not _valid_range(self.low_usd, self.usd, self.high_usd)):
             raise ValueError(_BAD)
         for text in (self.reason, self.alternative):
             if not isinstance(text, str) or len(text) > 320 or text.strip() != text or not text.isprintable():
@@ -73,17 +85,47 @@ class Expectation:
     def has_context(self):
         return bool(self.reason or self.alternative or self.thesis_ref)
 
+    def identity_fields(self):
+        """Keep earlier assessment IDs stable when reading a history with newer bounded estimates."""
+        item = asdict(self)
+        if not self.low_usd:
+            item.pop("low_usd")
+            item.pop("high_usd")
+        return item
+
+    @property
+    def range_label(self):
+        if not self.low_usd:
+            return ""
+        return f"My range · USD {Decimal(self.low_usd):,f} to {Decimal(self.high_usd):,f}"
+
+    def range_distance(self, reported):
+        """Signed USD to the closest boundary, or zero anywhere inside the closed interval."""
+        low, high = Decimal(self.low_usd), Decimal(self.high_usd)
+        return reported - min(high, max(low, reported))
+
+    def range_result(self, reported):
+        if not self.low_usd:
+            return ""
+        distance = self.range_distance(reported)
+        if distance < 0:
+            return f"USD {-distance:,f} below my range"
+        if distance > 0:
+            return f"USD {distance:,f} above my range"
+        return "Within my range"
+
 
 def _packet(rows):
     """Keep bare estimates in their original format, including in a mixed history."""
     entries = []
     for row in rows:
-        item = asdict(row)
+        item = row.identity_fields()
         if not row.has_context:
             for field in ("reason", "alternative", "thesis_ref"):
                 item.pop(field)
         entries.append(item)
-    return dict(schema=_WITH_REASONS if any(row.has_context for row in rows) else _SCHEMA, entries=entries)
+    schema = _WITH_REASONS if any(row.has_context for row in rows) else _SCHEMA
+    return dict(schema=_WITH_RANGES if any(row.low_usd for row in rows) else schema, entries=entries)
 
 
 def _theses(root, key):
@@ -151,7 +193,7 @@ def _read(fd):
         raw = stream.read(_LIMIT + 1)
     packet = _json_object(raw, _BAD)
     if (len(raw) != info.st_size or packet.pop("sha256", None) != sha256(_json(packet)).hexdigest()
-            or set(packet) != {"schema", "entries"} or packet["schema"] not in (_SCHEMA, _WITH_REASONS)
+            or set(packet) != {"schema", "entries"} or packet["schema"] not in (_SCHEMA, _WITH_REASONS, _WITH_RANGES)
             or not isinstance(packet["entries"], list) or not packet["entries"]):
         raise ValueError(_BAD)
     try:
@@ -175,7 +217,8 @@ def expectations(root):
         return _read(fd)
 
 
-def _save(root, identities, revision, key, start, end, basis, usd, *, reason="", alternative="", thesis_ref=""):
+def _save(root, identities, revision, key, start, end, basis, usd, *, reason="", alternative="", thesis_ref="",
+          low_usd="", high_usd=""):
     if not positions_enabled("local") or key not in identities:
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
@@ -187,7 +230,8 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
         if (sheet.unmatched or tuple(p.identity for p in sheet.positions) != identities or actual != revision):
             raise ValueError(_BAD)
         now = _now()
-        row = Expectation(*key, start, end, basis, usd, now.isoformat(), reason, alternative, thesis_ref)
+        row = Expectation(*key, start, end, basis, usd, now.isoformat(), reason, alternative, thesis_ref,
+                          low_usd, high_usd)
         if thesis_ref and _current_thesis(root, key, now)[0] != thesis_ref:
             raise ValueError(_BAD)
         if any(r.sec_cik == row.sec_cik and r.end == row.end and r.start != row.start for r in rows):
@@ -338,7 +382,8 @@ def _preview(st, issuer, matched, snapshot, inventory, now):
             amount = f"{previous:,f}"
             delta = expected - previous
             change = f"{delta:+,f}" + (f" ({delta / previous:+.2%})" if previous > 0 else "")
-        rows.append((_BASES[entry.basis], f"{expected:,f}", _utc_timestamp(entry.saved_at).date(), amount, change))
+        estimate = f"{expected:,f}" + (f" · {entry.range_label}" if entry.low_usd else "")
+        rows.append((_BASES[entry.basis], estimate, _utc_timestamp(entry.saved_at).date(), amount, change))
     title = f"My estimates for {issuer.ticker} · {matched[0].start} to {matched[0].end}"
     st.markdown(f"**{title}**")
     st.html(view._wrap(view._table(title, ("Figure", "My USD estimate", "Locked UTC", "Prior year · USD",
@@ -373,6 +418,8 @@ def _assessment(entry, issuer, snapshot, inventory, cutoff, *, incomplete=False,
     if not result.matches(entry):
         return f"No matching dates and US GAAP figure in {source}.", None
     detail = f"{result.difference(entry)} · {source} · Observed {q.observed_at[:10]}"
+    if entry.low_usd:
+        detail += " · " + entry.range_result(result.figures[entry.basis])
     return detail, result.figures[entry.basis] - Decimal(entry.usd)
 
 
@@ -518,6 +565,31 @@ def _accuracy(st, closed):
     st.html(view._wrap(view._table("Historical estimate accuracy", columns, rows)))
 
 
+def _range_history(st, groups):
+    if not groups:
+        return
+    rows = []
+    for (ticker, _cik, basis, timing), closed in sorted(groups.items()):
+        matched = [(entry, value) for entry, value in closed if value is not None]
+        counts = width = outside = "—"
+        if matched:
+            distances = [entry.range_distance(value) for entry, value in matched]
+            misses = [abs(d) for d in distances if d]
+            counts = f"{sum(d < 0 for d in distances)} / {distances.count(0)} / {sum(d > 0 for d in distances)}"
+            spans = [Decimal(e.high_usd) - Decimal(e.low_usd) for e, _ in matched]
+            width = f"{sum(spans) / len(spans):,.2f}"
+            if misses:
+                outside = f"{sum(misses) / len(misses):,.2f}"
+        rows.append((ticker, _BASES[basis], timing, f"{len(matched)} of {len(closed)}", counts, width, outside))
+    st.markdown("**My forecast ranges**")
+    st.caption("Only closed quarters with a locked range count. Width averages the high minus the low for matched "
+               "quarters. Wider ranges can include more outcomes. The average miss measures distance to the nearest "
+               "endpoint only when the result fell outside. A dash means no eligible observations.")
+    columns = ("Holding", "Figure", "Timing", "Matched / closed", "Below / inside / above",
+               "Avg width · USD", "Avg miss outside · USD")
+    st.html(view._wrap(view._table("My forecast ranges", columns, rows)))
+
+
 def _history(st, active, holdings, snapshots, inventories, today, version, focus, incomplete, project_root):
     groups = {(r.ticker, r.sec_cik, r.end): f"{r.ticker} · {r.end}" for r in reversed(active)}
     selection = "hp-expectation-history-" + version
@@ -525,7 +597,7 @@ def _history(st, active, holdings, snapshots, inventories, today, version, focus
         st.session_state[selection] = groups[focus]
     label = st.selectbox("Saved expectations", ["All held quarters", *groups.values()], key=selection)
     cutoff = min(_now(), datetime.combine(today, time.max, tzinfo=timezone.utc))
-    quarters, closed, details = {}, {}, []
+    quarters, closed, ranges, details = {}, {}, {}, []
     for row in reversed(active):
         key = row.ticker, row.sec_cik
         if label != "All held quarters" and groups[(*key, row.end)] != label:
@@ -535,14 +607,21 @@ def _history(st, active, holdings, snapshots, inventories, today, version, focus
         saved = _utc_timestamp(row.saved_at)
         timing = "Before" if saved.date() < _iso_date(row.start) else "During"
         if label == "All held quarters" and saved <= cutoff and _iso_date(row.end) < cutoff.date():
-            closed.setdefault((*key, row.basis, timing), {})[row.end] = gap
+            group = (*key, row.basis, timing)
+            closed.setdefault(group, {})[row.end] = gap
+            if row.low_usd:
+                reported = quarters[(*key, row.end)][0].figures[row.basis] if gap is not None else None
+                ranges.setdefault(group, []).append((row, reported))
         details.append((row, timing, result))
     _accuracy(st, closed)
+    _range_history(st, ranges)
     st.caption("Difference is reported minus expected USD. Percentages require a positive expectation.")
     cache = {}
     for row, timing, result in details:
         st.markdown(f"**{row.ticker} · {_BASES[row.basis]} · USD {Decimal(row.usd):,f}**"
                     f" · {row.start} to {row.end} · {timing} the quarter · Saved {row.saved_at[:19].replace('T', ' ')} UTC")
+        if row.low_usd:
+            st.caption(row.range_label)
         st.markdown(result, unsafe_allow_html=True)
         if _utc_timestamp(row.saved_at) <= cutoff and (row.has_context or label != "All held quarters"):
             render_estimate_context(st, row, project_root, cache)
@@ -625,6 +704,13 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                                    help="Enter dollars without commas or symbols. Use a minus sign for a loss.").strip()
             reason = st.text_input("What has to be true for this estimate? (optional)", max_chars=320).strip()
             alternative = st.text_input("What else could explain the result? (optional)", max_chars=320).strip()
+            with st.expander("Add an expected range (optional)"):
+                st.caption("Enter both endpoints in full USD. The matching 10-Q tests this range. "
+                           "A result exactly on either endpoint counts as within range. "
+                           "Saving a range requires version 3 support to reopen these estimates.")
+                left, right = st.columns(2)
+                low = left.text_input("Lowest expected USD", max_chars=20).strip()
+                high = right.text_input("Highest expected USD", max_chars=20).strip()
             link = False
             if thesis:
                 st.text(f"Current thesis · {thesis.recorded_at} · {thesis.summary}", width="stretch")
@@ -634,8 +720,10 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             if st.form_submit_button("Save my expectation"):
                 if not start or not end or not 70 <= (end - start).days <= 105 or end < first:
                     st.warning("Choose a direct quarter spanning 71–106 days inclusive and ending after today.")
-                elif not re.fullmatch(r"-?[0-9]{1,16}(?:\.[0-9]{1,2})?", amount):
+                elif not _USD.fullmatch(amount):
                     st.warning("Use full dollars with up to 16 digits and two decimal places.")
+                elif not _valid_range(low, amount, high):
+                    st.warning("Enter a low and a higher amount that include your estimate, or leave both blank.")
                 elif any(r.sec_cik == key[1] and r.end == end.isoformat()
                          and (r.basis in _INCOME) == (basis in _INCOME) for r in rows):
                     st.warning("An expectation for this measure and quarter end is already locked.")
@@ -645,7 +733,8 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                 else:
                     try:
                         _save(project_root, ids, revision, key, start.isoformat(), end.isoformat(), basis, amount,
-                              reason=reason, alternative=alternative, thesis_ref=thesis_ref if link else "")
+                              reason=reason, alternative=alternative, thesis_ref=thesis_ref if link else "",
+                              low_usd=low, high_usd=high)
                         st.session_state["hp-expectation-saved"] = ids
                         st.rerun()
                     except (ValueError, OSError, RecursionError):

@@ -162,7 +162,9 @@ Optionally record the assumption behind an estimate and an alternative explanati
 
 Choose the US GAAP figure and fiscal dates before drafting. **Last comparable lesson** shows your latest confirmed assessment for the same issuer, definition and timing (before or during the quarter). Check the original assumption, reported difference and next test beside the blank form. A missing thesis revision, changed result or amendment withholds the lesson. Viewing it saves nothing.
 
-The first save with reasoning or a thesis link uses version 2 of the private expectations file. Keep a compatible app version for recovery. Earlier builds cannot open that file. Simply opening existing estimates leaves the file unchanged.
+**Add an expected range** locks optional lower and upper amounts in full USD alongside your estimate. Both endpoints count as inside the range. After the matching 10-Q, compare the reported figure with the point estimate and see how far it fell outside your range. This is a personal expectation with no assigned probability.
+
+The private file uses version 2 for reasoning or a thesis link and version 3 once a range is saved. Keep a compatible app version for recovery. Earlier builds cannot open a newer format. Opening existing estimates leaves the file unchanged.
 
 Entries made before and during the quarter are labelled separately using the Mac clock. Entry closes at the start of the quarter's last calendar date in UTC. The app compares one locked estimate of each type per issuer and quarter end with a matching direct 10-Q. A 10-Q amendment requires review. A fourth quarter derived from annual totals is ineligible. These expectations remain private and independent of analyst consensus.
 
@@ -186,7 +188,7 @@ Portfolio intelligence applies today's operating KPI threshold to the previous p
 
 Review the inputs and figures before choosing **Save valuation assumptions**. Each confirmation adds a private version tied to the exact research save. Unconfirmed changes clear when the underlying save changes. Under **My saved assumptions**, select a version to replay its historical result. An unavailable original leaves the inputs visible without a calculation.
 
-**Change since saving** keeps the exit date fixed. With a new eligible 10-K it first changes reported EPS, then removes one fiscal period. It updates the time from the close and the price separately. Enter a draft for the same exit date to isolate the effect of new assumptions. Each change in growth is relative to the preceding row. An expired horizon, amendment or conflicting share basis can prevent a current comparison.
+**Change since saving** keeps the exit date fixed. With a new eligible 10-K it first changes reported EPS, then removes one fiscal period. It updates the time from the close and the price separately. Choose **Start a draft from this version** to copy the price change and exit multiples into an empty form when the same end date is available. Edit one input to isolate its effect. A new save requires review. Each change in growth is relative to the preceding row. An expired horizon, amendment or conflicting share basis can prevent a current comparison.
 
 **Test sales, margin and dilution** converts the two EPS requirements into operating assumptions. Enter annual revenue in USD millions, the earnings margin attributable to diluted shares and the company’s weighted average diluted shares in millions. Each row shows the sales needed at your margin and, separately, the margin needed at your sales. A nonpositive margin leaves required sales unavailable. You can run this session-only exercise against a saved historical calculation without changing it.
 

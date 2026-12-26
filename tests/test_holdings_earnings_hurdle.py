@@ -140,6 +140,15 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     assert all(label in html for label in ("As saved", "+7.72%", "Update reported EPS only", "One fewer fiscal",
                                            "Shorten price horizon", "Update close", "$1.50", "+22.47%", "+22.47 pp"))
     assert not table("Required annual EPS")
+    same_file = path.read_bytes()
+    load = next(b for b in app.button if b.label.startswith("Start a draft from this version"))
+    assert "2027-12-31" in load.label
+    load.click().run()
+    assert not app.exception and "$1.50" in table("Required annual EPS")
+    copied = {w.key.rsplit("-", 1)[-1]: w.value for w in app.number_input if w.key.startswith("hp-hurdle-")}
+    assert copied == dict(years=2, rate=0., low=20., high=25.)
+    assert button().disabled and path.read_bytes() == same_file
+    assert not any(b.label.startswith("Start a draft") for b in app.button)
     draft(2, 10.)
     assert "Use draft assumptions" in table("Change since saving") and "$1.68" in table("Change since saving")
     review()
@@ -152,6 +161,7 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     assert "$1.00" in table("Original earnings requirement") and "$1.50" in table("Change since saving")
     app.session_state["coverage"] = "Check needed"
     app.run()
+    assert not any(b.label.startswith("Start a draft") for b in app.button)
     assert not app.exception and "$1.00" in table("Original earnings requirement") and not table("Change since saving")
     app.session_state["coverage"] = "Checked"
     app.session_state["data"] = dict(data, saves=data["saves"][:1])
@@ -263,6 +273,46 @@ def test_operating_requirements_reconcile_to_both_exit_cases_and_never_solve_for
             _operating_requirements(cases, *inputs)
 
 
+@pytest.mark.parametrize("different_start", [False, True])
+def test_sales_growth_uses_the_exact_fiscal_window_and_converts_millions_to_filed_dollars(different_start):
+    from src.holdings_profile import Position, PositionProfile
+
+    issuer, context = _with_references()
+    if different_start:
+        context["peer_read_through"]["subject"]["period_start"] = "2025-01-02"
+    data = _inputs((issuer, context))
+    original = deepcopy(data)
+    app = AppTest.from_function(_app, default_timeout=15)
+    app.session_state["profile"] = PositionProfile((Position(issuer.ticker, issuer.sec_cik, 2),),
+                                                   "2026-10-29", False, (), "v1")
+    app.session_state["data"] = data
+    app.session_state["coverage"] = "Checked"
+    app.run()
+
+    def enter(**values):
+        for field in app.number_input:
+            if field.key and field.key.startswith("hp-hurdle-") and field.key.rsplit("-", 1)[-1] in values:
+                field.set_value(values[field.key.rsplit("-", 1)[-1]])
+        app.run()
+        assert not app.exception
+
+    enter(rate=0., years=2, low=20., high=25.)
+    next(c for c in app.checkbox if c.label.startswith("Test sales")).check().run()
+    enter(revenue=.000216, margin=25., shares=.00005)
+    html = next(h.proto.body for h in app.get("html") if "Operating requirements at exit" in h.proto.body)
+    assert "$1.50" in html and "$1.20" in html
+    captions = " ".join(c.value for c in app.caption)
+    if different_start:
+        assert "Sales growth unavailable" in captions and "Annual sales growth" not in html
+    else:
+        assert all(s in html for s in ("Annual sales growth", "+41.42%", "+26.49%"))
+        assert all(s in captions for s in ("$150.00", "2025-12-31", "2 fiscal periods", "+20.00%"))
+        enter(margin=0., revenue=.000096)
+        assert any("−20.00%" in c.value for c in app.caption)
+        assert not any("+41.42%" in h.proto.body for h in app.get("html"))
+    assert data == original
+
+
 def test_operating_test_clears_for_changed_horizon_and_reopens_against_only_the_saved_version(
         tmp_path, pair, private_hurdle):
     from src.holdings_hurdle_store import save_hurdle, saved_hurdles
@@ -295,6 +345,7 @@ def test_operating_test_clears_for_changed_horizon_and_reopens_against_only_the_
     plan = dict(revenue=900., margin=25., shares=50.)
     fill("hp-original-plan-", plan)
     assert "+$3.50" in result()
+    assert any("Sales growth unavailable" in c.value for c in app.caption)
     next(c for c in app.checkbox if c.label.startswith("Test the saved requirement")).uncheck()
     fill("hp-hurdle-", dict(rate=0., years=2, low=20., high=25.))
     assert not result()

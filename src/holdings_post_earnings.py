@@ -94,6 +94,31 @@ def _checked_inventory(issuer, raw, check, status, now):
     return inventory
 
 
+def _confirmed_comparison(issuer, review, period, anchor, inventory, check, status, now):
+    checked = _checked_inventory(issuer, inventory, check, status, now)
+    return (checked is not None and bool(review.figures) and review.end == period.end
+            and review.accepted_at == _utc_timestamp(anchor["accepted_at"])
+            and review.source_url == period.source_url and original_period_filing(checked, period.end) == anchor)
+
+
+def daily_result_targets(reports, profile, snapshots, inventories, checks, coverage, incomplete, now):
+    """Only offer a shortcut when the prompted quarter is the one the results panel can display."""
+    targets = {}
+    held = {p.identity for p in profile.positions}
+    for issuer, item, _ in reports or ():
+        key = issuer.ticker, issuer.sec_cik
+        review = item.estimates
+        if key not in held or key in incomplete or not review or not review.figures:
+            continue
+        inventory = inventories.get(key)
+        period, anchor, _ = _filing(issuer, snapshots.get(key), inventory, "quarterly", now)
+        if period and _confirmed_comparison(issuer, review, period, anchor, inventory, checks.get(key, {}),
+                                            coverage[key], now):
+            targets[key] = (period.end, profile.revision, snapshots[key]["snapshot_id"], inventory["packet_digest"],
+                            tuple((f.basis, f.entry.saved_at) for f in review.figures))
+    return targets
+
+
 def _estimate_comparisons(st, companies, available, entries, snapshots, inventories, checks, coverage, now):
     """Compare the displayed direct quarters only. A later estimate belongs to a separate review."""
     by_period = {}
@@ -112,9 +137,7 @@ def _estimate_comparisons(st, companies, available, entries, snapshots, inventor
         if not review:
             continue
         reviews[key] = review
-        checked = _checked_inventory(issuer, inventory, checks.get(key, {}), coverage[key], now)
-        if (not checked or not review.figures or review.accepted_at != _utc_timestamp(anchor["accepted_at"])
-                or review.source_url != period.source_url or original_period_filing(checked, period.end) != anchor):
+        if not _confirmed_comparison(issuer, review, period, anchor, inventory, checks.get(key, {}), coverage[key], now):
             continue
         matched.add(key)
         for figure in review.figures:
@@ -470,6 +493,9 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                 cache = {}
                 for line, figure in zip(comparison.lines, comparison.figures, strict=True):
                     st.text("My estimate · " + line, width="stretch")
+                    if figure.entry.low_usd:
+                        outcome = figure.entry.range_result(figure.reported) if key in matched else "Check filing first"
+                        st.caption(f"{figure.entry.range_label} · {outcome}")
                     thesis = render_estimate_context(st, figure.entry, project_root, cache)
                     if key in matched:
                         from src.holdings_explanation_search import render_explanation_search

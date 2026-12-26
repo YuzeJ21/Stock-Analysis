@@ -32,7 +32,8 @@ def test_preview_only_uses_this_issuer_and_period_and_opens_the_exact_locked_ent
             (keys[1], TARGET.start, TARGET.end, "NetIncomeLoss", "99137"),
             (KEY, "2026-10-01", "2026-12-31", "Revenues", "88443"),
         ):
-            estimates._save(tmp_path, keys, estimates.expectations(tmp_path)[1], key, start, end, basis, amount)
+            bounds = dict(low_usd="142", high_usd="160") if amount == "156" else {}
+            estimates._save(tmp_path, keys, estimates.expectations(tmp_path)[1], key, start, end, basis, amount, **bounds)
     original = events.announcements(tmp_path), estimates.expectations(tmp_path)
     no_data = _preview(_open(tmp_path))
     assert "156" in no_data and "+20.00%" not in no_data
@@ -41,6 +42,7 @@ def test_preview_only_uses_this_issuer_and_period_and_opens_the_exact_locked_ent
     preview = _preview(app)
     assert "My estimates for FICT" in preview and "Revenue" in preview and "Net income" in preview
     assert "156" in preview and "130" in preview and "+26" in preview and "+20.00%" in preview
+    assert preview.count("My range · USD 142 to 160") == 1 and "Within my range" not in preview
     assert "-13" in preview and "-100.00%" in preview
     assert "99137" not in preview and "88443" not in preview
     assert any("2025-09-30" in link.proto.label and "000000123425000003/report.htm" in link.proto.url

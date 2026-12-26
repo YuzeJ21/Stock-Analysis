@@ -1,5 +1,7 @@
 """Private operating measures. Keep dated excerpts separate from exact SEC fact inspection."""
+from decimal import Decimal, localcontext
 from html import escape
+from itertools import pairwise
 import re
 
 from src import holdings_refresh as refresh, holdings_review as view
@@ -125,6 +127,59 @@ def _notes(st, issuers, summaries, project_root):
     return matches if focus else None
 
 
+def _joint_declines(st, profile, checks, now, names, as_of):
+    """Compare two ten-session windows on the same confirmed shares as the price scenario."""
+    from src.holdings_analytics import _window, checked_session_prices
+    from src.holdings_risk import _signed_change, _values_at
+    from src.holdings_scenarios import scenario_dollars
+
+    paths = {}
+    for position in profile.positions:
+        prices, _ = checked_session_prices(position, checks.get(position.identity), profile.as_of, now)
+        window = _window(prices, 20)
+        if window is None or window.index[-1] != as_of:
+            st.caption("Joint declines need 21 consecutive matching closes for every holding.")
+            return
+        paths[position.ticker] = dict(shares=position.shares, closes=tuple(window))
+
+    dates = window.index
+    values = [_values_at(paths, i) for i in range(21)]
+    rows, sessions = [], []
+    with localcontext() as precision:
+        precision.prec = 128
+        for label, start in (("Earlier", 0), ("Latest", 10)):
+            count = 0
+            linked = others = Decimal(0)
+            for i, (before, after) in enumerate(pairwise(values[start:start + 11]), start):
+                if not all(after[name] < before[name] for name in names):
+                    continue
+                count += 1
+                opening = sum(before.values())
+                change = sum(after[name] - before[name] for name in names)
+                total = sum(after.values()) - opening
+                selected = 100 * change / opening
+                rest = 100 * (total - change) / opening
+                linked += selected
+                others += rest
+                sessions.append((f"{label} · {dates[i]} to {dates[i + 1]}", scenario_dollars(opening),
+                                 _signed_change(selected, " pp"), _signed_change(rest, " pp"),
+                                 scenario_dollars(total, signed=True), _signed_change(100 * total / opening, "%")))
+            averages = (_signed_change(linked / count, " pp"), _signed_change(others / count, " pp"),
+                        _signed_change((linked + others) / count, "%")) if count else ("—", "—", "—")
+            rows.append((f"{label} · {dates[start]} to {dates[start + 10]}", f"{count} of 10", *averages))
+    st.markdown("**When the selected stocks fell together**")
+    columns = ("Period", "All fell", "Selected stocks", "Other stocks", "Portfolio return")
+    st.html(view._wrap(view._table("Joint declines", columns, rows)))
+    st.caption("Averages use only sessions when every selected stock fell, with current shares held fixed. "
+               "Contributions are percentage points (pp) of the previous close’s total stock value. "
+               "These moves do not establish a common cause.")
+    if sessions:
+        with st.expander("Inspect the sessions behind these averages"):
+            headers = ("Closes", "Opening stock value", "Selected stocks", "Other stocks", "Change in USD",
+                       "Portfolio return")
+            st.html(view._wrap(view._table("Sessions behind the averages", headers, sessions)))
+
+
 def _shared_change(st, issuers, matches, summaries, profile, checks, now):
     """Excerpts suggest names only. The owner supplies each link and its direction."""
     if (not profile or profile.unmatched or len(matches) < 2 or checks is None
@@ -170,8 +225,9 @@ def _shared_change(st, issuers, matches, summaries, profile, checks, now):
     amount, weight = stock_exposure(stock_values(result["positions"]), names)
     st.text(f"{', '.join(names)} · {scenario_weight(weight)} of stock value · {scenario_dollars(amount)} "
             f"at {result['as_of']} closes", width="stretch")
-    st.caption("This weight counts each selected holding once. It cannot measure loss or revenue exposure. "
-               "Enter a hypothetical price move for each, including 0 for no change. Other stocks stay flat.")
+    st.caption("This weight counts each selected holding once. It cannot measure loss or revenue exposure.")
+    _joint_declines(st, profile, checks, now, names, result["as_of"])
+    st.caption("Enter a hypothetical price move for each, including 0 for no change. Other stocks stay flat.")
     moves = {p.identity: "0" for p in profile.positions}
     columns = st.columns(min(len(links), 4))
     for index, key in enumerate(links):

@@ -155,6 +155,12 @@ def test_shared_change_requires_review_then_counts_unique_positions_and_opposite
     def weight():
         return [t.value for t in app.text if "of stock value" in t.value]
 
+    def history():
+        return "".join(h.proto.body for h in app.get("html") if "Joint declines" in h.proto.body)
+
+    def sessions():
+        return "".join(h.proto.body for h in app.get("html") if "Sessions behind the averages" in h.proto.body)
+
     assert not run()
     app.selectbox(key="hp-driver-question").select("Infrastructure spending across holdings")
     assert not run() and not weight()
@@ -182,8 +188,32 @@ def test_shared_change_requires_review_then_counts_unique_positions_and_opposite
     fill("BBB price move (%)", "20")
     html = run()
     assert all(v in html for v in ("+$15.00", "+1.50%", "$1,015.00", "−$30.00", "+$45.00", "CCC", "DDD"))
+    assert not history()
+
+    # AAA stays flat when BBB first falls. In the last two sessions, both fall
+    # on baskets opening at $1,250 and $800, even as other stocks offset the second loss.
+    levels = [(150, 61, 45, 110)] + [(150, 60, 45, 110)] * 18 + [(128, 49, 5, 55), (120, 45, 25, 100)]
+    prices = {p.identity: dict(_check(p, list(zip(DAYS[-21:], series, strict=True))), last_split=None)
+              for p, series in zip(STOCKS, zip(*levels, strict=True), strict=True)}
+    app.session_state["checks"] = prices
+    assert run() == html
+    table = history()
+    assert all(item in table for item in (DAYS[-21], DAYS[-11], DAYS[-1], "0 of 10", "2 of 10",
+                                          "−6.90 pp", "+1.40 pp", "−5.50%"))
+    assert table.count(">—</td>") == 3
+    details = sessions()
+    assert details.count('<th scope="row">') == 2 and DAYS[-4] not in details
+    assert all(s in details for s in (DAYS[-3], DAYS[-2], DAYS[-1], "$1,250.00", "−8.80 pp", "−27.20 pp",
+                                      "−$450.00", "−36.00%", "$800.00", "−5.00 pp", "+30.00 pp",
+                                      "+$200.00", "+25.00%"))
+    # Missing even one other stock's intervening close leaves the price scenario intact.
+    last = STOCKS[-1].identity
+    bars = prices[last]["closes"]
+    app.session_state["checks"] = {**prices, last: dict(prices[last], closes=bars[:5] + bars[6:])}
+    assert run() == html and not history() and not sessions()
+    app.session_state["checks"] = prices
     fill("How could this affect BBB?", "Delayed orders.")
-    assert not run() and not weight()
+    assert not run() and not weight() and not history()
     next(w for w in app.checkbox if "reviewed" in w.label).check()
     assert not run() and weight() and not any(w.value for w in app.text_input if "price move" in w.label)
     app.session_state["sheet"] = replace(profile, positions=(replace(A, shares=3), *STOCKS[1:]))

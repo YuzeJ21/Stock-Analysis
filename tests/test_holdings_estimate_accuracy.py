@@ -26,8 +26,8 @@ def _seed(tmp_path, monkeypatch, entries):
     monkeypatch.setattr(review, "_now", lambda: NOW)
 
 
-def _summary(app):
-    panel = next((n.proto.body for n in app.get("html") if "Historical estimate accuracy" in n.proto.body), "")
+def _summary(app, title="Historical estimate accuracy"):
+    panel = next((n.proto.body for n in app.get("html") if title in n.proto.body), "")
     return [re.findall(r"<t[dh][^>]*>([^<]*)</t[dh]>", row)
             for row in re.findall("<tr>(.*?)</tr>", panel)][1:]
 
@@ -65,6 +65,33 @@ def test_definition_and_timing_stay_separate_and_unmatched_periods_stay_in_cover
     assert "No matching dates and US GAAP figure" in _text(app) and "No matching direct 10-Q" in _text(app)
     for other in (OTHER, replace(FICT, sec_cik=OTHER.sec_cik)):
         assert not _summary(_open(tmp_path, NOW.date(), snapshots, (other,)))
+
+
+def test_range_history_measures_misses_beyond_bounds_and_keeps_ineligible_quarters_visible(tmp_path, monkeypatch):
+    def amend(facts, filings):
+        filings.append(_filing(ENTRY.end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    entries = [replace(FIRST, low_usd="-9", high_usd="-4"),
+               replace(FIRST, basis="Revenues", usd="90"),
+               replace(SECOND, low_usd="-1", high_usd="0"),
+               replace(SECOND, basis="SalesRevenueNet", usd="100", low_usd="90", high_usd="110"),
+               replace(ENTRY, low_usd="8", high_usd="12"),
+               replace(FUTURE, low_usd="0", high_usd="5"),
+               replace(ENTRY, basis="Revenues", usd="130", low_usd="127", high_usd="131",
+                       saved_at="2025-07-09T09:00:00Z")]
+    _seed(tmp_path, monkeypatch, entries)
+    original = _path(tmp_path).read_bytes()
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(_context())})
+    table = _summary(app, "My forecast ranges")
+    assert len(table) == 3
+    assert ["FICT", "Net income", "Before", "3 of 3", "1 / 1 / 1", "3.33", "2.00"] in table
+    assert ["FICT", "Revenue", "During", "1 of 1", "0 / 1 / 0", "4.00", "—"] in table
+    assert ["FICT", "Revenue · net sales", "Before", "0 of 1", "—", "—", "—"] in table
+    app.session_state["snapshots"] = {KEY: _snapshot(_context(amend))}
+    app.run()
+    assert not app.exception
+    assert ["FICT", "Net income", "Before", "2 of 3", "1 / 1 / 0", "3.00", "3.00"] in _summary(app, "My forecast ranges")
+    assert _path(tmp_path).read_bytes() == original
 
 
 def test_amendment_withdraws_the_latest_result_without_hiding_the_closed_estimate(tmp_path, monkeypatch):

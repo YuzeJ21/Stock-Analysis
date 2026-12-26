@@ -1,5 +1,4 @@
 """Owner-confirmed learning from one linked estimate and its checked original 10-Q."""
-from dataclasses import asdict
 import fcntl
 from hashlib import sha256
 
@@ -24,7 +23,8 @@ _STATES = {"Supported": "supported", "Mixed": "mixed", "Not supported": "not_sup
 
 
 def _assessment_id(figure, anchor):
-    identity = asdict(figure.entry), anchor["accession"], anchor["accepted_at"], str(figure.reported.normalize())
+    identity = (figure.entry.identity_fields(), anchor["accession"], anchor["accepted_at"],
+                str(figure.reported.normalize()))
     return "estimate-" + sha256(_json(identity)).hexdigest()
 
 
@@ -92,6 +92,8 @@ def render_previous_lesson(st, issuer, entries, snapshot, inventory, **draft):
         lines.append(f"Original assumption · {entry.reason}")
     lines.append(f"{state} · Reviewed {row.reviewed_at[:10]} · {row.summary}")
     lines.append(f"Reported minus estimated · USD {figure.difference:+,f}")
+    if entry.low_usd:
+        lines.append(f"{entry.range_label} · {entry.range_result(figure.reported)}")
     st.text("\n".join(lines), width="stretch")
     st.link_button(f"Original 10-Q · {entry.end}", url, key="hp-prior-" + row.outcome_id)
 

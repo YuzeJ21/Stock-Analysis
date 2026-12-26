@@ -10,6 +10,7 @@ from src.holdings_hurdle_store import save_hurdle, saved_hurdles
 from src.holdings_portfolio_valuation import _eligible, _multiple, _numbers
 from src.holdings_profile import positions_enabled
 from src.holdings_scenarios import scenario_dollars, scenario_rate
+from src.holdings_valuation import _annual
 from src.holdings_valuation_bridge import (
     _consistent_references, _dated, _ordinary_share, _retained, annual_pair_conflict, compare_annual_pe,
     same_eps_split_history,
@@ -122,7 +123,33 @@ def _operating_requirements(cases, revenue, margin, shares):
         return earnings, eps, rows
 
 
-def _operating_test(st, cases, end, key, *, historical=False):
+def _sales_base(context):
+    """Use only the corroborated full-year sales from this EPS observation's own 10-K."""
+    try:
+        subject = context["peer_read_through"]["subject"]
+        annual = _annual(context, _utc_timestamp(context["observed_at"]))
+        if (not annual or annual.currency != "USD" or annual.form != "10-K"
+                or (annual.form, annual.accession, annual.filed, annual.start, annual.end, annual.source_url)
+                != (subject["form"], subject["accession"], subject["filed"], subject["period_start"],
+                    subject["period_end"], subject["filing_ref"])):
+            return None
+        amount, = _numbers(annual.facts["revenue"].value)
+        return amount if amount > 0 else None
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return None
+
+
+def _sales_growth(sales_millions, base_usd, years):
+    if sales_millions is None:
+        return "—"
+    with localcontext() as ctx:
+        ctx.prec = 60
+        ratio = Decimal(str(sales_millions)) * 1_000_000 / base_usd
+        growth = 100 * (ratio ** (Decimal(1) / years) - 1)
+        return scenario_rate(growth) if -100 < growth <= Decimal("1e20") else "Outside supported range"
+
+
+def _operating_test(st, cases, end, key, *, context, years, historical=False):
     label = "Test the saved requirement against new business assumptions" if historical else "Test sales, margin and dilution"
     if not st.checkbox(label, key=key + "-business"):
         return
@@ -142,15 +169,28 @@ def _operating_test(st, cases, end, key, *, historical=False):
         return
     st.text(f"My operating assumptions imply {scenario_dollars(earnings)} million in earnings "
             f"and {scenario_dollars(eps)} per diluted share.", width="stretch")
+    base = _sales_base(context)
+    if base is not None:
+        start = context["peer_read_through"]["subject"]["period_end"]
+        periods = "1 fiscal period" if years == 1 else f"{years} fiscal periods"
+        st.caption(f"Filed annual revenue · {view.exact_usd(base)} USD for the 10-K ended {start}. "
+                   f"Your sales assumption implies {_sales_growth(revenue, base, years)} per year "
+                   f"over {periods}. The table uses the same base for sales required at your margin.")
+    else:
+        st.caption("Sales growth unavailable. A positive USD revenue figure must match the EPS filing and fiscal dates.")
     table = []
     for multiple, required, gap, needed, sales, rate in rows:
         table.append((_multiple(multiple), scenario_dollars(required), scenario_dollars(gap, signed=True),
                       scenario_dollars(needed), scenario_dollars(sales) if sales is not None else "—",
                       "<0.005%" if rate < Decimal(".005") else view.pct(rate, signed=False)))
+        if base is not None:
+            table[-1] += (_sales_growth(sales, base, years),)
     columns = ("Exit P/E", "Required EPS", "My EPS − required", "Earnings needed ($M)",
                "Sales at my margin ($M)", "Margin at my sales")
+    if base is not None:
+        columns += ("Annual sales growth at my margin",)
     st.html(view._wrap(view._table("Operating requirements at exit", columns, table)))
-    st.caption("Each row holds the diluted share count fixed. Read the last two columns as separate ways to "
+    st.caption("Each row holds the diluted share count fixed. Required sales and required margin are separate ways to "
                "reach the required EPS. A positive gap means your assumed EPS exceeds that requirement.")
     if margin <= 0:
         st.caption("No positive sales amount can deliver positive earnings at a zero or negative margin.")
@@ -197,14 +237,15 @@ def _history(st, issuer, saves, root, now):
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         original = None
     if original:
-        _, _, old, end, cases = original
+        _, before, old, end, cases = original
         st.markdown(f"**Historical calculation through {end}** · {scenario_dollars(old['price'])} close on "
                     f"{old['price_date']} · Diluted EPS {scenario_dollars(old['eps'])} for "
                     f"[{old['form']} ended {old['period_end']}]({old['filing_ref']})")
         st.caption("As saved. Later filings and corrections are excluded from this historical calculation.")
         st.html(view._wrap(view._table("Original earnings requirement", ("Saved exit P/E", "Required EPS", "Growth"),
                                        [(_multiple(m), scenario_dollars(v), scenario_rate(g)) for m, v, g in cases])))
-        _operating_test(st, cases, end, f"hp-original-plan-{record.snapshot_id}-{record.saved_at}", historical=True)
+        _operating_test(st, cases, end, f"hp-original-plan-{record.snapshot_id}-{record.saved_at}",
+                        context=before, years=record.years, historical=True)
     else:
         st.caption("The exact original research save could not be verified. The assumptions remain on file.")
     return original, (choices, revision)
@@ -245,7 +286,13 @@ def _comparison_issue(issuer, original, saves, inventory, subject, now):
     return annual_pair_conflict(before, after, points)
 
 
-def _revisit(st, issuer, original, saves, inventory, subject, now, inputs):
+def _start_draft(state, fields):
+    # A pending number edit can arrive in the same rerun as the click.
+    if all(state.get(key) is None for key in fields):
+        state.update(fields)
+
+
+def _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefix):
     record, _, old, end, cases = original
     same_year = old["period_end"] == subject["period_end"]
     remaining = record.years if same_year else record.years - 1
@@ -272,8 +319,16 @@ def _revisit(st, issuer, original, saves, inventory, subject, now, inputs):
     except ValueError:
         st.caption("The updated earnings requirement falls outside the supported range.")
         return
+    same_exit = _anniversary(_iso_date(subject["period_end"]), remaining) == end
+    if same_exit and all(value is None for value in inputs):
+        fields = {prefix + "-years": remaining, prefix + "-rate": float(rate),
+                  prefix + "-low": float(low), prefix + "-high": float(high)}
+        st.button(f"Start a draft from this version · Keep {end}", key=f"{prefix}-reuse-{record.saved_at}",
+                  help="Copy the price change and both exit multiples into the empty form for this close. "
+                       "The period count adjusts to preserve the original end date. Saving requires a new review.",
+                  on_click=_start_draft, args=(st.session_state, fields))
     if None not in inputs and inputs != (remaining, rate, low, high):
-        if inputs[0] == remaining and _anniversary(_iso_date(subject["period_end"]), remaining) == end:
+        if inputs[0] == remaining and same_exit:
             try:
                 add("Use draft assumptions", subject["price"], subject["eps"], close, remaining, inputs[1:])
             except ValueError:
@@ -362,7 +417,7 @@ def render_hurdle(st, issuer, *, history, inventories, checks, coverage, now, pr
         high = right.number_input("Upper exit P/E (×)", value=None, key=prefix + "-high")
         inputs = years, rate, low, high
         if original:
-            _revisit(st, issuer, original, saves, inventory, subject, now, inputs)
+            _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefix)
         if None in (years, rate, low, high):
             return
         try:
@@ -376,7 +431,7 @@ def render_hurdle(st, issuer, *, history, inventories, checks, coverage, now, pr
         st.html(view._wrap(view._table("Required annual EPS",
                                        ("Exit P/E", "Required annual EPS", "Annualized EPS growth"), rows)))
         st.caption("Required EPS equals the close compounded at your assumed price change, divided by the exit P/E.")
-        _operating_test(st, cases, end, f"{prefix}-{end}")
+        _operating_test(st, cases, end, f"{prefix}-{end}", context=saves[0]["context"], years=years)
         if storage is not None:
             _save_controls(st, project_root, profile, key, saves[0], inputs, storage, prefix)
         if not original or original[2]["period_end"] == subject["period_end"]:

@@ -31,7 +31,8 @@ def _path(root):
 
 
 def _record(root, revision=None, entry=ENTRY):
-    return review._save(root, (KEY,), revision, KEY, entry.start, entry.end, entry.basis, entry.usd)
+    return review._save(root, (KEY,), revision, KEY, entry.start, entry.end, entry.basis, entry.usd,
+                        low_usd=entry.low_usd, high_usd=entry.high_usd)
 
 
 def _app():
@@ -179,6 +180,62 @@ def test_old_estimates_remain_unlinked_after_saving_a_new_reason(tmp_path, monke
                     dict(thesis_ref="not a revision"), dict(reason=None)):
         with pytest.raises(ValueError):
             replace(ENTRY, **changes)
+
+
+def test_lock_expected_range_and_reopen_only_against_the_same_reported_figure(tmp_path, monkeypatch):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    app = _open(tmp_path, BEFORE.date())
+    app.date_input[0].set_value(date.fromisoformat(ENTRY.start))
+    app.date_input[1].set_value(date.fromisoformat(ENTRY.end))
+    app.text_input[0].set_value("10")
+    low, high = [w for w in app.text_input if "expected USD" in w.label]
+    low.set_value("-2.50")
+    high.set_value("9.99")
+    app.button[0].click().run()
+    assert not app.exception and "include your estimate" in _text(app) and not _path(tmp_path).exists()
+    next(w for w in app.text_input if w.label == "Highest expected USD").set_value("12.25")
+    app.button[0].click().run()
+    assert not app.exception and app.success
+    saved = _path(tmp_path).read_bytes()
+    entry, = review.expectations(tmp_path)[0]
+    assert entry == replace(ENTRY, low_usd="-2.50", high_usd="12.25")
+    assert "My range · USD -2.50 to 12.25" in _text(app) and "above my range" not in _text(app)
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    snapshot = _snapshot(_context())
+    expected = "USD 0.75 above my range"
+    assert expected in _text(_open(tmp_path, NOW.date(), {KEY: snapshot}))
+    assert expected not in review._comparison(replace(entry, basis="ProfitLoss"), FICT, snapshot, None, NOW.date())
+    assert expected not in review._assessment(entry, FICT, snapshot, None, NOW, incomplete=True)[0]
+    assert _path(tmp_path).read_bytes() == saved
+
+
+def test_range_boundaries_and_mixed_private_history_preserve_original_lesson_ids(tmp_path, monkeypatch):
+    from src.holdings_estimate_outcomes import _assessment_id
+
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    anchor = dict(accession="filing", accepted_at=NOW.isoformat())
+    _record(tmp_path)
+    bare = json.loads(_path(tmp_path).read_bytes())["entries"][0]
+    legacy = dict(bare, reason="", alternative="", thesis_ref="")
+    old_id = "estimate-" + sha256(review._json((legacy, "filing", NOW.isoformat(), "13"))).hexdigest()
+    review._save(tmp_path, (KEY,), review.expectations(tmp_path)[1], KEY, ENTRY.start, ENTRY.end, "Revenues", "140",
+                 low_usd="130", high_usd="150")
+    first, other = review.expectations(tmp_path)[0]
+    assert _assessment_id(review.MatchedEstimate(first, Decimal(13)), anchor) == old_id
+    packet = json.loads(_path(tmp_path).read_bytes())
+    assert packet["entries"][0] == bare and packet["schema"] == "holding-expectations-v3"
+    assert "Within my range" in other.range_result(Decimal(130))
+    assert "Within my range" in other.range_result(Decimal(150))
+    assert "USD 0.01 below my range" in other.range_result(Decimal("129.99"))
+    loss = replace(other, basis="NetIncomeLoss", usd="-1", low_usd="-3.5", high_usd="0")
+    assert "Within my range" in loss.range_result(Decimal(0))
+    assert "USD 1.5 below my range" in loss.range_result(Decimal("-5"))
+    for low, high in (("", "10"), ("10", ""), ("10", "10"), ("12", "13"), ("NaN", "10"),
+                      ("-1e2", "11"), ("0", "11.125"), (None, "12")):
+        with pytest.raises(ValueError):
+            replace(ENTRY, low_usd=low, high_usd=high)
 
 
 def test_continue_a_quarter_in_the_same_session_without_retyping_dates_or_carrying_amount(tmp_path, monkeypatch):

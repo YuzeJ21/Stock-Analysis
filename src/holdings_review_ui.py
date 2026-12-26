@@ -369,6 +369,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
     valuation_focus = st.session_state.pop("hp-valuation-focus", None)
     research_focus = st.session_state.pop("hp-research-focus", None)
     release_focus = st.session_state.pop("hp-release-focus", None)
+    result_focus = st.session_state.pop("hp-result-focus", None)
     with st.expander("Portfolio review", key="holdings-review", on_change="rerun") as panel:
         if not panel.open:
             return
@@ -491,7 +492,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                 from src.holdings_dashboard import render_dashboard
                 from src.holdings_events_ui import render_earnings_exposure
                 from src.holdings_intelligence import overview_expectations, render_intelligence
-                from src.holdings_post_earnings import render_post_earnings
+                from src.holdings_post_earnings import daily_result_targets, render_post_earnings
                 from src.holdings_review_inbox import render_review_inbox
                 if followups:
                     incomplete.update(followups["incomplete_checks"])
@@ -508,6 +509,16 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                         st, issuers, rows, inventories, result, now=now, confirmed=profile.confirmed,
                         checks=checks, benchmarks=benchmarks,
                         project_root=project_root, prior_checks=incomplete, entries=estimates, snapshots=verified)
+                    targets = daily_result_targets(reports, profile, verified, inventories, checks, coverage,
+                                                   incomplete, now)
+                    if result_focus is not None:
+                        identity, target = result_focus
+                        if targets.get(identity) == target:
+                            st.session_state.update({"hp-post-earnings": True, "hp-post-period": "Direct quarters",
+                                                     "hp-post-issuer": identity})
+                        else:
+                            st.session_state["hp-post-earnings"] = False
+                            st.warning("Results changed or could not be verified. Review the latest Daily research.")
                     render_post_earnings(st, issuers, profile, verified, inventories, checks, benchmarks,
                                          coverage=coverage, incomplete=incomplete, entries=estimates,
                                          reports=reports, result=result, now=now, project_root=project_root,
@@ -517,7 +528,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                 with coverage_panel:
                     render_daily(st, result, alerts=alerts, calendar=calendar, reports=reports,
                                  followups=followups, coverage=coverage, inbox=inbox,
-                                 confirmed=profile.confirmed, now=now)
+                                 confirmed=profile.confirmed, now=now, result_targets=targets)
                     render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable,
                                      coverage=coverage, profile=profile, window=windows.get("1"), now=now)
             st.caption("The private download includes positions, benchmark attribution, verified drawdown and recovery "

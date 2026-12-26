@@ -487,7 +487,8 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
         inventories[key] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], observed.isoformat())))
         checks[key]["filing_success_at"] = observed.isoformat()
     entries = (
-        replace(ENTRY, reason="Contract renewals cover expenses.", alternative="Check seasonal volume."),
+        replace(ENTRY, reason="Contract renewals cover expenses.", alternative="Check seasonal volume.",
+                low_usd="8", high_usd="11"),
         replace(ENTRY, basis="Revenues", usd="140"),
         replace(ENTRY, start="2027-01-01", end="2027-03-31", usd="77777"),
         replace(ENTRY, ticker=second.ticker, sec_cik=second.sec_cik, basis="Revenues", usd="0",
@@ -511,6 +512,7 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     assert any("2 of 4 holdings" in c.value and "locked estimates" in c.value for c in app.caption)
     explanations = [t.value for t in app.text if "Revenue effect" in t.value]
     assert any("Contract renewals cover expenses." in t.value and "Check seasonal volume." in t.value for t in app.text)
+    assert any("My range · USD 8 to 11 · USD 2 above my range" in c.value for c in app.caption)
     assert len(explanations) == 1
     assert all(fragment in explanations[0] for fragment in (
         "FICT", "2025-09-30", "Net income", "+$3.00", "Revenue effect −$0.71", "Margin effect +$3.71",
@@ -518,10 +520,51 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     checks[KEY]["filing_success_at"] = _NOW.isoformat()  # Different from the retained packet.
     table = comparisons()
     assert ">FICT</th>" not in table and ">MOCK</th>" in table
+    assert not any("above my range" in c.value for c in app.caption)
     assert not any("Revenue effect" in t.value for t in app.text)
     app.radio(key="hp-post-period").set_value("Fiscal years")
     assert not comparisons()
     assert (review, entries) == original
+
+
+def test_daily_review_opens_the_exact_estimate_and_rechecks_before_switching_issuers(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+    from test_online_research_tools import reseal_inventory
+    from test_verified_workbench_evidence import _staggered_issuer
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    saved, inventories = review
+    second = (OTHER.ticker, OTHER.sec_cik)
+    saved[second] = _snapshot(_staggered_issuer(saved[KEY]["context"]))
+    for key in (KEY, second):
+        old = saved[key]["context"]["filing_inventory"]
+        stamp = (_NOW - timedelta(hours=1)).isoformat()
+        inventories[key] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
+        checks[key]["filing_success_at"] = stamp
+    entries = (ENTRY, replace(ENTRY, ticker=second[0], sec_cik=second[1], basis="Revenues", usd="141",
+                              start="2025-06-29", end="2025-09-28", reason="Check renewals at this issuer."))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: entries)
+    app = _open(tmp_path)
+    target = "hp-daily-results-" + second[1]
+    assert "2025-09-28" in app.button(key=target).label
+    _render(app)
+    app.radio(key="hp-post-period").set_value("Fiscal years")
+    _render(app)
+    app.button(key=target).click().run()
+    assert not app.exception and app.radio(key="hp-post-period").value == "Direct quarters"
+    assert app.selectbox(key="hp-post-issuer").value == second
+    assert any("Check renewals at this issuer." in t.value for t in app.text)
+    assert any(b.proto.url == inventories[second]["latest"]["quarterly"]["source_url"]
+               and b.proto.label == "Open MOCK 10-Q" for b in app.get("link_button"))
+    app.button(key=target).click()
+    checks[second]["filing_success_at"] = _NOW.isoformat()
+    app.run()
+    assert not app.exception and not any(b.key == target for b in app.button)
+    assert any("Results changed" in w.value for w in app.warning)
+    assert not any(s.key == "hp-post-issuer" for s in app.selectbox)
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
 
 
 def test_challenge_distinguishes_personal_beats_from_growth_and_withholds_changed_evidence(

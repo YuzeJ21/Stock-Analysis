@@ -11,6 +11,7 @@ _IGNORE = frozenset("""
     and the for from this that these those with but because could have will would should were was after
     before above below than into more less when then not due did does are may about under over our its which
     year years quarter quarterly company growth increase increased higher decrease decreased lower change
+    rise rises rose rising fall falls fell falling decline declined grow grew growing down never cannot
     reported results estimate expect expected check guidance usd million billion
 """.split())
 
@@ -20,9 +21,9 @@ def _terms(text):
                      if (len(t) > 2 or t in {"ai", "ad", "ev", "fx"}) and t not in _IGNORE)
 
 
-def _rank(text, notes):
+def _rank(text, notes, *, exclude=()):
     """Cosine similarity on binary word counts with inverse document frequency within this release."""
-    query = _terms(text)
+    query = _terms(text).difference(exclude)
     if not query:
         return []
     documents = {note: _terms(note[1]) for note in notes}
@@ -56,21 +57,32 @@ def render_explanation_search(st, figure, summary, anchor, now, evidence):
         return
     locked = _utc_timestamp(entry.saved_at)
     st.caption(f"{entry.ticker} · Locked {locked:%Y-%m-%d} · Release {summary['released']} · "
-               "Ranks transcribed notes dated on or after publication by shared words, favoring rarer terms. "
-               "These notes can include guidance. A match can also contradict your explanation.")
+               "Searches notes dated from publication onward for words unique to each explanation. "
+               "Rarer matches rank higher. A note can include guidance or contradict your reasoning.")
+    shared = _terms(entry.reason) & _terms(entry.alternative)
     results = {}
     for label, query in (("Original assumption", entry.reason), ("Alternative", entry.alternative)):
-        ranked = _rank(query, notes)
-        if not ranked:
-            st.caption(f"{label} · No matching terms in the dated notes.")
-            continue
-        note, words = ranked[0]
-        results.setdefault(note, []).append(f"{label} · Matched words · {', '.join(words)}")
+        ranked = _rank(query, notes, exclude=shared)
+        distinct = _terms(query) - shared
+        missing = distinct.difference(*(words for _, words in ranked))
+        if missing:
+            st.text(f"{label} · Words not found in these notes · {', '.join(sorted(missing))}", width="stretch")
+        elif not distinct:
+            st.caption(f"{label} · No distinct search terms.")
+        if ranked:
+            note, words = ranked[0]
+            results.setdefault(note, []).append(f"{label} · Matched words · {', '.join(words)}")
+    if not results:
+        st.caption("These word matches cannot distinguish the explanations. "
+                   "Check negation, direction and figures in the original wording.")
+        if ranked := _rank(" ".join(sorted(shared)), notes):
+            note, words = ranked[0]
+            results[note] = [f"Shared wording only · {', '.join(words)}"]
     for index, ((day, text, url), labels) in enumerate(results.items()):
         st.text("\n".join(labels + [text]), width="stretch")
         st.link_button(f"{entry.ticker} · Note source · {day}", url, key=f"{key}-{index}")
         if len(labels) > 1:
             st.caption("Both explanations point to the same note. Count it only once.")
     if results:
-        st.caption("What observation would distinguish these explanations? Check the cited wording "
-                   "and period before recording a judgment.")
+        st.caption("Which observation would distinguish these explanations? A missing word is not evidence "
+                   "against a claim. Check the source and period before recording a judgment.")
