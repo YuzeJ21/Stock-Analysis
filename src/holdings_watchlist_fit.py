@@ -1,5 +1,8 @@
 """Owner-led comparison of unheld watchlist names with existing business assumptions."""
+from dataclasses import dataclass
+from decimal import Decimal
 from hashlib import sha256
+from itertools import pairwise
 
 from src import holdings_review as view
 from src.company_sec_online_preview import REVENUE_LABELS, _utc_timestamp
@@ -10,6 +13,7 @@ from src.holdings_explanation_search import _terms
 from src.holdings_fundamentals import _amount, reconcile_period
 from src.holdings_intelligence import _recorded, render_thesis_context
 from src.holdings_post_earnings import _checked_inventory, _filing
+from src.holdings_scenarios import scenario_rate
 from src.monitor_brief import note_query
 from src.verified_workbench_evidence import _private_evidence_available
 
@@ -106,6 +110,39 @@ def _paths(candidate, linked, checks, as_of, now):
     return paths
 
 
+@dataclass(frozen=True)
+class SharedSession:
+    day: str
+    candidate: Decimal
+    holdings: tuple[Decimal, ...]
+
+    @property
+    def all_fell(self):
+        return bool(self.holdings) and all(value < 0 for value in self.holdings)
+
+
+def _shared_sessions(paths, ticker):
+    """Use only the aligned closes from _paths. The candidate never enters the linked group."""
+    def changes(series):
+        prices = (Decimal(str(p)) for p in series)
+        return tuple((b - a) * 100 / a for a, b in pairwise(prices))
+
+    candidate = changes(paths[ticker])
+    linked = [changes(path) for name, path in paths.items() if name != ticker]
+    return tuple(SharedSession(day, move, tuple(others)) for day, move, *others in
+                 zip(paths[ticker].index[1:], candidate, *linked, strict=True))
+
+
+def _window_row(label, sessions):
+    joint = [s.candidate for s in sessions if s.all_fell]
+    rest = [s.candidate for s in sessions if not s.all_fell]
+    fell = f"{sum(v < 0 for v in joint)} of {len(joint)}" if joint else "—"
+    return (label, f"{len(joint)} of {len(sessions)}", fell,
+            scenario_rate(sum(joint) / len(joint)) if joint else "—",
+            scenario_rate(sum(rest) / len(rest)) if rest else "—",
+            scenario_rate(min(joint)) if joint else "—")
+
+
 def _co_movement(st, candidate, linked, checks, profile, now):
     paths = _paths(candidate, linked, checks, profile.as_of, now)
     if not paths:
@@ -113,7 +150,6 @@ def _co_movement(st, candidate, linked, checks, profile, now):
                    "and every linked holding. You can still compare the business assumptions.")
         return
     ticker = candidate.ticker
-    falling = {name: prices.diff().iloc[1:] < 0 for name, prices in paths.items()}
     rows = []
     for stock in linked:
         name = stock.ticker
@@ -122,13 +158,30 @@ def _co_movement(st, candidate, linked, checks, profile, now):
         coefficient = "—" if value is None else f"{round(value, 2) or 0:.2f}".replace("-", "−")
         rows.append((f"{ticker} / {name}", coefficient, f"{pair['down_together']} of 21"))
     st.html(view._wrap(view._table("Watchlist co-movement", ("Pair", "Daily return correlation", "Both fell"), rows)))
-    together = falling[linked[0].ticker].copy()
-    for company in linked[1:]:
-        together &= falling[company.ticker]
-    days = int(together.sum())
-    if days:
-        also = int((together & falling[ticker]).sum())
-        st.caption(f"{ticker} also fell on {also} of {days} sessions when all linked holdings fell.")
+    sessions = _shared_sessions(paths, ticker)
+    joint = [s for s in sessions if s.all_fell]
+    if joint:
+        also = sum(s.candidate < 0 for s in joint)
+        st.caption(f"{ticker} also fell on {also} of {len(joint)} sessions when all linked holdings fell.")
+        with st.expander(f"How did {ticker} move on shared down days?"):
+            rows = [_window_row("Full 21", sessions), _window_row("Earlier 10", sessions[-20:-10]),
+                    _window_row("Latest 10", sessions[-10:])]
+            columns = ("Sessions", "All linked holdings fell", f"{ticker} also fell", "Mean on shared down days",
+                       "Mean on other days", "Lowest on shared down days")
+            st.html(view._wrap(view._table("Candidate on shared down days", columns, rows)))
+            st.caption(f"Each mean is the arithmetic average of {ticker}’s daily price changes. "
+                       "Only the linked holdings define a shared down day. The two 10-session windows "
+                       f"start on {sessions[-20].day} and {sessions[-10].day}. The oldest return is in "
+                       "the full sample only. A dash means no qualifying sessions.")
+            columns = ("Close date", ticker, *(p.ticker for p in linked))
+            rows = [(s.day, scenario_rate(s.candidate), *map(scenario_rate, s.holdings)) for s in reversed(joint)]
+            st.html(view._wrap(view._table("Shared decline sessions", columns, rows)))
+            st.caption("Close-to-close price changes exclude dividends. Split checks cannot verify the "
+                       "adjustment basis. Small samples can be dominated by a single move.")
+            with st.container(horizontal=True):
+                for company in (candidate, *linked):
+                    key = company.ticker, company.sec_cik
+                    st.link_button(f"{key[0]} · Price source", checks[key]["price_url"], key="hp-fit-price-" + key[1])
     else:
         st.caption("No session had declines in every linked holding. There is no joint decline to compare.")
     dates = paths[ticker].index

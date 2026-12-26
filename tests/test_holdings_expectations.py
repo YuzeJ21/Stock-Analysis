@@ -239,6 +239,56 @@ def test_range_boundaries_and_mixed_private_history_preserve_original_lesson_ids
             replace(ENTRY, low_usd=low, high_usd=high)
 
 
+def test_lock_a_review_condition_separately_from_the_forecast_and_hold_unverified_results(tmp_path, monkeypatch):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    app = _open(tmp_path, BEFORE.date())
+    app.date_input[0].set_value(date.fromisoformat(ENTRY.start))
+    app.date_input[1].set_value(date.fromisoformat(ENTRY.end))
+    app.text_input[0].set_value("10")
+    app.text_input[1].set_value("Acquisition costs stay elevated.")
+    next(w for w in app.selectbox if w.label == "Revisit if reported amount is").select("Above")
+    next(w for w in app.text_input if w.label == "Review threshold in full USD").set_value("12.99")
+    app.date_input[2].set_value(date(2025, 8, 1))
+    app.button[0].click().run()
+    assert not app.exception and "after quarter end" in _text(app) and not _path(tmp_path).exists()
+    app.date_input[2].set_value(date(2025, 11, 10))
+    next(b for b in app.button if b.label == "Preview before locking").click().run()
+    assert not app.exception and not _path(tmp_path).exists()
+    assert "Revisit if net income is above USD 12.99" in _text(app) and "Review by 2025-11-10" in _text(app)
+    app.button[0].click().run()
+    assert not app.exception and app.success
+    (saved,), _ = review.expectations(tmp_path)
+    assert (saved.review_when, saved.review_usd, saved.review_by) == ("Above", "12.99", "2025-11-10")
+    raw = _path(tmp_path).read_bytes()
+    assert json.loads(raw)["schema"] == "holding-expectations-v5"
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(_context())})
+    assert "Review condition met" in _text(app) and "Difference +3" in _text(app)
+    app.session_state["incomplete"] = {KEY}
+    app.run()
+    assert not app.exception and "Review condition met" not in _text(app)
+    assert "Review date passed · result currently unverified" in _text(app)
+    assert _path(tmp_path).read_bytes() == raw
+
+
+def test_review_condition_keeps_exact_boundaries_and_legacy_assessment_ids():
+    old = replace(ENTRY, lesson_ref="c" * 64, lesson_change="Use the lower bound.", before_lesson_usd="13")
+    tested = replace(old, review_when="Below", review_usd="0", review_by="2025-11-05")
+    assert review._packet((old,))["schema"] == "holding-expectations-v4"
+    assert review._packet((old, tested))["entries"][0] == old.identity_fields()
+    assert not any(field.startswith("review_") for field in old.identity_fields())
+    assert old.test_result(Decimal(0)) is None
+    assert tested.test_result(Decimal("-0.01")) is True and tested.test_result(Decimal(0)) is False
+    assert replace(tested, review_when="Above").test_result(Decimal(0)) is False
+    assert replace(tested, review_when="Above").test_result(Decimal("0.01")) is True
+    for when, amount, due in (("Above", "", ""), ("", "5", ""), ("Above", "5.01", "2025-09-30"),
+                              ("Below", "0", "2025-02-29"), ("Below", "NaN", ""), ("Below", None, ""),
+                              ("Below", "2.001", ""), ("Around", "10", ""), ("", "", "2025-10-15")):
+        with pytest.raises(ValueError):
+            replace(ENTRY, review_when=when, review_usd=amount, review_by=due)
+
+
 def test_continue_a_quarter_in_the_same_session_without_retyping_dates_or_carrying_amount(tmp_path, monkeypatch):
     _held(tmp_path)
     monkeypatch.setattr(review, "_now", lambda: BEFORE)
@@ -252,7 +302,8 @@ def test_continue_a_quarter_in_the_same_session_without_retyping_dates_or_carryi
     assert "2025-07-01 to 2025-09-30" in coverage and "Net income" in coverage and "Open" in coverage
     quarter = next(s for s in app.selectbox if s.label == "Fiscal dates")
     quarter.select(quarter.options[1]).run()
-    assert not app.exception and not app.date_input and not app.text_input[0].value
+    assert not app.exception and [d.label for d in app.date_input] == ["Review by (optional)"]
+    assert not app.text_input[0].value
     figure = next(s for s in app.selectbox if s.label == "US GAAP figure")
     assert "Net income" not in figure.options and "Revenue" in figure.options
     assert review.expectations(tmp_path)[0] == (ENTRY,)
@@ -375,8 +426,10 @@ def test_changing_fiscal_dates_cannot_carry_rejected_estimate_and_bounds_to_anot
     app = _open(tmp_path, BEFORE.date())
     app.date_input[0].set_value(date.fromisoformat(ENTRY.start))
     app.date_input[1].set_value(date.fromisoformat(ENTRY.end)).run()
-    for widget, value in zip(app.text_input, ("10", "Renewals", "Price mix", "7", "9"), strict=True):
+    next(w for w in app.selectbox if w.label == "Revisit if reported amount is").select("Below")
+    for widget, value in zip(app.text_input, ("10", "Renewals", "Price mix", "6", "7", "9"), strict=True):
         widget.set_value(value)
+    app.date_input[2].set_value(date(2025, 11, 1))
     app.button[0].click().run()
     assert not app.exception and "include your estimate" in _text(app)
     assert app.text_input[1].value == "Renewals" and app.text_input[-1].value == "9"
@@ -388,6 +441,8 @@ def test_changing_fiscal_dates_cannot_carry_rejected_estimate_and_bounds_to_anot
     app.button[0].click().run()
     assert not app.exception and not _path(tmp_path).exists()
     assert all(w.value == "" for w in app.text_input)
+    assert app.date_input[2].value is None
+    assert next(w for w in app.selectbox if w.label == "Revisit if reported amount is").value == "Off"
     assert app.date_input[0].value == date(2025, 10, 1)
     assert app.date_input[1].value == date(2025, 12, 31)
     app.text_input[0].set_value("13")

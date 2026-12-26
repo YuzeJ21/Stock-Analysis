@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timezone
+from functools import cached_property
 from html import escape
 from math import isfinite
 from urllib.parse import urlencode
@@ -15,7 +16,7 @@ from src.holdings_cash_quality import CashBridge, EarlierCash, cash_bridge
 from src.online_filing_context import same_filing_metadata, validated_filing_inventory
 from src.online_research_context_store import _timestamp, _validate_snapshot
 from src.personal_research_list import _workbench_query
-from src.reported_earnings import attach_reported_earnings
+from src.reported_earnings import _qualified_fields, attach_reported_earnings
 from src.sec_operating_drivers_ui import _topics
 from src.verified_workbench_evidence import _private_evidence_available, _verified_periods, accession_counts
 
@@ -92,6 +93,90 @@ def filing_versions_retained(saved, checked, kind, end, accession):
                 and all(same_filing_metadata(a, b) for a, b in zip(before, after, strict=True)))
 
 
+def _quarter_fields(context, quarter):
+    receipts = [item for item in context["source_receipts"] if isinstance(item, Mapping)
+                and item.get("source") == "companyfacts_identity"]
+    if len(receipts) != 1:
+        return {}
+    source = dict(period_start=quarter.start, period_end=quarter.end, filed=quarter.filed,
+                  accession=quarter.accession, form=quarter.form)
+    observations = context["business_trend"].get("reported_earnings") or {}
+    return _qualified_fields(observations.get("quarterly:" + quarter.end), source, receipts[0],
+                             context["ticker"], context["sec_cik"])
+
+
+@dataclass(frozen=True)
+class QuarterSources:
+    """One render only. Older saves can invalidate the latest figures but never supply missing ones."""
+    latest: dict
+    retained: tuple
+
+    @cached_property
+    def observations(self):
+        scope = {k: self.latest[k] for k in ("ticker", "sec_cik", "profile_key")}
+        result = {}
+        for save in self.retained:
+            try:
+                context = _validate_snapshot(save, scope=scope)["context"]
+                observed, saved = _utc_timestamp(context["observed_at"]), _utc_timestamp(save["saved_at"])
+                if not observed or not saved or observed > saved:
+                    continue
+                for q in _verified_periods(context, as_of=observed, current_only=False):
+                    if q.kind == "quarterly" and q.form in ("10-Q", "10-Q/A"):
+                        result.setdefault((q.end, q.accession), []).append(
+                            (saved, q, context["filing_inventory"], _quarter_fields(context, q)))
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+                continue
+        return result
+
+    def disputed(self, period, context, checked, cutoff):
+        conflicts = set()
+        current = period.facts | _quarter_fields(context, period)
+        for saved, other, inventory, earnings in self.observations.get((period.end, period.accession), ()):
+            if saved > cutoff or not _source_retained(other, inventory, checked):
+                continue
+            earlier = other.facts | earnings
+            for field in current.keys() & earlier.keys():
+                if (other.start != period.start or other.currency != period.currency
+                        or earlier[field] != current[field]):
+                    conflicts.add(field)
+        return frozenset(conflicts)
+
+
+def quarter_sources(snapshots, versions):
+    result = dict(snapshots)
+    for key, latest in snapshots.items():
+        retained = tuple(s for s in (versions or {}).get(key, ()) if s is not latest)
+        if latest and retained:
+            result[key] = QuarterSources(latest, retained)
+    return result
+
+
+def latest_snapshot(source):
+    return source.latest if isinstance(source, QuarterSources) else source
+
+
+def _without_disputes(period, conflicts):
+    if not conflicts:
+        return period
+    return replace(period, facts={k: v for k, v in period.facts.items() if k not in conflicts})
+
+
+def checked_history(source, checked, today, *, cutoff=None):
+    """Use after the latest snapshot and current inventory have passed issuer validation."""
+    context = latest_snapshot(source)["context"]
+    history = _verified_periods(context, as_of=_utc_timestamp(context["observed_at"]), current_only=False)
+    disputes = {}
+    if isinstance(source, QuarterSources):
+        cutoff = cutoff or min(datetime.combine(today, time.max, tzinfo=timezone.utc), datetime.now(timezone.utc))
+        for period in history:
+            if period.kind == "quarterly" and (held := source.disputed(period, context, checked, cutoff)):
+                # A single filing can also supply the comparative quarter a year earlier.
+                disputes[period.end, period.accession] = held
+        history = [_without_disputes(p, disputes.get((p.end, p.accession))) for p in history]
+    return history, disputes
+
+
 def conflicting_facts(saves, checked, periods, cutoff):
     """Compare the same filed facts across retained observations, even those without peer prices."""
     scope = dict(profile_key="local", ticker=checked["ticker"], sec_cik=checked["sec_cik"])
@@ -162,9 +247,10 @@ def _earlier_cash(prior, previous, history, saved, checked):
         return EarlierCash(older.end, older.source_url, bridge.prior, margin.value)
 
 
-def _period_row(context, period, history, checked):
+def _period_row(context, period, history, checked, conflicts=()):
+    earnings = {k: v for k, v in _earnings(context, period).items() if k not in conflicts}
+    period = _without_disputes(period, conflicts)
     metrics = _metrics((period,))
-    earnings = _earnings(context, period)
 
     def value(key):
         return metrics[key].value if key in metrics else None
@@ -219,7 +305,7 @@ def _review(issuer, snapshot, profile_key, today, inventory):
         return (), checked, "No saved Workbench statements."
     try:
         scope = dict(ticker=issuer.ticker, sec_cik=issuer.sec_cik, profile_key=profile_key)
-        context = _validate_snapshot(snapshot, scope=scope)["context"]
+        context = _validate_snapshot(latest_snapshot(snapshot), scope=scope)["context"]
         observed = _utc_timestamp(context["observed_at"])
         if observed is None or observed > cutoff:
             raise ValueError("Invalid observation")
@@ -231,20 +317,25 @@ def _review(issuer, snapshot, profile_key, today, inventory):
 
         # Current-only here means latest at the time of capture, not current today.
         latest = _verified_periods(context, as_of=observed, current_only=True)
-        history = _verified_periods(context, as_of=observed, current_only=False)
+        history, disputes = checked_history(snapshot, checked, today, cutoff=cutoff)
         saved_counts = accession_counts(saved)
         checked_counts = accession_counts(checked)
         rows, holds = [], []
         for kind, label in (("quarterly", "Quarter"), ("annual", "Year")):
             anchor = checked["latest"][kind]
             original = saved["latest"][kind]
-            candidates = [p for p in latest if p.kind == kind and p in history]
+            candidates = [p for p in latest if p.kind == kind
+                          and _without_disputes(p, disputes.get((p.end, p.accession))) in history]
             if ((anchor and checked_counts[anchor["accession"]] != 1)
                     or (original and saved_counts[original["accession"]] != 1)):
                 holds.append(f"{label} has an ambiguous filing identifier. Check the filing history.")
             elif (len(candidates) == 1 and anchor and original and same_filing_metadata(anchor, original)):
                 if _source_retained(candidates[0], saved, checked):
-                    rows.append(_period_row(context, candidates[0], history, checked))
+                    conflicts = disputes.get((candidates[0].end, candidates[0].accession), ())
+                    if conflicts:
+                        fields = ", ".join(sorted(f.replace("_", " ") for f in conflicts))
+                        holds.append(f"{label} · Retained copies disagree about {fields}.")
+                    rows.append(_period_row(context, candidates[0], history, checked, conflicts))
                 else:
                     holds.append(f"{label} filing versions changed or are incomplete. Refresh statements.")
             elif anchor and anchor["amendment"]:
@@ -332,7 +423,7 @@ def render_holdings_fundamentals(st, issuers, snapshots, *, today, project_root=
         snapshot = snapshots.get(key)
         periods, inventory, issue = _review(issuer, snapshot, profile_key, today, (inventories or {}).get(key))
         topics = _topics(project_root, profile_key, issuer.sec_cik) if project_root is not None else ()
-        reviews.append((issuer, snapshot, periods, inventory, issue, topics))
+        reviews.append((issuer, latest_snapshot(snapshot), periods, inventory, issue, topics))
 
     st.markdown("**Saved Workbench financials**")
     kinds = {row.kind for _, _, periods, *_ in reviews for row in periods}

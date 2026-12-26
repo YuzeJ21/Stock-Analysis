@@ -105,6 +105,17 @@ def test_compare_unheld_company_with_current_saved_links_then_change_sheet(tmp_p
                and "2026-11-09" in t.value for t in app.text)
     assert any("10 of 10" in t.value for t in app.caption)
 
+    def stress():
+        return "".join(h.proto.body for h in app.get("html") if "Candidate on shared down days" in h.proto.body)
+
+    assert all(s in stress() for s in ("All linked holdings fell", "10 of 21", "10 of 10", "−4.76%", "+5.00%",
+                                       "Earlier 10", "Latest 10"))
+    assert {b.proto.url for b in app.get("link_button") if b.label.endswith("· Price source")} == {
+        checks[k]["price_url"] for k in (key, *held[:2])}
+    details, = [h.proto.body for h in app.get("html") if "Shared decline sessions" in h.proto.body]
+    assert all(t in details for t in ("TEST", "FICT", "MOCK")) and "SAMP" not in details
+    assert details.count("<tr>") == 11
+
     def fundamentals():
         return "".join(h.proto.body for h in app.get("html") if "Watchlist business changes" in h.proto.body)
 
@@ -115,11 +126,14 @@ def test_compare_unheld_company_with_current_saved_links_then_change_sheet(tmp_p
     assert any(w.proto.url.endswith("/report.htm") and "TEST" in w.proto.label for w in app.get("link_button"))
     next(s for s in app.selectbox if s.label == "Saved assumption to test").select(1)
     assert not render() and "FICT" not in fundamentals() and "TEST" in fundamentals()
+    assert not stress()
     assert not any("Supply eases." in t.value for t in app.text)
     next(s for s in app.selectbox if s.label == "Saved assumption to test").select(0)
     assert render() and "FICT" in fundamentals()
     checks[key]["price_status"] = "stale"
     assert not render() and any(summary in t.value for t in app.text)
+    assert not stress()
+    assert not any(b.label.endswith("· Price source") for b in app.get("link_button"))
     assert any("matching closes" in t.value for t in app.caption)
     assert "+25.00%" in fundamentals()
     conflicting = _context()
@@ -283,6 +297,31 @@ def test_held_thesis_uses_only_current_revision_and_dates_conflicting_evidence(t
                                      "Recorded after review", "Cash flows"))
     assert not any(row.summary in texts for row in (old, other, future))
     assert original == path.read_bytes()
+
+
+def test_watchlist_down_days_separate_the_two_windows_and_never_count_flat_closes_as_falls():
+    from src.holdings_watchlist_fit import _paths, _shared_sessions, _window_row
+
+    now = datetime.combine(TODAY, time(22), timezone.utc)
+    names = (A, B, C)
+    # The first close-to-close move and just two of the last ten are shared declines.
+    candidate = [100, 110] + [110] * 10 + [99, 99, 99, 99, 99, 99, 99, 99, 99, 99]
+    one = list(range(200, 178, -1))
+    two = [80, 79] + [79] * 10 + [78, 77] + [77] * 8
+
+    def sessions(prices):
+        checks = {p.identity: dict(_check(p, list(zip(DAYS, path, strict=True))), last_split=None)
+                  for p, path in zip(names, prices, strict=True)}
+        paths = _paths(A, (B, C), checks, DAYS[0], now)
+        return _shared_sessions(paths, A.ticker)
+
+    days = sessions((candidate, one, two))
+    assert len(days) == 21
+    assert _window_row("Full", days)[1:4] == ("3 of 21", "1 of 3", "0.00%")
+    assert _window_row("Earlier", days[-20:-10])[1:] == ("0 of 10", "—", "—", "0.00%", "—")
+    assert _window_row("Latest", days[-10:])[1:] == ("2 of 10", "1 of 2", "−5.00%", "0.00%", "−10.00%")
+    assert _window_row("Full", sessions((candidate, one, one)))[4] == "—"
+    assert _window_row("Full", sessions((candidate, one, [100] * 22)))[1:3] == ("0 of 21", "—")
 
 
 def test_candidate_price_comparison_withholds_gaps_splits_and_different_dates():

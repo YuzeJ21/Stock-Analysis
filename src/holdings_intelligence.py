@@ -33,6 +33,12 @@ def _recorded(entry):
     return _parse_timestamp("recorded_at", entry.recorded_at).astimezone(timezone.utc)
 
 
+def latest_thesis_item(thesis, rows, now):
+    """Use the same active revision and UTC cutoff for display and local evidence searches."""
+    return next((r for r in reversed(rows) if r.thesis_id == thesis.thesis_id
+                 and _recorded(thesis) < _recorded(r) <= now), None)
+
+
 def render_thesis_context(st, issuer, follow, now):
     """Display only the active revision's notes. Publication and owner recording have distinct dates."""
     journal = follow.journal
@@ -56,8 +62,7 @@ def render_thesis_context(st, issuer, follow, now):
         review = None
     for label, rows in (("Supports", journal.supporting_evidence), ("Challenges", journal.conflicting_evidence),
                         ("Revisit if", journal.invalidation_conditions)):
-        item = next((r for r in reversed(rows) if r.thesis_id == thesis.thesis_id
-                     and _recorded(thesis) < _recorded(r) <= now), None)
+        item = latest_thesis_item(thesis, rows, now)
         if not item:
             continue
         when = "Recorded after review" if review and _recorded(item) > _recorded(review) else "Recorded"
@@ -165,8 +170,8 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
             if key in prior_checks:
                 reading = (None, "Refresh filings before checking the KPI. The latest check is incomplete.", None)
             else:
-                reading, item.prior_kpi = threshold_evidence(issuer, choices[key], rules[key], snapshots.get(key),
-                                                            inventories.get(key), now.date())
+                reading, item.prior_kpi = threshold_evidence(
+                    issuer, choices[key], rules[key], snapshots.get(key), inventories.get(key), now.date())
             if reading[0]:
                 item.reasons.append("KPI threshold met")
             elif reading[0] is None:

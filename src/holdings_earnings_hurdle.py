@@ -337,6 +337,39 @@ def _comparison_issue(issuer, original, saves, inventory, subject, now):
     return annual_pair_conflict(before, after, points)
 
 
+def _earnings_progress(st, original, subject, fixed, updated):
+    """Compare the next filed year with the saved path before repricing the exit target."""
+    record, _, old, end, cases = original
+    base, actual = _numbers(old["eps"], subject["eps"])
+    rows, higher = [], []
+    with localcontext() as precision:
+        precision.prec = 60
+        for (multiple, target, growth), (_, _, remaining), (_, current, pace) in zip(
+                cases, fixed, updated, strict=True):
+            reference = base * (1 + growth / 100)
+            if (actual > reference and pace > growth
+                    and scenario_dollars(actual) != scenario_dollars(reference)
+                    and scenario_rate(pace) != scenario_rate(growth)):
+                higher.append(_multiple(multiple))
+            rows.append((_multiple(multiple), scenario_dollars(reference), scenario_dollars(actual),
+                         scenario_dollars(actual - reference, signed=True), scenario_dollars(target),
+                         scenario_rate(remaining), scenario_dollars(current), scenario_rate(pace)))
+    st.markdown(f"**EPS progress against the saved path · {subject['period_end']}**")
+    st.caption(f"The reference assumes constant annual growth from the original diluted EPS to the "
+               f"saved target for {end}. It is a calculated comparison, separate from your forecasts. "
+               f"The gap is filed EPS minus the reference. Both growth rates start from filed EPS and "
+               f"cover {record.years - 1} remaining fiscal period{'s' if record.years > 2 else ''}.")
+    columns = ("Exit P/E", "Reference EPS", "Filed EPS", "Gap", "Saved exit EPS", "Still needed / year",
+               "Updated exit EPS", "Now needed / year")
+    st.html(view._wrap(view._table("EPS progress against the saved path", columns, rows)))
+    st.caption(f"The updated target uses the {subject['price_date']} close and time left with the saved "
+               "price change and exit multiples. Draft edits are excluded.")
+    if higher:
+        st.caption(f"At {' and '.join(higher)}, filed EPS was above the reference. The updated target still "
+                   "requires faster growth than the original pace. What change in sales, margins or diluted "
+                   "shares could support it?")
+
+
 def _sales_revisit(st, original, saves, inventory, latest_cases, now):
     """Hold the original operating plan fixed while updating annual sales and then the price path."""
     record, before, old, end, original_cases = original
@@ -459,14 +492,20 @@ def _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefi
         if not same_year:
             add("Update reported EPS only", old["price"], subject["eps"], earlier, years)
             add("One fewer fiscal period", old["price"], subject["eps"], earlier, remaining)
+            fixed = steps[-1][1]
         if earlier != close:
             add("Shorten price horizon", old["price"], subject["eps"], close, remaining)
             add("Update close", subject["price"], subject["eps"], close, remaining)
     except ValueError:
         st.caption("The updated earnings requirement falls outside the supported range.")
         return
-    if not same_year and record.operating:
-        _sales_revisit(st, original, saves, inventory, steps[-1][1], now)
+    if not same_year:
+        if _utc_timestamp(record.saved_at).date() >= _iso_date(subject["period_end"]):
+            st.caption("Annual progress withheld. The assumptions were saved on or after the fiscal year’s last day.")
+        else:
+            _earnings_progress(st, original, subject, fixed, steps[-1][1])
+            if record.operating:
+                _sales_revisit(st, original, saves, inventory, steps[-1][1], now)
     same_exit = _anniversary(_iso_date(subject["period_end"]), remaining) == end
     if same_exit and all(value is None for value in inputs):
         fields = {prefix + "-years": remaining, prefix + "-rate": float(rate),

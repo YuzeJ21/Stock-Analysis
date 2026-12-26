@@ -4,8 +4,9 @@ from hashlib import sha256
 
 from src import holdings_review as view
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
-from src.holdings_estimate_outcomes import _previous_lesson
+from src.holdings_estimate_outcomes import _previous_lesson, lesson_reference
 from src.holdings_expectations import _INCOME, _direct_quarter, _income_effects, prior_year_estimate_basis
+from src.holdings_fundamentals import latest_snapshot
 from src.holdings_scenarios import scenario_rate
 
 
@@ -112,6 +113,33 @@ def _lesson_comparison(old, current):
     return headers, rows, note
 
 
+def _revision_result(st, figure):
+    """Compare both amounts on a single verified result. No causal attribution."""
+    entry = figure.entry
+    if not entry.lesson_ref:
+        st.caption("Use of this lesson was not recorded. It was available before the forecast was locked.")
+        return
+    if not entry.before_lesson_usd:
+        st.caption("You recorded a change in reasoning with no earlier amount to compare.")
+        return
+    initial = Decimal(entry.before_lesson_usd)
+    rows = []
+    for name, value in (("Earlier amount", initial), ("Locked estimate", figure.target)):
+        gap = figure.reported - value
+        rows.append((name, entry.end, view.exact_usd(value), view.exact_usd(figure.reported),
+                     view.exact_usd(gap, signed=True), view.exact_usd(abs(gap))))
+    columns = ("Same quarter", "Quarter end", figure.label, "Reported", "Gap", "Absolute error")
+    st.html(view._wrap(view._table("Same-quarter forecast revision", columns, rows)))
+    saved = figure.error_saved(initial)
+    if saved:
+        direction = "reduced" if saved > 0 else "increased"
+        result = f"The revision {direction} absolute error by {view.exact_usd(abs(saved))}."
+    else:
+        result = "The absolute error was unchanged."
+    st.caption(result + " Both amounts were recorded together at lock. This comparison cannot establish "
+               "what caused the difference.")
+
+
 def _recall(st, issuer, comparison, entries, snapshot, inventory, now, root):
     for current in comparison.figures:
         entry = current.entry
@@ -122,11 +150,16 @@ def _recall(st, issuer, comparison, entries, snapshot, inventory, now, root):
         except (ValueError, OSError, RecursionError):
             st.caption("The earlier assessment could not be verified. Check Notes.")
             continue
+        if entry.lesson_ref and (not prior or lesson_reference(prior[1]) != entry.lesson_ref):
+            st.caption(f"{current.label} · Cannot verify the lesson linked at lock. "
+                       "Check its original assessment and filing in Notes.")
+            continue
         if not prior:
             continue
         old, row, url = prior
         st.markdown(f"**{current.label} · What had I planned to test?**")
         st.text(f"Lesson recorded {row.reviewed_at[:10]} · {row.learning}", width="stretch")
+        _revision_result(st, current)
         if entry.reason:
             st.text(f"Assumption locked {entry.saved_at[:10]} · {entry.reason}", width="stretch")
         headers, rows, note = _lesson_comparison(old, current)
@@ -146,7 +179,8 @@ def _recall(st, issuer, comparison, entries, snapshot, inventory, now, root):
 
 def render_challenge(st, issuer, comparison, snapshot, inventory, now, *, entries, project_root):
     """Called only for estimates already matched to the selected, recently checked original 10-Q."""
-    scope = snapshot["snapshot_id"], inventory["packet_digest"], comparison.figures
+    latest = latest_snapshot(snapshot)
+    scope = latest["snapshot_id"], inventory["packet_digest"], comparison.figures
     control = "hp-challenge-" + sha256(repr(scope).encode()).hexdigest()[:24]
     if not st.checkbox("Challenge my estimates against last year", key=control):
         return

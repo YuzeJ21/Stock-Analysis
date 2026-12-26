@@ -23,6 +23,114 @@ def _review(context, inventory=None):
     return _cells(FICT, _snapshot(context), inventory, NOW.date())
 
 
+def _retained(saved, original, stamp=None):
+    from src.holdings_fundamentals import quarter_sources
+    from src.online_research_context_store import _digest, _validate_snapshot
+
+    copy = _snapshot(deepcopy(original))
+    copy["saved_at"] = stamp or copy["observed_at"]
+    copy.pop("snapshot_sha256")
+    copy["snapshot_sha256"] = _digest(copy)
+    _validate_snapshot(copy)
+    return quarter_sources({KEY: saved}, {KEY: [saved, copy]})[KEY]
+
+
+def test_disputes_are_period_specific_when_a_filing_also_supplies_last_year():
+    def comparative(facts, filings):
+        _prior_year(facts, filings)
+        for concept in ("Revenues", "NetIncomeLoss"):
+            rows = facts[concept]["units"]["USD"]
+            rows[-1].update(accn=rows[2]["accn"], filed=rows[2]["filed"], fy=2025)
+
+    ctx = _context(comparative)
+    saved, earlier = _snapshot(ctx), deepcopy(ctx)
+    income = earlier["business_trend"]["reported_earnings"]
+    income["quarterly:2024-09-30"]["fields"]["net_income"]["value"] = 10
+    cells = _cells(FICT, _retained(saved, earlier), ctx["filing_inventory"], NOW.date())
+    assert "Net income 13.00" in cells and "Net income +13.00" in cells
+    assert "Net income —" in cells.split("<td>")[-1] and "Revenue +30.00%" in cells
+    income["quarterly:2025-09-30"]["fields"]["diluted_eps"]["value"] = 1
+    cells = _cells(FICT, _retained(saved, earlier), ctx["filing_inventory"], NOW.date())
+    assert "Diluted EPS —" in cells and "Net income 13.00" in cells
+    assert "Net income —" in cells.split("<td>")[-1]
+
+
+def test_conflicting_copies_of_a_verified_amendment_hold_the_disputed_figure():
+    from src.holdings_expectations import _direct_quarter
+
+    def amended(facts, filings):
+        accession = "0000001234-26-000038"
+        filings.append(_filing("2025-09-30", "2026-05-01", accession, "10-Q/A"))
+        for concept in facts.values():
+            for rows in concept["units"].values():
+                for row in rows:
+                    if row["end"] == "2025-09-30":
+                        row.update(form="10-Q/A", accn=accession, filed="2026-05-01")
+
+    ctx = _context(amended)
+    saved, earlier = _snapshot(ctx), deepcopy(ctx)
+    assert "Net income 13.00" in _review(ctx)
+    earlier["business_trend"]["reported_earnings"]["quarterly:2025-09-30"]["fields"]["net_income"]["value"] = 2
+    source = _retained(saved, earlier)
+    cells = _cells(FICT, source, ctx["filing_inventory"], NOW.date())
+    assert "10-Q/A" in cells and "Revenue 130.00" in cells and "Diluted EPS 0.89" in cells
+    assert "Net income 13.00" not in cells and "Net margin 10.00%" not in cells
+    assert _direct_quarter(FICT, source, ctx["filing_inventory"], NOW, "2025-09-30")[0] is None
+
+
+def test_retained_conflicts_hold_only_the_disputed_inputs_and_their_ratios():
+    from src.holdings_expectations import _direct_quarter
+    from src.holdings_fundamentals import financial_periods
+    from src.holdings_kpi_review import threshold_evidence
+
+    ctx = _context(_prior_year)
+    saved = _snapshot(ctx)
+    inventory = ctx["filing_inventory"]
+    original = deepcopy(ctx)
+
+    def source(stamp=None):
+        return _retained(saved, original, stamp)
+
+    def signal(s, metric):
+        return threshold_evidence(FICT, metric, ("Quarter above", "0"), s, inventory, NOW.date())[0][0]
+
+    def quarter(s):
+        rows = financial_periods(FICT, s, today=NOW.date(), inventory=inventory)
+        return next(r for r in rows if r.kind == "quarterly")
+
+    periods = original["business_trend"]["periods"]
+    revenue = next(p for p in periods if p["period_end"] == "2025-09-30")["fields"]["revenue"]
+    earnings = original["business_trend"]["reported_earnings"]
+    revenue["value"] = 900
+    assert signal(source("2028-01-01T12:00:00Z"), "revenue") is True
+    s = source()
+    assert signal(s, "revenue") is None and signal(s, "operating_income_ratio") is None
+    assert signal(s, "net_income") is True
+    assert quarter(s).revenue is None and quarter(s).net_income == 13
+    assert quarter(s).cash_bridge is None and "30.00%" not in _cells(FICT, s, inventory, NOW.date())
+    report, _ = _direct_quarter(FICT, s, inventory, NOW, "2025-09-30")
+    assert "revenue" not in report.period.facts and "NetIncomeLoss" in report.figures
+    revenue["value"] = 130
+    earnings["quarterly:2025-09-30"]["fields"]["net_income"]["value"] = -5
+    s = source()
+    assert signal(s, "revenue") is True and signal(s, "net_income") is None
+    assert quarter(s).net_income is None and quarter(s).diluted_eps == .89
+    table = _cells(FICT, s, inventory, NOW.date())
+    assert "Revenue +30.00%" in table and "Net margin 10.00%" not in table and "Net income 13.00" not in table
+    earnings["quarterly:2025-09-30"]["fields"]["net_income"]["value"] = 13
+    earnings["quarterly:2024-09-30"]["fields"]["net_income"]["value"] = 7
+    s = source()
+    assert quarter(s).net_income == 13
+    last = _cells(FICT, s, inventory, NOW.date()).split("<td>")[-1]
+    assert "Revenue +30.00%" in last and "Net income —" in last and "Net margin —" in last
+    earnings["quarterly:2024-09-30"]["fields"]["net_income"]["value"] = 17
+    earnings["quarterly:2025-09-30"]["fields"]["diluted_eps"]["value"] = 1.75
+    s = source()
+    assert quarter(s).diluted_eps is None and quarter(s).net_income == 13
+    assert "Net income -4.00" in _cells(FICT, s, inventory, NOW.date())
+    assert ctx == _context(_prior_year)
+
+
 def test_revenue_profit_and_margin_changes_compare_exact_dates_and_zero_prior_income():
     context = _context(_prior_year)
     before = deepcopy(context)

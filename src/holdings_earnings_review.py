@@ -1,16 +1,15 @@
 """Quarterly changes across held companies, reconstructed from private Workbench evidence."""
 
-from collections.abc import Mapping
 from decimal import Decimal
 from html import escape
 
 from src import holdings_review as view
 from src.company_operating_metrics import _change, _metrics, _same_year_interval
-from src.company_sec_online_preview import _utc_timestamp
-from src.holdings_fundamentals import _STYLE, _amount, _earnings, _link, _review, _source_retained
+from src.holdings_fundamentals import (
+    _STYLE, _amount, _earnings, _link, _quarter_fields, _review, _source_retained, checked_history, latest_snapshot,
+)
 from src.holdings_profile import positions_enabled
-from src.reported_earnings import _adjacent_quarters, _margin_change, _net_margin, _qualified_fields
-from src.verified_workbench_evidence import _verified_periods
+from src.reported_earnings import _adjacent_quarters, _margin_change, _net_margin
 
 
 def _source(period):
@@ -46,22 +45,17 @@ def _income_change(latest, previous):
     return ("+" if delta > 0 else "") + _amount(float(delta))
 
 
-def _comparison(current, fields, margin, history, context, checked, interval):
+def _comparison(current, fields, margin, history, context, checked, interval, disputes):
     matches = [period for period in history if interval(period, current)]
     if len(matches) != 1:
         return "No comparable quarter"
     prior = matches[0]
     if not _source_retained(prior, context["filing_inventory"], checked):
         return "Earlier filing changed or amended. Refresh statements."
-    receipts = [r for r in context["source_receipts"] if isinstance(r, Mapping)
-                and r.get("source") == "companyfacts_identity"]
     previous = {}
-    if len(receipts) == 1 and "revenue" in prior.facts and prior.facts["revenue"].definition[0] == "us-gaap":
-        source = dict(period_start=prior.start, period_end=prior.end, filed=prior.filed,
-                      accession=prior.accession, form=prior.form)
-        observations = context["business_trend"].get("reported_earnings") or {}
-        previous = _qualified_fields(observations.get("quarterly:" + prior.end), source, receipts[0],
-                                     context["ticker"], context["sec_cik"])
+    if "revenue" in prior.facts and prior.facts["revenue"].definition[0] == "us-gaap":
+        previous = {k: v for k, v in _quarter_fields(context, prior).items()
+                    if k not in disputes.get((prior.end, prior.accession), ())}
     now, earlier = _metrics((current,)), _metrics((prior,))
     operating = now.get("operating_income_ratio")
     operating_change = _change(operating, earlier.get("operating_income_ratio")) if operating else "—"
@@ -78,17 +72,22 @@ def _cells(issuer, snapshot, inventory, today):
     quarter = next((row for row in periods if row.kind == "quarterly"), None)
     if quarter is None:
         return f'<td colspan="3">{escape(issue)}</td>'
-    context = snapshot["context"]
-    history = _verified_periods(context, as_of=_utc_timestamp(context["observed_at"]), current_only=False)
+    context = latest_snapshot(snapshot)["context"]
+    history, disputes = checked_history(snapshot, checked, today)
     current = next(p for p in history if p.kind == quarter.kind and p.start == quarter.start
                    and p.end == quarter.end and p.accession == quarter.accession)
     revenue = current.facts.get("revenue")
+    conflicts = disputes.get((current.end, current.accession), ())
+    if "revenue" in conflicts:
+        return ('<td colspan="3">Saved copies disagree about revenue. '
+                f'Net income {_amount(quarter.net_income)} · Diluted EPS {_amount(quarter.diluted_eps)}'
+                + _source(current) + '</td>')
     if (not revenue or revenue.definition[0] != "us-gaap" or current.currency != "USD"
             or current.form not in ("10-Q", "10-Q/A")):
         return '<td colspan="3">No verified direct-quarter US GAAP revenue in USD for this filing.</td>'
     if not _source_retained(current, context["filing_inventory"], checked):
         return '<td colspan="3">Quarterly filing changed or incomplete. Refresh statements.</td>'
-    fields = _earnings(context, current)
+    fields = {k: v for k, v in _earnings(context, current).items() if k not in conflicts}
     # A goods-only subtotal cannot establish a company-wide margin.
     margin = None if current.facts["revenue"].definition[1] == "SalesRevenueGoodsNet" else _net_margin(current, fields)
     label = "—" if margin is None else f"{margin:.2%}"
@@ -99,7 +98,7 @@ def _cells(issuer, snapshot, inventory, today):
               + f"<small>Observed {quarter.observed_at[:10]}</small>")
     if quarter.net_income is None:
         latest += "<small>No verified direct-quarter net income for this filing.</small>"
-    comparisons = [_comparison(current, fields, margin, history, context, checked, interval)
+    comparisons = [_comparison(current, fields, margin, history, context, checked, interval, disputes)
                    for interval in (_adjacent_quarters, _same_year_interval)]
     return "".join(f"<td>{cell}</td>" for cell in (latest, *comparisons))
 

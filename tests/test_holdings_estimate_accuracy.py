@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 import re
 
 import pytest
@@ -112,6 +113,50 @@ def test_forecast_comparison_uses_only_paired_errors_and_a_public_prior_at_lock(
     app.run()
     assert not app.exception and all(r[3].startswith("0 of ") for r in _summary(app, title))
     assert _path(tmp_path).read_bytes() == original
+
+
+def test_revision_history_pairs_each_change_with_one_result_and_counts_unscored_links(tmp_path, monkeypatch):
+    from src import holdings_estimate_outcomes as lessons
+    from test_research_outcome_review import _outcome
+
+    _held(tmp_path)
+    lesson = _outcome(ticker="FICT", profile_key="local")
+    linked = dict(lesson_ref=lessons.lesson_reference(lesson), lesson_change="Recheck retention.")
+    old = replace(FIRST, start="2024-01-01", end="2024-03-31", saved_at="2023-12-20T10:00:00Z")
+    ctx = _context()
+    source = ctx["filing_inventory"]["latest"]["quarterly"]["source_url"]
+    prior = review.MatchedEstimate(old, Decimal("-9")), lesson, source
+    monkeypatch.setattr(lessons, "_previous_lesson", lambda *args, **kwargs: prior)
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    # Earlier errors of 9, 0 and 0 versus locked errors of 6, 0 and 3.
+    rows = [replace(FIRST, **linked, before_lesson_usd="-3"), replace(SECOND, **linked, before_lesson_usd="0"),
+            replace(ENTRY, **linked, before_lesson_usd="13"), replace(FUTURE, **linked, before_lesson_usd="8"),
+            replace(ENTRY, **linked, basis="Revenues", usd="115"),
+            replace(SECOND, **linked, basis="Revenues", usd="110", before_lesson_usd="130",
+                    saved_at="2025-04-10T12:00:00Z"), old]
+    rows[-2] = replace(rows[-2], lesson_ref="f" * 64)
+    monkeypatch.setattr(review, "expectations", lambda root: (rows, None))
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    title = "Forecast revisions after lessons"
+    assert not _summary(app, title)
+    app.checkbox(key="hp-estimate-revisions").check().run()
+    assert not app.exception
+    table = _summary(app, title)
+    assert len(table) == 3
+    assert ["FICT", "Net income", "Before", "3 of 3", "0", "0", "$3.00", "$3.00", "$0.00", "1 / 1 / 1"] in table
+    assert ["FICT", "Revenue", "Before", "0 of 1", "1", "0", *(["—"] * 4)] in table
+    assert ["FICT", "Revenue", "During", "0 of 1", "0", "1", *(["—"] * 4)] in table
+    details = _summary(app, "Individual forecast revisions")
+    assert len(details) == 3 and all(r[4] == old.end for r in details)
+    assert details[0][-4:] == ["$13.00", "$10.00", "$13.00", "−$3.00"]
+    app.session_state["incomplete"] = {KEY}
+    app.run()
+    assert not app.exception and all(row[3].startswith("0 of ") for row in _summary(app, title))
+    assert not _summary(app, "Individual forecast revisions")
+    next(w for w in app.selectbox if w.label == "Saved expectations").select("FICT · 2025-09-30").run()
+    assert not app.exception and not _summary(app, title)
+    assert not _path(tmp_path).exists()
 
 
 def test_prior_year_baseline_needs_a_filing_before_the_lock_even_for_a_tie_or_loss():

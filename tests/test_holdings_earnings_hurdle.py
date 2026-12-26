@@ -168,6 +168,7 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     assert not app.exception and app.success and path.stat().st_mode & 0o777 == 0o600
     first, = store.saved_hurdles(tmp_path)[0]
     assert first.matches(old) and first.inputs == (3, 0, 20, 25)
+    assert not table("EPS progress against the saved path")
     assert not any(b.label == "Save valuation assumptions" for b in app.button)
     now[0] = PEER_NOW
     data["saves"] = [capture(current), old]
@@ -176,6 +177,13 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     html = table("Change since saving")
     assert all(label in html for label in ("As saved", "+7.72%", "Update reported EPS only", "One fewer fiscal",
                                            "Shorten price horizon", "Update close", "$1.50", "+22.47%", "+22.47 pp"))
+    progress = table("EPS progress against the saved path")
+    for cells in (("20.00×", "$0.86", "$1.00", "+$0.14", "0.00%", "$1.50", "+22.47%"),
+                  ("25.00×", "$0.80", "$1.00", "+$0.20", "−10.56%", "$1.20", "+9.54%")):
+        assert any(all(cell in row for cell in cells) for row in progress.split("</tr>"))
+    assert any("constant annual growth" in c.value and "2027-12-31" in c.value for c in app.caption)
+    assert any("20.00× and 25.00×" in c.value and "above the reference" in c.value
+               and "faster growth" in c.value for c in app.caption)
     assert not table("Required annual EPS")
     same_file = path.read_bytes()
     load = next(b for b in app.button if b.label.startswith("Start a draft from this version"))
@@ -188,24 +196,67 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     assert not any(b.label.startswith("Start a draft") for b in app.button)
     draft(2, 10.)
     assert "Use draft assumptions" in table("Change since saving") and "$1.68" in table("Change since saving")
+    assert progress == table("EPS progress against the saved path")
     review()
     button().click().run()
     assert not app.exception and app.success
     prior, updated = store.saved_hurdles(tmp_path)[0]
     assert prior == first and updated.inputs == (2, 10, 20, 25)
     assert "$1.68" in table("Original earnings requirement")
+    assert not table("EPS progress against the saved path")
     next(s for s in app.selectbox if s.label == "My saved assumptions").select(1).run()
     assert "$1.00" in table("Original earnings requirement") and "$1.50" in table("Change since saving")
+    assert progress == table("EPS progress against the saved path")
     app.session_state["coverage"] = "Check needed"
     app.run()
     assert not any(b.label.startswith("Start a draft") for b in app.button)
     assert not app.exception and "$1.00" in table("Original earnings requirement") and not table("Change since saving")
+    assert not table("EPS progress against the saved path")
     app.session_state["coverage"] = "Checked"
     app.session_state["data"] = dict(data, saves=data["saves"][:1])
     app.run()
     assert not app.exception and not table("Original earnings requirement") and not table("Change since saving")
     assert any("exact original" in c.value for c in app.caption)
     assert _path(tmp_path).read_bytes() == position_file and store.saved_hurdles(tmp_path)[0] == (first, updated)
+
+
+def test_first_year_pace_excludes_a_scenario_saved_after_the_period_and_disputed_eps(
+        tmp_path, pair, private_hurdle):
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from src.online_research_context_store import _snapshot
+    from test_holdings_valuation import PEER_NOW
+
+    issuer, _, current = pair
+    profile, clock, old, capture = private_hurdle
+    key = profile.positions[0].identity
+    save_hurdle(tmp_path, profile.revision, None, None, key, old, (2, 0., 10., 20.))
+    clock[0] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    save_hurdle(tmp_path, profile.revision, None, saved_hurdles(tmp_path)[1], key, old, (2, 0., 16., 25.))
+    stored = saved_hurdles(tmp_path)
+    clock[0] = PEER_NOW
+    latest = capture(current)
+    data = dict(_inputs((issuer, current)), saves=[latest, old])
+    app = AppTest.from_function(_app, default_timeout=15)
+    for name, value in dict(profile=profile, root=tmp_path, data=data, coverage="Checked").items():
+        app.session_state[name] = value
+
+    def progress():
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "EPS progress against the saved path" in h.proto.body)
+
+    assert not progress()
+    assert any("saved on or after the fiscal year" in c.value for c in app.caption)
+    next(s for s in app.selectbox if s.label == "My saved assumptions").select(1)
+    table = progress()
+    assert "−$0.26" in table and "+$0.11" in table
+    questions = [c.value for c in app.caption if "above the reference" in c.value]
+    assert len(questions) == 1 and "20.00×" in questions[0] and "10.00×" not in questions[0]
+    conflict = deepcopy(current)
+    conflict["peer_read_through"]["subject"]["earnings_context"].update(prior_eps=.5, growth_fraction=1.)
+    app.session_state["data"] = dict(data, saves=[latest, _snapshot(conflict), old])
+    assert not progress() and saved_hurdles(tmp_path) == stored
+    assert not any("above the reference" in c.value for c in app.caption)
 
 
 def test_filed_eps_checks_the_original_one_year_hurdle_only_with_comparable_evidence(

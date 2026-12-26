@@ -30,11 +30,14 @@ def _open_detail(state, panel):
 
 
 def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now, result_targets,
-                 assumptions=()):
+                 assumptions=(), thesis_targets=None):
     if result["historical"] or result.get("history_unverified") or not _private_evidence_available():
         return
     positions = {(r["ticker"], r["sec_cik"]): r for r in result["positions"]}
     reasons = {key: [] for key in positions}
+    thesis_targets = {k: token for k, token in (thesis_targets or {}).items() if k in reasons}
+    for key in thesis_targets:
+        reasons[key].append("Later note matches my thesis test")
     risk, gaps, links = [], [], {}
     today = calendar[0] if calendar else _market_day(now)
     if calendar is None:
@@ -95,6 +98,9 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         if key not in reasons:
             continue
         reasons[key].extend(item.reasons)
+        if key in result_targets and item.estimates and any(
+                f.entry.test_result(f.reported) for f in item.estimates.figures):
+            reasons[key].append("Locked review condition met")
         if reading and reading[0] is None:
             gaps.append(f"{issuer.ticker} KPI unavailable")
         if item.estimates and item.estimates.gap:
@@ -166,8 +172,12 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         selected = assumptions[index]
         st.button(f"Review shared assumption · {', '.join(selected.names)}", key="hp-daily-hypothesis",
                   on_click=st.session_state.update, args=({"hp-section": "Financials", "hp-hypothesis-focus": selected},))
-    if links or result_targets:
+    if links or result_targets or thesis_targets:
         with st.container(horizontal=True):
+            for key, receipt in thesis_targets.items():
+                st.button(f"Check {key[0]} thesis test", key="hp-daily-thesis-" + key[1],
+                          on_click=st.session_state.update,
+                          args=({"hp-section": "Thesis", "hp-thesis-focus": (key, receipt)},))
             for key, target in result_targets.items():
                 st.button(f"Review {key[0]} results · {target[0]}", key="hp-daily-results-" + key[1],
                           help="Open the filed quarter with your original estimates and reasoning.",

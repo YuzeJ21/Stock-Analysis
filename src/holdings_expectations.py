@@ -1,6 +1,5 @@
 """Private, prospective owner expectations. No estimate feed, consensus or trading inputs."""
 
-from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -13,13 +12,14 @@ from src import holdings_review as view
 from src.company_operating_metrics import _same_year_interval
 from src.company_research_notes import CompanyNotesScope, load_company_notes, valid_notes_cik
 from src.company_sec_online_preview import REVENUE_LABELS, _iso_date, _utc_timestamp
-from src.holdings_fundamentals import _inventory, _link, _source_retained
+from src.holdings_fundamentals import (
+    QuarterSources, _inventory, _link, _quarter_fields, _source_retained, _without_disputes, latest_snapshot,
+)
 from src.holdings_profile import _profile, positions_enabled
 from src.online_filing_context import same_filing_metadata
 from src.online_research_context_store import _validate_snapshot
 from src.personal_refresh_store import _file_revision
 from src.personal_research_list import _json, _list_directory, _publish_private_file, _read_list
-from src.reported_earnings import _qualified_fields
 from src.research_thesis_journal import _parse_timestamp
 from src.sec_association_receipt import _json_object
 from src.sec_research_review import _ticker
@@ -30,6 +30,8 @@ _FILE = "local.holding-expectations.json"
 _SCHEMA = "holding-expectations-v1"
 _WITH_REASONS = "holding-expectations-v2"
 _WITH_RANGES = "holding-expectations-v3"
+_WITH_LESSONS = "holding-expectations-v4"
+_WITH_TESTS = "holding-expectations-v5"
 _USD = re.compile(r"-?[0-9]{1,16}(?:\.[0-9]{1,2})?")
 _LIMIT = 1024 * 1024
 _BAD = "Cannot verify private expectations"
@@ -46,6 +48,13 @@ def _valid_range(low, estimate, high):
         return True
     return (all(isinstance(s, str) and _USD.fullmatch(s) for s in (low, high))
             and Decimal(low) < Decimal(high) and Decimal(low) <= Decimal(estimate) <= Decimal(high))
+
+
+def _valid_test(when, amount, due, end):
+    if when == amount == due == "":
+        return True
+    return (when in ("Below", "Above") and isinstance(amount, str) and bool(_USD.fullmatch(amount))
+            and (due == "" or (_iso_date(due) is not None and _iso_date(due) > end)))
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,12 @@ class Expectation:
     thesis_ref: str = ""
     low_usd: str = ""
     high_usd: str = ""
+    lesson_ref: str = ""
+    lesson_change: str = ""
+    before_lesson_usd: str = ""
+    review_when: str = ""
+    review_usd: str = ""
+    review_by: str = ""
 
     def __post_init__(self):
         start, end, saved = _iso_date(self.start), _iso_date(self.end), _utc_timestamp(self.saved_at)
@@ -73,25 +88,57 @@ class Expectation:
                 or not start or not end or not saved or saved.date() >= end
                 or not low <= (end - start).days <= high or self.basis not in _BASES
                 or not isinstance(self.usd, str) or not _USD.fullmatch(self.usd)
-                or not _valid_range(self.low_usd, self.usd, self.high_usd)):
+                or not _valid_range(self.low_usd, self.usd, self.high_usd)
+                or not _valid_test(self.review_when, self.review_usd, self.review_by, end)):
             raise ValueError(_BAD)
-        for text in (self.reason, self.alternative):
+        for text in (self.reason, self.alternative, self.lesson_change):
             if not isinstance(text, str) or len(text) > 320 or text.strip() != text or not text.isprintable():
                 raise ValueError(_BAD)
-        if not isinstance(self.thesis_ref, str) or not re.fullmatch(r"(?:[0-9a-f]{64})?", self.thesis_ref):
+        for ref in (self.thesis_ref, self.lesson_ref):
+            if not isinstance(ref, str) or not re.fullmatch(r"(?:[0-9a-f]{64})?", ref):
+                raise ValueError(_BAD)
+        if (bool(self.lesson_ref) != bool(self.lesson_change) or not isinstance(self.before_lesson_usd, str)
+                or self.before_lesson_usd and (not self.lesson_ref or not _USD.fullmatch(self.before_lesson_usd))):
             raise ValueError(_BAD)
 
     @property
     def has_context(self):
-        return bool(self.reason or self.alternative or self.thesis_ref)
+        return bool(self.reason or self.alternative or self.thesis_ref or self.lesson_ref)
 
     def identity_fields(self):
         """Keep earlier assessment IDs stable when reading a history with newer bounded estimates."""
         item = asdict(self)
+        if not self.review_when:
+            for name in ("review_when", "review_usd", "review_by"):
+                item.pop(name)
+        if not self.lesson_ref:
+            for name in ("lesson_ref", "lesson_change", "before_lesson_usd"):
+                item.pop(name)
         if not self.low_usd:
             item.pop("low_usd")
             item.pop("high_usd")
         return item
+
+    def test_result(self, value):
+        """A strict owner-defined review trigger, independent of forecast accuracy."""
+        if not self.review_when or value is None:
+            return None
+        limit = Decimal(self.review_usd)
+        return value < limit if self.review_when == "Below" else value > limit
+
+    def test_label(self, reported=None, *, today=None):
+        if not self.review_when:
+            return ""
+        label = (f"Revisit if {_BASES[self.basis].lower()} is {self.review_when.lower()} "
+                 f"USD {Decimal(self.review_usd):,f}")
+        if self.review_by:
+            label += " · Review by " + self.review_by
+        hit = self.test_result(reported)
+        if hit is not None:
+            label += " · Review condition met" if hit else " · Review condition not met"
+        elif today and self.review_by and today > _iso_date(self.review_by):
+            label += " · Review date passed · result currently unverified"
+        return label
 
     @property
     def range_label(self):
@@ -125,7 +172,13 @@ def _packet(rows):
                 item.pop(field)
         entries.append(item)
     schema = _WITH_REASONS if any(row.has_context for row in rows) else _SCHEMA
-    return dict(schema=_WITH_RANGES if any(row.low_usd for row in rows) else schema, entries=entries)
+    if any(row.low_usd for row in rows):
+        schema = _WITH_RANGES
+    if any(row.lesson_ref for row in rows):
+        schema = _WITH_LESSONS
+    if any(row.review_when for row in rows):
+        schema = _WITH_TESTS
+    return dict(schema=schema, entries=entries)
 
 
 def _theses(root, key):
@@ -154,6 +207,11 @@ def render_estimate_context(st, entry, project_root, cache):
         lines.append("My assumption · " + entry.reason)
     if entry.alternative:
         lines.append("Alternative explanation · " + entry.alternative)
+    if entry.lesson_ref:
+        lines.append("My use of an earlier lesson at lock · " + entry.lesson_change)
+        if entry.before_lesson_usd:
+            lines.append(f"My earlier estimate · USD {Decimal(entry.before_lesson_usd):,f} · "
+                         f"Locked · USD {Decimal(entry.usd):,f}")
     if entry.thesis_ref:
         key = entry.ticker, entry.sec_cik
         if key not in cache:
@@ -197,7 +255,8 @@ def _read(fd):
         raw = stream.read(_LIMIT + 1)
     packet = _json_object(raw, _BAD)
     if (len(raw) != info.st_size or packet.pop("sha256", None) != sha256(_json(packet)).hexdigest()
-            or set(packet) != {"schema", "entries"} or packet["schema"] not in (_SCHEMA, _WITH_REASONS, _WITH_RANGES)
+            or set(packet) != {"schema", "entries"}
+            or packet["schema"] not in (_SCHEMA, _WITH_REASONS, _WITH_RANGES, _WITH_LESSONS, _WITH_TESTS)
             or not isinstance(packet["entries"], list) or not packet["entries"]):
         raise ValueError(_BAD)
     try:
@@ -222,20 +281,30 @@ def expectations(root):
 
 
 def _save(root, identities, revision, key, start, end, basis, usd, *, reason="", alternative="", thesis_ref="",
-          low_usd="", high_usd=""):
+          low_usd="", high_usd="", lesson_ref="", lesson_change="", before_lesson_usd="", snapshot=None, inventory=None,
+          review_when="", review_usd="", review_by=""):
     if not positions_enabled("local") or key not in identities:
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
         if fd is None:
             raise ValueError(_BAD)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        sheet = _profile(fd, _read_list(fd, "local"))
+        tracked = _read_list(fd, "local")
+        sheet = _profile(fd, tracked)
         rows, actual = _read(fd)
         if (sheet.unmatched or tuple(p.identity for p in sheet.positions) != identities or actual != revision):
             raise ValueError(_BAD)
         now = _now()
         row = Expectation(*key, start, end, basis, usd, now.isoformat(), reason, alternative, thesis_ref,
-                          low_usd, high_usd)
+                          low_usd, high_usd, lesson_ref, lesson_change, before_lesson_usd,
+                          review_when, review_usd, review_by)
+        if lesson_ref:
+            from src.holdings_estimate_outcomes import _previous_lesson, lesson_reference
+            issuer = next(i for i in tracked if (i.ticker, i.sec_cik) == key)
+            prior = _previous_lesson(issuer, rows, snapshot, inventory, root=root, cutoff=now, locked_at=now,
+                                     start=_iso_date(start), basis=basis)
+            if not prior or lesson_reference(prior[1]) != lesson_ref:
+                raise ValueError(_BAD)
         if thesis_ref and _current_thesis(root, key, now)[0] != thesis_ref:
             raise ValueError(_BAD)
         if any(r.sec_cik == row.sec_cik and r.end == row.end and r.start != row.start for r in rows):
@@ -256,6 +325,12 @@ class ReportedQuarter:
     period: FilingPeriod
     accepted_at: datetime
     figures: dict[str, Decimal]
+    conflicts: frozenset[str] = frozenset()
+
+    def conflict_message(self, entries):
+        labels = sorted({_BASES[e.basis].lower() for e in entries if e.basis in self.conflicts})
+        return ("Saved copies of this 10-Q contain conflicting " + " and ".join(labels) + ". "
+                "Check the original filing before comparing.") if labels else ""
 
     def matches(self, entry):
         return (self.identity == (entry.ticker, entry.sec_cik)
@@ -279,16 +354,7 @@ def _reported_figures(context, quarter):
     concept = revenue.definition[1]
     if concept in _BASES and concept not in _INCOME:
         figures[concept] = Decimal(str(revenue.value))
-    receipts = [item for item in context["source_receipts"] if isinstance(item, Mapping)
-                and item.get("source") == "companyfacts_identity"]
-    if len(receipts) != 1:
-        return figures
-    source = dict(period_start=quarter.start, period_end=quarter.end, filed=quarter.filed,
-                  accession=quarter.accession, form=quarter.form)
-    observations = context["business_trend"].get("reported_earnings") or {}
-    fields = _qualified_fields(observations.get("quarterly:" + quarter.end), source, receipts[0],
-                               context["ticker"], context["sec_cik"])
-    income = fields.get("net_income")
+    income = _quarter_fields(context, quarter).get("net_income")
     if income and income["concept"] in _INCOME:
         figures[income["concept"]] = Decimal(str(income["value"]))
     return figures
@@ -304,7 +370,7 @@ def _direct_quarter(issuer, snapshot, inventory, cutoff, end=None):
         return None, pending
     try:
         scope = dict(ticker=issuer.ticker, sec_cik=issuer.sec_cik, profile_key="local")
-        context = _validate_snapshot(snapshot, scope=scope)["context"]
+        context = _validate_snapshot(latest_snapshot(snapshot), scope=scope)["context"]
         observed = _utc_timestamp(context["observed_at"])
         if not observed or observed > cutoff:
             raise ValueError(_BAD)
@@ -332,7 +398,14 @@ def _direct_quarter(issuer, snapshot, inventory, cutoff, end=None):
             return None, pending
         if not _source_retained(q, saved, checked or saved):
             return None, "Filing changed or incomplete. Refresh statements."
-        return ReportedQuarter((issuer.ticker, issuer.sec_cik), q, accepted, _reported_figures(context, q)), ""
+        figures = _reported_figures(context, q)
+        disputed = (snapshot.disputed(q, context, checked or saved, cutoff)
+                    if isinstance(snapshot, QuarterSources) else ())
+        q = _without_disputes(q, disputed)
+        conflicts = frozenset(b for b in figures if ("net_income" if b in _INCOME else "revenue") in disputed)
+        for basis in conflicts:
+            del figures[basis]
+        return ReportedQuarter((issuer.ticker, issuer.sec_cik), q, accepted, figures, conflicts), ""
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return None, "Saved statements could not be verified."
 
@@ -432,6 +505,11 @@ def _preview(st, issuer, matched, snapshot, inventory, now, *, draft=None):
     st.markdown(f"**{title}**")
     st.html(view._wrap(view._table(title, ("Figure", "My USD estimate", "Locked UTC", "Prior year · USD",
                                           "Implied change · USD"), rows)))
+    for row in matched:
+        if row.review_when:
+            st.caption(row.test_label())
+            if row is draft and row.test_result(Decimal(row.usd)):
+                st.caption("Your draft estimate already crosses this threshold. Check the direction and amount.")
     if draft:
         st.caption("Only the row marked Draft is unsaved. Preview again after editing. The prior-year 10-Q "
                    "must predate this preview and any paired lock. A dash means no verified match.")
@@ -465,6 +543,8 @@ def _assessment(entry, issuer, snapshot, inventory, cutoff, *, incomplete=False,
         return reason, None
     q = result.period
     source = _link(q.source_url, f"10-Q filed {q.filed}")
+    if issue := result.conflict_message([entry]):
+        return f"{issue} · {source}", None
     if not result.matches(entry):
         return f"No matching dates and US GAAP figure in {source}.", None
     detail = f"{result.difference(entry)} · {source} · Observed {q.observed_at[:10]}"
@@ -565,6 +645,7 @@ def expectation_review(issuer, entries, snapshot, inventory, *, now, baseline, i
     figures = tuple(MatchedEstimate(e, quarter.figures[e.basis]) for e in matched)
     gap = (f"Check dates and US GAAP definition for unmatched estimates ending {end} in Financials."
            if len(lines) < len(latest) else "")
+    gap = quarter.conflict_message(latest) or gap
     q = quarter.period
     label = f"{q.start} to {q.end} · 10-Q filed {q.filed} · Observed {q.observed_at[:10]}"
     return ExpectationReview(end, lines, label, q.source_url, gap, quarter.accepted_at if lines else None, figures)
@@ -618,24 +699,37 @@ def _accuracy(st, closed):
     st.html(view._wrap(view._table("Historical estimate accuracy", columns, rows)))
 
 
-def _baseline_history(st, closed, details, holdings, snapshots, inventories, quarters, cutoff):
+def _paired_errors(matches):
+    """Both means and the direction counts use the exact same set of quarters."""
+    if not matches:
+        return ("—",) * 4
+    from src.holdings_scenarios import scenario_dollars
+
+    earlier, locked = zip(*matches, strict=True)
+    saved = [a - b for a, b in matches]
+    counts = f"{sum(n > 0 for n in saved)} / {saved.count(0)} / {sum(n < 0 for n in saved)}"
+    count = len(matches)
+    return (scenario_dollars(sum(earlier) / count), scenario_dollars(sum(locked) / count),
+            scenario_dollars(sum(saved) / count, signed=True), counts)
+
+
+def _baseline_history(st, closed, details, holdings, snapshots, inventories, cutoff):
     if not closed or not st.checkbox("Was my estimate closer than last year’s figure?", key="hp-estimate-baseline"):
         return
     samples = {group: [] for group in closed}
     evidence, sources = [], {}
-    for row, timing, _ in details:
+    for row, timing, _, current in details:
         key = row.ticker, row.sec_cik
         group = (*key, row.basis, timing)
-        if closed.get(group, {}).get(row.end) is None:
+        if not current:
             continue
         previous = prior_year_estimate_basis(holdings[key], [row], snapshots.get(key), inventories.get(key), cutoff)
         if not previous:
             continue
-        current, _ = quarters[(*key, row.end)]
         figure = MatchedEstimate(row, current.figures[row.basis])
         prior = previous.figures[row.basis]
         saved = figure.error_saved(prior)
-        samples[group].append((abs(figure.difference), abs(figure.reported - prior), saved))
+        samples[group].append((abs(figure.reported - prior), abs(figure.difference)))
         evidence.append((row.ticker, figure.label, row.end, figure.locked, view.exact_usd(figure.target),
                          view.exact_usd(prior), view.exact_usd(figure.reported), view.exact_usd(saved, signed=True)))
         for period in (current.period, previous.period):
@@ -643,15 +737,9 @@ def _baseline_history(st, closed, details, holdings, snapshots, inventories, qua
     summary = []
     for group, matches in sorted(samples.items()):
         ticker, _, basis, timing = group
-        count = len(matches)
-        values = ("—",) * 4
-        if count:
-            mine, prior, saved = zip(*matches, strict=True)
-            counts = f"{sum(n > 0 for n in saved)} / {saved.count(0)} / {sum(n < 0 for n in saved)}"
-            from src.holdings_scenarios import scenario_dollars
-            values = (scenario_dollars(sum(mine) / count), scenario_dollars(sum(prior) / count),
-                      scenario_dollars(sum(saved) / count, signed=True), counts)
-        summary.append((ticker, _BASES[basis], timing, f"{count} of {len(closed[group])}", *values))
+        prior, mine, saved, counts = _paired_errors(matches)
+        summary.append((ticker, _BASES[basis], timing, f"{len(matches)} of {len(closed[group])}",
+                        mine, prior, saved, counts))
     st.caption("Compare your point estimate with reusing the same quarter’s filed amount from last year. "
                "Both mean absolute errors use only paired quarters with the same definition and a prior "
                "10-Q accepted before your lock. Positive savings mean your estimate was closer.")
@@ -665,6 +753,59 @@ def _baseline_history(st, closed, details, holdings, snapshots, inventories, qua
             with st.container(horizontal=True):
                 for (ticker, end), url in sources.items():
                     st.link_button(f"{ticker} · 10-Q ended {end}", url, key=f"hp-baseline-{ticker}-{end}")
+
+
+def _revision_history(st, groups, active, holdings, snapshots, inventories, cutoff, root):
+    if not groups or not st.checkbox("Did my revisions after lessons reduce forecast errors?",
+                                     key="hp-estimate-revisions"):
+        return
+    from src.holdings_estimate_outcomes import _previous_lesson, lesson_reference
+
+    summary, details, sources = [], [], {}
+    for (ticker, cik, basis, timing), closed in sorted(groups.items()):
+        key = ticker, cik
+        missing = 0
+        pairs = []
+        for row, quarter in closed:
+            if not row.before_lesson_usd:
+                missing += 1
+                continue
+            if not quarter:
+                continue
+            try:
+                prior = _previous_lesson(holdings[key], active, snapshots.get(key), inventories.get(key),
+                                         root=root, cutoff=cutoff, start=_iso_date(row.start), basis=basis,
+                                         locked_at=_utc_timestamp(row.saved_at))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if not prior or lesson_reference(prior[1]) != row.lesson_ref:
+                continue
+            old, _, url = prior
+            figure = MatchedEstimate(row, quarter.figures[basis])
+            earlier = Decimal(row.before_lesson_usd)
+            pairs.append((abs(figure.reported - earlier), abs(figure.difference)))
+            details.append((ticker, figure.label, timing, row.end, old.entry.end, view.exact_usd(earlier),
+                            view.exact_usd(figure.target), view.exact_usd(figure.reported),
+                            view.exact_usd(figure.error_saved(earlier), signed=True)))
+            sources[ticker, old.entry.end] = url
+            sources[ticker, row.end] = quarter.period.source_url
+        held = len(closed) - len(pairs) - missing
+        summary.append((ticker, _BASES[basis], timing, f"{len(pairs)} of {len(closed)}", missing, held,
+                        *_paired_errors(pairs)))
+    st.caption("Only closed quarters with a recorded lesson count. Both amounts were entered at lock. "
+               "The earlier amount is your recollection. Each pair uses the same reported result. "
+               "Missing earlier amounts and unverified lessons or results are excluded from both means. "
+               "Positive savings mean the locked estimate was closer. This cannot establish why it changed.")
+    columns = ("Holding", "Figure", "Timing", "Paired / linked", "No earlier amount", "Unverified",
+               "Earlier mean absolute error", "Locked mean absolute error", "Mean error saved", "Closer / tie / farther")
+    st.html(view._wrap(view._table("Forecast revisions after lessons", columns, summary)))
+    if details:
+        with st.expander("Inspect revisions and source filings"):
+            columns = ("Holding", "Figure", "Timing", "End", "Lesson quarter", "Earlier", "Locked", "Reported", "Error saved")
+            st.html(view._wrap(view._table("Individual forecast revisions", columns, details)))
+            with st.container(horizontal=True):
+                for (ticker, end), url in sources.items():
+                    st.link_button(f"{ticker} · 10-Q ended {end}", url, key=f"hp-revision-{ticker}-{end}")
 
 
 def _range_history(st, groups):
@@ -699,7 +840,7 @@ def _history(st, active, holdings, snapshots, inventories, today, version, focus
         st.session_state[selection] = groups[focus]
     label = st.selectbox("Saved expectations", ["All held quarters", *groups.values()], key=selection)
     cutoff = min(_now(), datetime.combine(today, time.max, tzinfo=timezone.utc))
-    quarters, closed, ranges, details = {}, {}, {}, []
+    quarters, closed, ranges, revisions, details = {}, {}, {}, {}, []
     for row in reversed(active):
         key = row.ticker, row.sec_cik
         if label != "All held quarters" and groups[(*key, row.end)] != label:
@@ -708,23 +849,30 @@ def _history(st, active, holdings, snapshots, inventories, today, version, focus
                                   incomplete=key in incomplete, quarters=quarters)
         saved = _utc_timestamp(row.saved_at)
         timing = "Before" if saved.date() < _iso_date(row.start) else "During"
+        quarter = quarters[(*key, row.end)][0] if gap is not None else None
         if label == "All held quarters" and saved <= cutoff and _iso_date(row.end) < cutoff.date():
             group = (*key, row.basis, timing)
             closed.setdefault(group, {})[row.end] = gap
+            if row.lesson_ref:
+                revisions.setdefault(group, []).append((row, quarter))
             if row.low_usd:
-                reported = quarters[(*key, row.end)][0].figures[row.basis] if gap is not None else None
+                reported = quarter.figures[row.basis] if quarter else None
                 ranges.setdefault(group, []).append((row, reported))
-        details.append((row, timing, result))
+        details.append((row, timing, result, quarter))
     _accuracy(st, closed)
-    _baseline_history(st, closed, details, holdings, snapshots, inventories, quarters, cutoff)
+    _baseline_history(st, closed, details, holdings, snapshots, inventories, cutoff)
+    _revision_history(st, revisions, active, holdings, snapshots, inventories, cutoff, project_root)
     _range_history(st, ranges)
     st.caption("Difference is reported minus expected USD. Percentages require a positive expectation.")
     cache = {}
-    for row, timing, result in details:
+    for row, timing, result, quarter in details:
         st.markdown(f"**{row.ticker} · {_BASES[row.basis]} · USD {Decimal(row.usd):,f}**"
                     f" · {row.start} to {row.end} · {timing} the quarter · Saved {row.saved_at[:19].replace('T', ' ')} UTC")
         if row.low_usd:
             st.caption(row.range_label)
+        if row.review_when and _utc_timestamp(row.saved_at) <= cutoff:
+            amount = quarter.figures[row.basis] if quarter else None
+            st.caption(row.test_label(amount, today=cutoff.date()))
         st.markdown(result, unsafe_allow_html=True)
         if _utc_timestamp(row.saved_at) <= cutoff and (row.has_context or label != "All held quarters"):
             render_estimate_context(st, row, project_root, cache)
@@ -798,10 +946,11 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             start = left.date_input("Quarter starts", value=None, min_value=first - timedelta(days=105),
                                     key=draft + "-start")
             end = right.date_input("Quarter ends", value=None, min_value=first, key=draft + "-end")
+        lesson = None
         if (start and end and 70 <= (end - start).days <= 105 and end >= first and key not in incomplete):
             from src.holdings_estimate_outcomes import render_previous_lesson
-            render_previous_lesson(st, holdings[key], active, snapshots.get(key), inventories.get(key),
-                                   root=project_root, cutoff=cutoff, start=start, basis=basis)
+            lesson = render_previous_lesson(st, holdings[key], active, snapshots.get(key), inventories.get(key),
+                                            root=project_root, cutoff=cutoff, start=start, basis=basis)
         # Let the first date selection complete an empty form. Replacing either selected
         # date must discard pending fields, including a submit arriving in this rerun.
         previous, old_start, old_end, revision_id = st.session_state.get(
@@ -811,11 +960,36 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             st.caption("Quarter dates changed. Enter the estimate and reasoning for the new period.")
         st.session_state["hp-expectation-draft-period"] = draft, start, end, revision_id
         preview = None
-        with st.form(f"{draft}-form-{basis}-{thesis_ref}-{revision_id}", enter_to_submit=False):
+        form = f"{draft}-form-{basis}-{thesis_ref}-{revision_id}"
+        old_form, old_lesson = st.session_state.get("hp-expectation-lesson", (None, None))
+        st.session_state["hp-expectation-lesson"] = form, lesson
+        changed = old_form == form and old_lesson != lesson
+        if changed:
+            st.caption("Earlier lesson changed. Recheck the evidence before locking this estimate.")
+        with st.form(form, enter_to_submit=False):
             amount = st.text_input("My expectation in full USD", max_chars=20,
                                    help="Enter dollars without commas or symbols. Use a minus sign for a loss.").strip()
             reason = st.text_input("What has to be true for this estimate? (optional)", max_chars=320).strip()
             alternative = st.text_input("What else could explain the result? (optional)", max_chars=320).strip()
+            change = initial = ""
+            if lesson:
+                with st.expander("Record how I used the earlier lesson"):
+                    st.caption("Leave both blank if you didn't use this lesson. Enter an earlier estimate only "
+                               "if you made one. Both values are recorded together when you lock the forecast.")
+                    change = st.text_input("How did the earlier lesson change my reasoning? (optional)",
+                                           max_chars=320, key=f"{form}-{lesson}-change").strip()
+                    initial = st.text_input("My estimate before this change in full USD (optional)",
+                                            max_chars=20, key=f"{form}-{lesson}-initial").strip()
+            with st.expander("What result would make me revisit this assumption?"):
+                st.caption("Optional for this quarter only. Equality does not trigger a review. The test is separate "
+                           "from your forecast range and current KPI settings. Saving a test requires version 5 "
+                           "support to reopen estimates. A review date adds no notifications.")
+                left, right = st.columns(2)
+                condition = left.selectbox("Revisit if reported amount is", ("Off", "Below", "Above"))
+                threshold = right.text_input("Review threshold in full USD", max_chars=20).strip()
+                by = st.date_input("Review by (optional)", value=None, min_value=first)
+                test = dict(review_when="" if condition == "Off" else condition, review_usd=threshold,
+                            review_by=by.isoformat() if by else "")
             with st.expander("Add an expected range (optional)"):
                 st.caption("Enter both endpoints in full USD. The matching 10-Q tests this range. "
                            "A result exactly on either endpoint counts as within range. "
@@ -832,12 +1006,23 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             save = st.form_submit_button("Save my expectation")
             inspect = st.form_submit_button("Preview before locking")
             if save or inspect:
-                if not start or not end or not 70 <= (end - start).days <= 105 or end < first:
+                if changed:
+                    st.warning("Review the updated lesson and submit again. Nothing was saved.")
+                elif not start or not end or not 70 <= (end - start).days <= 105 or end < first:
                     st.warning("Choose a direct quarter spanning 71–106 days inclusive and ending after today.")
                 elif not _USD.fullmatch(amount):
                     st.warning("Use full dollars with up to 16 digits and two decimal places.")
+                elif not _valid_test(test["review_when"], threshold, test["review_by"], end):
+                    st.warning("Choose Below or Above with a threshold in full USD and any review date after quarter end. "
+                               "To skip the test, choose Off and clear both fields.")
                 elif not _valid_range(low, amount, high):
                     st.warning("Enter a low and a higher amount that include your estimate, or leave both blank.")
+                elif initial and not change:
+                    st.warning("Describe how the earlier lesson changed your reasoning or clear the earlier estimate.")
+                elif initial and not _USD.fullmatch(initial):
+                    st.warning("Enter the earlier estimate in full dollars with up to two decimal places.")
+                elif change and not change.isprintable():
+                    st.warning("Describe the change in one line of plain text.")
                 elif any(r.sec_cik == key[1] and r.end == end.isoformat()
                          and (r.basis in _INCOME) == (basis in _INCOME) for r in rows):
                     st.warning("An expectation for this measure and quarter end is already locked.")
@@ -846,16 +1031,23 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                     st.warning("A locked estimate has a different start. Select its exact quarter under Fiscal dates.")
                 elif inspect:
                     preview = Expectation(*key, str(start), str(end), basis, amount, cutoff.isoformat(),
-                                          low_usd=low, high_usd=high)
+                                          low_usd=low, high_usd=high, **test)
+                    if change:
+                        st.text("Proposed use of the lesson · " + change, width="stretch")
+                    if initial:
+                        st.text(f"My earlier estimate · USD {Decimal(initial):,f} · Draft · USD {Decimal(amount):,f}",
+                                width="stretch")
                 else:
                     try:
                         _save(project_root, ids, revision, key, start.isoformat(), end.isoformat(), basis, amount,
                               reason=reason, alternative=alternative, thesis_ref=thesis_ref if link else "",
-                              low_usd=low, high_usd=high)
+                              low_usd=low, high_usd=high, lesson_ref=lesson if change else "", lesson_change=change,
+                              before_lesson_usd=initial, snapshot=snapshots.get(key), inventory=inventories.get(key),
+                              **test)
                         st.session_state["hp-expectation-saved"] = ids
                         st.rerun()
                     except (ValueError, OSError, RecursionError):
-                        st.warning("Could not save. Check the holding, dates, thesis revision and saved estimates.")
+                        st.warning("Could not save. Check the holding, dates, earlier lesson, thesis and estimates.")
         if preview:
             from src.holdings_guidance import render_draft_guidance
             paired = [r for r in active if (r.ticker, r.sec_cik) == key and r.start == preview.start

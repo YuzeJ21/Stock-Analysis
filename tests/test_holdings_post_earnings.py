@@ -594,8 +594,8 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
         checks[key]["filing_success_at"] = observed.isoformat()
     entries = (
         replace(ENTRY, reason="Contract renewals cover expenses.", alternative="Check seasonal volume.",
-                low_usd="8", high_usd="11"),
-        replace(ENTRY, basis="Revenues", usd="140"),
+                low_usd="8", high_usd="11", review_when="Above", review_usd="12.99", review_by="2025-11-30"),
+        replace(ENTRY, basis="Revenues", usd="140", review_when="Below", review_usd="130"),
         replace(ENTRY, start="2027-01-01", end="2027-03-31", usd="77777"),
         replace(ENTRY, ticker=second.ticker, sec_cik=second.sec_cik, basis="Revenues", usd="0",
                 start="2025-06-29", end="2025-09-28"),
@@ -617,6 +617,9 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     assert all(v not in table for v in ("SAMP", "TEST", "77,777", "88,888", "99,999"))
     assert any("2 of 4 holdings" in c.value and "locked estimates" in c.value for c in app.caption)
     assert table.count("No thesis link") == 3
+    assert "Locked test" in table and "Above $12.99 · Met" in table and "Below $130.00 · Not met" in table
+    assert any("Review by 2025-11-30 · Review condition met" in c.value for c in app.caption)
+    assert any("below USD 130 · Review condition not met" in c.value for c in app.caption)
     assert any("3 without a thesis link · 2 unmatched or held" in c.value for c in app.caption)
     explanations = [t.value for t in app.text if "Revenue effect" in t.value]
     assert any("Contract renewals cover expenses." in t.value and "Check seasonal volume." in t.value for t in app.text)
@@ -628,6 +631,9 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     checks[KEY]["filing_success_at"] = _NOW.isoformat()  # Different from the retained packet.
     table = comparisons()
     assert ">FICT</th>" not in table and ">MOCK</th>" in table
+    assert "Locked test" not in table
+    assert not any("Review condition" in c.value for c in app.caption)
+    assert any("Review by 2025-11-30" in c.value for c in app.caption)
     assert not any("above my range" in c.value for c in app.caption)
     detail = [t.value for t in app.text if t.value.startswith("My estimate · ")]
     assert len(detail) == 2 and all("Expected USD" in t and "Reported USD" not in t and "Difference" not in t
@@ -643,6 +649,7 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
 def test_daily_review_opens_the_exact_estimate_and_rechecks_before_switching_issuers(
         tmp_path, portfolio, review, monkeypatch):
     from src import holdings_intelligence
+    from test_holdings_daily import _daily
     from test_online_research_tools import reseal_inventory
     from test_verified_workbench_evidence import _staggered_issuer
 
@@ -657,11 +664,14 @@ def test_daily_review_opens_the_exact_estimate_and_rechecks_before_switching_iss
         inventories[key] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
         checks[key]["filing_success_at"] = stamp
     entries = (ENTRY, replace(ENTRY, ticker=second[0], sec_cik=second[1], basis="Revenues", usd="141",
-                              start="2025-06-29", end="2025-09-28", reason="Check renewals at this issuer."))
+                              start="2025-06-29", end="2025-09-28", reason="Check renewals at this issuer.",
+                              review_when="Above", review_usd="146.99"))
     monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: entries)
     app = _open(tmp_path)
     target = "hp-daily-results-" + second[1]
     assert "2025-09-28" in app.button(key=target).label
+    lead = "Locked review condition met"
+    assert _daily(app).count(lead) == 1 and "146.99" not in _daily(app)
     assert "1 session" in _render(app)
     app.radio(key="hp-post-period").set_value("Fiscal years")
     _render(app)
@@ -676,15 +686,94 @@ def test_daily_review_opens_the_exact_estimate_and_rechecks_before_switching_iss
     assert "1 session" in _render(app)
     assert app.selectbox(key="hp-post-issuer").value == second
     assert any("Check renewals at this issuer." in t.value for t in app.text)
+    assert any("above USD 146.99 · Review condition met" in c.value for c in app.caption)
     assert any(b.proto.url == inventories[second]["latest"]["quarterly"]["source_url"]
                and b.proto.label == "Open MOCK 10-Q" for b in app.get("link_button"))
     app.button(key=target).click()
+    entries = ENTRY, replace(entries[1], review_usd="147")
+    app.run()
+    assert not app.exception and any("Results changed" in w.value for w in app.warning)
+    assert lead not in _daily(app) and not any("Review condition met" in c.value for c in app.caption)
+    entries = ENTRY, replace(entries[1], review_usd="146.99")
+    app.run()
+    assert lead in _daily(app)
+    app.button(key=target).click()
     checks[second]["filing_success_at"] = _NOW.isoformat()
     app.run()
+    assert lead not in _daily(app)
     assert not app.exception and not any(b.key == target for b in app.button)
     assert any("Results changed" in w.value for w in app.warning)
     assert not any(s.key == "hp-post-issuer" for s in app.selectbox)
     assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_conflicting_retained_quarter_only_holds_the_affected_forecast_and_review_condition(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence, holdings_expectations as forecasts
+    from src.online_research_context_store import _digest, _identity, _validate_snapshot
+    from test_holdings_daily import _daily
+    from test_holdings_review_ui import _section
+    from test_online_research_tools import reseal_inventory
+
+    saved, checks = review
+    previous = deepcopy(saved[KEY])
+    previous["saved_at"] = previous["observed_at"]
+    trend = previous["context"]["business_trend"]
+    quarter = next(p for p in trend["periods"] if p["period_end"] == ENTRY.end)
+    sales = quarter["fields"]["revenue"]
+    income = trend["reported_earnings"]["quarterly:" + ENTRY.end]["fields"]["net_income"]
+    stamp = (_NOW - timedelta(minutes=20)).isoformat()
+    checks[KEY] = reseal_inventory(json.loads(json.dumps(checks[KEY]).replace(checks[KEY]["observed_at"], stamp)))
+    portfolio[1][KEY]["filing_success_at"] = stamp
+    entries = (replace(ENTRY, review_when="Below", review_usd="12"),
+               replace(ENTRY, basis="Revenues", usd="110", review_when="Above", review_usd="125"))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: entries)
+    monkeypatch.setattr(forecasts, "expectations", lambda root: (entries, None))
+    monkeypatch.setattr(forecasts, "_now", lambda: _NOW)
+
+    def retained(*args, history=None, **kwargs):
+        if history is not None:
+            history[KEY] = [saved[KEY], previous]
+        return saved, checks, set()
+
+    def seal():
+        previous.pop("snapshot_sha256")
+        previous["snapshot_id"] = _digest(_identity(previous["context"]))
+        previous["snapshot_sha256"] = _digest(previous)
+        _validate_snapshot(previous)
+
+    def table():
+        _render(app)
+        return "".join(n.proto.body for n in app.get("html") if "Results vs my estimates" in n.proto.body)
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", retained)
+    seal()
+    app = _open(tmp_path)
+    assert "Locked review condition met" in _daily(app)
+    assert "Above $125.00 · Met" in table()
+    sales["value"] = 120
+    seal()
+    result = table()
+    assert "+30.00%" not in _render(app)
+    assert "Above $125.00" not in result and "Below $12.00 · Not met" in result
+    assert "Locked review condition met" not in _daily(app)
+    assert any("conflicting" in w.value.lower() and "revenue" in w.value.lower() for w in app.caption)
+    assert not any("Revenue effect" in w.value for w in app.text)
+    income["value"] = 8
+    seal()
+    assert not table() and not any(w.key == "hp-daily-results-" + KEY[1] for w in app.button)
+    assert ">13.00</td>" not in _render(app) and ">0.89</td>" in _render(app)
+    sales["value"] = 130
+    seal()
+    result = table()
+    assert "Above $125.00 · Met" in result and "Below $12.00" not in result
+    assert "+30.00%" in _render(app)
+    _section(app, "Financials")
+    app.session_state["hp-expectations"] = True
+    app.run()
+    assert not app.exception and not any("Review condition not met" in w.value for w in app.caption)
+    assert any("Review condition met" in w.value for w in app.caption)
+    assert any("conflicting" in w.value.lower() and "income" in w.value.lower() for w in app.markdown)
 
 
 def test_business_first_skips_price_and_exposure_work_but_keeps_filing_and_estimate(

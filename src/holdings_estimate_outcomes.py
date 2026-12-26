@@ -1,4 +1,5 @@
 """Owner-confirmed learning from one linked estimate and its checked original 10-Q."""
+from dataclasses import asdict
 import fcntl
 from hashlib import sha256
 
@@ -20,6 +21,11 @@ from src.research_thesis_journal import _parse_timestamp
 
 _STATES = {"Supported": "supported", "Mixed": "mixed", "Not supported": "not_supported",
            "Inconclusive": "inconclusive"}
+
+
+def lesson_reference(row):
+    """Bind the owner's exact judgment and test, not just the result being assessed."""
+    return sha256(_json(asdict(row))).hexdigest()
 
 
 def _assessment_id(figure, anchor):
@@ -98,7 +104,7 @@ def _previous_lesson(issuer, entries, snapshot, inventory, *, root, cutoff, star
             continue
         checked = _inventory(issuer, inventory, cutoff)
         anchor = original_period_filing(checked, entry.end) if checked else None
-        thesis = _theses(root, key).get(entry.thesis_ref)
+        thesis = _thesis_index(notes, key).get(entry.thesis_ref)
         if len(rows) != 1 or not anchor or not thesis:
             return None
         quarter, _ = _direct_quarter(issuer, snapshot, inventory, cutoff, entry.end)
@@ -133,6 +139,7 @@ def render_previous_lesson(st, issuer, entries, snapshot, inventory, **draft):
         lines.append(f"{entry.range_label} · {entry.range_result(figure.reported)}")
     st.text("\n".join(lines), width="stretch")
     st.link_button(f"Original 10-Q · {entry.end}", url, key="hp-prior-" + row.outcome_id)
+    return lesson_reference(row)
 
 
 def _confirm(root, profile, cache, entry, thesis, preview, draft, paths):

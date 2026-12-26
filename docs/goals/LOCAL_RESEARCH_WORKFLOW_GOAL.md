@@ -251,6 +251,10 @@ Measure EPS growth from the verified annual base across the corresponding fiscal
 
 **Forecast feedback** compares estimates outside guidance with the nearest boundary on record at lock. Review the absolute error by direction and timing across up to four comparable quarters. The results table separates confirmed assessments from open questions and holds previously assessed figures when the underlying result changes.
 
+**Locked review conditions** let the owner specify a quarterly figure that would prompt another look and an optional review date. Daily research opens the checked result only if the filing, holding and original estimate still match. The trigger leaves the thesis and assessment unchanged. Forecast history compares earlier and final amounts against the same reported result across quarters, keeping unverified links and missing earlier amounts out of the averages.
+
+**Single-company thesis tests** appear in Daily research when an eligible note matches the active condition after its recording date and the latest review. The shortcut rechecks the issuer, filing receipt, position sheet, thesis, test and passages before opening them. The local search retains opposing wording even when the closest lexical match is neutral. The owner decides whether the evidence matters.
+
 #### AI contract and evaluation
 
 1. Assemble a local comparison by issuer identity, fiscal period, metric definition, thesis revision and observation time. Distinguish the information available when an estimate was locked from later evidence. Keep all calculations and eligibility decisions in application code.

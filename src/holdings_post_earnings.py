@@ -1,4 +1,7 @@
 """Read-only comparison of held issuers at their own verified periodic filing times."""
+from decimal import Decimal
+from hashlib import sha256
+
 from src import holdings_review as view
 from src.company_operating_metrics import _change, _metrics
 from src.company_sec_online_preview import REVENUE_LABELS, _utc_timestamp
@@ -9,7 +12,9 @@ from src.holdings_earnings_review import quarter_cells
 from src.holdings_event_moves import event_moves, filing_window, render_contributions, render_filing_moves
 from src.holdings_events_ui import _last_report
 from src.holdings_expectations import _direct_quarter, expectation_review, render_estimate_context
-from src.holdings_fundamentals import _amount, _inventory, _review, _source_retained, reconcile_period
+from src.holdings_fundamentals import (
+    _amount, _inventory, _review, _source_retained, latest_snapshot, quarter_sources, reconcile_period,
+)
 from src.monitor_brief import note_query, research_values
 from src.online_filing_context import same_filing_metadata
 from src.reported_earnings import _adjacent_quarters
@@ -20,6 +25,7 @@ def _filing(issuer, snapshot, inventory, kind, now):
     if inventory is not None and not _inventory(issuer, inventory, now):
         return None, None, "Verify the SEC filing check before comparing results."
     periods, checked, issue = _review(issuer, snapshot, "local", now.date(), inventory)
+    snapshot = latest_snapshot(snapshot)
     period = next((p for p in periods if p.kind == kind), None)
     if not period:
         return None, None, issue or "Refresh statements in Financials."
@@ -115,8 +121,9 @@ def daily_result_targets(reports, profile, snapshots, inventories, checks, cover
         period, anchor, _ = _filing(issuer, snapshots.get(key), inventory, "quarterly", now)
         if period and _confirmed_comparison(issuer, review, period, anchor, inventory, checks.get(key, {}),
                                             coverage[key], now):
-            targets[key] = (period.end, profile.revision, snapshots[key]["snapshot_id"], inventory["packet_digest"],
-                            tuple((f.basis, f.entry.saved_at) for f in review.figures))
+            # Recheck the exact locked conditions and results without copying owner text into the shortcut.
+            receipt = sha256(repr(review.figures).encode()).hexdigest()
+            targets[key] = period.end, profile.revision, snapshots[key]["snapshot_id"], inventory["packet_digest"], receipt
     return targets
 
 
@@ -148,14 +155,21 @@ def _estimate_table(st, companies, available, estimates, matched, entries, root,
     from src.holdings_estimate_outcomes import assessment_state
 
     rows, bridges, cache = [], [], {}
+    show_tests = any(f.entry.review_when for key in matched for f in estimates[key].figures)
     for key, review in estimates.items():
         if key not in matched:
             continue
         issuer = companies[key]
         period, anchor, _ = available[key]
         for figure in review.figures:
+            test = "—"
+            entry = figure.entry
+            if entry.review_when:
+                state = "Met" if entry.test_result(figure.reported) else "Not met"
+                test = f"{entry.review_when} {view.exact_usd(Decimal(entry.review_usd))} · {state}"
             rows.append((issuer.ticker, period.end, figure.label, figure.locked, view.exact_usd(figure.target),
                          view.exact_usd(figure.reported), view.exact_usd(figure.difference, signed=True),
+                         *((test,) if show_tests else ()),
                          assessment_state(figure, anchor, root, now, cache)))
         if bridge := review.income_bridge():
             bridges.append((issuer.ticker, period.end, bridge))
@@ -163,8 +177,11 @@ def _estimate_table(st, companies, available, estimates, matched, entries, root,
         title = "Results vs my estimates"
         st.markdown(f"**{title}**")
         columns = ("Holding", "Quarter end", "Figure", "Locked UTC", "My estimate", "Reported", "Difference",
-                   "My assessment")
+                   *(("Locked test",) if show_tests else ()), "My assessment")
         st.html(view._wrap(view._table(title, columns, rows)))
+        if show_tests:
+            st.caption("Met means the reported amount crossed your review threshold. Your thesis and assessment "
+                       "stay unchanged until you review them.")
         st.caption(f"{len(matched)} of {len(companies)} holdings with matching locked estimates. "
                    "Difference is reported USD minus your estimate. Each row requires a current SEC check "
                    "and matching 10-Q dates and US GAAP figure. Select a holding below to inspect its filing.")
@@ -358,7 +375,7 @@ def _release_history(st, companies, summaries, coverage, pairs, snapshots, inven
 
 def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, benchmarks, *,
                          coverage, incomplete, entries, reports, result, now, project_root, summaries=None,
-                         timing_available=False, versions=None):
+                         timing_available=False, versions=None, sources=None):
     if not _private_evidence_available() or profile.unmatched or not issuers:
         return
     held = {p.identity for p in profile.positions}
@@ -383,6 +400,8 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
         coverage = {k: "Comparison incomplete" if k in incomplete and status == "Checked" else status
                     for k, status in coverage.items()}
         signals = {(i.ticker, i.sec_cik): item for i, item, _ in reports or () if item.baseline}
+        if sources is None:
+            sources = quarter_sources(snapshots, versions)
         rows, available, gaps, newer = [], {}, {}, []
         margins, results = {}, {}
         for key, issuer in companies.items():
@@ -393,7 +412,7 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                 report = _newer_results(issuer, inventories.get(key), checks.get(key, {}), status, now)
                 if report:
                     results[key] = report
-                period, anchor, issue = _filing(issuer, snapshots.get(key), inventories.get(key), kind, now)
+                period, anchor, issue = _filing(issuer, sources.get(key), inventories.get(key), kind, now)
             if not period:
                 rows.append((issuer.ticker, "Unavailable", *("—",) * (6 + len(move_labels)), status))
                 gaps[key] = f"{issuer.ticker} · {issue}"
@@ -467,14 +486,14 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
             pairs = {key: _release_pair(issuer, summaries[key], inventories.get(key), checks.get(key, {}),
                                         coverage[key], now)
                      for key, issuer in companies.items() if key in summaries}
-            _release_history(st, companies, summaries, coverage, pairs, snapshots, inventories, checks, now,
+            _release_history(st, companies, summaries, coverage, pairs, sources, inventories, checks, now,
                              timing_revision=profile.revision if timing_available else None,
                              expanded=not available or any(later for _, _, later in pairs.values()))
         if not available:
             return
         estimates, matched = {}, set()
         if kind == "quarterly" and entries:
-            estimates, matched = _estimate_comparisons(companies, available, entries, snapshots, inventories,
+            estimates, matched = _estimate_comparisons(companies, available, entries, sources, inventories,
                                                       checks, coverage, now)
             estimate_panel = st.container()
         windows = [(key, label, move) for key, (_, _, moves) in available.items()
@@ -521,12 +540,12 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
             timing = "after" if accepted > baseline else "on or before"
             st.caption(f"SEC acceptance was {timing} your last thesis or review on {baseline:%Y-%m-%d %H:%M:%S} UTC.")
             if kind == "quarterly" and key in newer:
-                _quarterly_review(st, issuer, signals[key], snapshots[key], inventories.get(key), anchor, now)
+                _quarterly_review(st, issuer, signals[key], sources[key], inventories.get(key), anchor, now)
         if coverage[key] == "Checked":
             if kind == "quarterly":
                 from src.holdings_guidance import render_guidance_review
                 render_guidance_review(st, issuer, period, estimates.get(key) if key in matched else None,
-                                       snapshots[key], inventories.get(key), checks.get(key, {}), now, project_root)
+                                       sources[key], inventories.get(key), checks.get(key, {}), now, project_root)
                 if profile.confirmed:
                     checked = _checked_inventory(issuer, inventories.get(key), checks.get(key, {}), coverage[key], now)
                     if checked and original_period_filing(checked, period.end) == anchor:
@@ -540,7 +559,7 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
             if comparison.accepted_at == accepted:
                 if key in matched:
                     from src.holdings_earnings_challenge import render_challenge
-                    render_challenge(st, issuer, comparison, snapshots[key], inventories[key], now,
+                    render_challenge(st, issuer, comparison, sources[key], inventories[key], now,
                                      entries=entries, project_root=project_root)
                 else:
                     st.caption("Refresh the filing check before scoring these locked estimates.")
@@ -549,6 +568,9 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                     if key not in matched:
                         line = f"{figure.label} · Expected USD {figure.target:,f}"
                     st.text("My estimate · " + line, width="stretch")
+                    if figure.entry.review_when:
+                        st.caption(figure.entry.test_label(figure.reported if key in matched else None,
+                                                           today=now.date()))
                     if figure.entry.low_usd:
                         outcome = figure.entry.range_result(figure.reported) if key in matched else "Check filing first"
                         st.caption(f"{figure.entry.range_label} · {outcome}")

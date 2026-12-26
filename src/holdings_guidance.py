@@ -146,6 +146,8 @@ def _actual(issuer, row, snapshot, inventory, check, now):
     quarter, issue = _direct_quarter(issuer, snapshot, inventory, now, row.end)
     if not quarter:
         return None, issue
+    if conflict := quarter.conflict_message([row]):
+        return None, conflict
     if not quarter.matches(row):
         return None, "Check fiscal dates and US GAAP definition"
     return quarter, ""
@@ -307,6 +309,8 @@ def render_guidance_review(st, issuer, period, comparison, snapshot, inventory, 
                       _result(row, reported) if not row.withdrawn else "—"))
     fields = ("Version", "Published", "Recorded UTC", "Timing", "Guidance", "My estimate vs range", "Reported vs range")
     st.html(view._wrap(view._table("Revenue guidance at estimate lock", fields, table)))
+    if revision := _revision_detail(versions, reported):
+        st.text(revision, width="stretch")
     if estimate and (detail := _boundary_test(prior, estimate.target, reported)):
         st.text(detail, width="stretch")
     if estimate and (outcome := _range_outcome(estimate.entry, prior, reported)):
@@ -323,7 +327,7 @@ def render_guidance_review(st, issuer, period, comparison, snapshot, inventory, 
                "to compare your forecast. Later entries can still be compared with the filing.")
     with st.container(horizontal=True):
         for index, row in enumerate(versions, 1):
-            if row is prior or row is latest:
+            if row is prior or row is latest or (revision and index == 1):
                 st.link_button(f"Guidance {index} · {row.published}", row.source,
                                key=f"hp-post-guide-{issuer.sec_cik}-{index}")
 
@@ -331,6 +335,26 @@ def render_guidance_review(st, issuer, period, comparison, snapshot, inventory, 
 def _distance(row, value):
     """USD outside the nearest bound. Widening a range can reduce this distance."""
     return max(Decimal(row.low) - value, value - Decimal(row.high), Decimal(0))
+
+
+def _midpoint_error(row, value):
+    return abs((Decimal(row.low) + Decimal(row.high)) / 2 - value)
+
+
+def _revision_detail(versions, value):
+    """Compare only prospective, uninterrupted versions of one checked quarter."""
+    if (value is None or len(versions) < 2 or any(r.withdrawn for r in versions)
+            or _utc_timestamp(versions[-1].saved_at).date() >= _iso_date(versions[-1].end)):
+        return ""
+    first, last = versions[0], versions[-1]
+    gap, final_gap = _distance(first, value), _distance(last, value)
+    error, final_error = _midpoint_error(first, value), _midpoint_error(last, value)
+    result = (f"First to last guidance · Range gap {view.exact_usd(gap)} to {view.exact_usd(final_gap)} · "
+              f"Midpoint absolute error {view.exact_usd(error)} to {view.exact_usd(final_error)}. "
+              "The midpoint is a calculated reference.")
+    if final_gap < gap and final_error >= error:
+        result += " The gap narrowed without a closer midpoint."
+    return result
 
 
 def _departures(st, comparable, root, now):
@@ -412,29 +436,36 @@ def _track_record(st, issuer, rows, selected, selected_report, snapshot, invento
                 value = report.figures[last.basis]
                 start, finish = _distance(first, value), _distance(last, value)
                 inside += finish == 0
-                width = "—"
+                width = midpoint = "—"
                 change = "Single range"
                 if len(versions) > 1:
                     updated += 1
                     closer += finish < start
                     difference = (Decimal(last.high) - Decimal(last.low)) - (Decimal(first.high) - Decimal(first.low))
                     width = view.exact_usd(difference, signed=True)
+                    saved = _midpoint_error(first, value) - _midpoint_error(last, value)
+                    midpoint = view.exact_usd(saved, signed=True)
                     change = "Closer" if finish < start else "Farther" if finish > start else "Same gap"
-                table.append((end, view.exact_usd(value), _result(first, value), _result(last, value), width, change))
+                    if finish < start and saved <= 0:
+                        change = "Closer only at the boundary"
+                table.append((end, view.exact_usd(value), _result(first, value), _result(last, value),
+                              width, change, midpoint))
                 continue
             reason = "Check 10-Q and definition"
-        table.append((end, "—", "—", "—", "—", reason))
+        table.append((end, "—", "—", "—", "—", reason, "—"))
     matched = len(comparable)
     st.markdown("**Did revisions bring the range closer to revenue?**")
     st.caption(f"{selected.basis} · Latest {len(table)} closed quarters with entries · {matched} comparable · "
                f"{withdrawn} with a withdrawal · {late} retrospective · "
                f"{len(table) - matched - withdrawn - late} missing a verified match")
-    columns = ("Quarter end", "Reported", "vs first range", "vs last range", "Width change", "Revision effect")
+    columns = ("Quarter end", "Reported", "vs first range", "vs last range", "Width change", "Range gap",
+               "Midpoint error saved")
     st.html(view._wrap(view._table("Management guidance across quarters", columns, table)))
     if matched:
         message = f"Reported revenue landed inside the last range in {inside} of {matched} comparable quarters."
         if updated:
             message += f" Revisions reduced the gap in {closer} of {updated} revised quarters."
+            message += " Positive error saved means the calculated midpoint moved closer to reported revenue."
         st.caption(message + " Gaps measure dollars outside the nearest bound. Widening a range can reduce the gap.")
     _departures(st, comparable, root, now)
 
@@ -463,6 +494,8 @@ def _history(st, issuer, rows, snapshot, inventory, check, now, root):
     st.html(view._wrap(view._table("Guidance revisions",
                                    ("Version", "Published", "Recorded UTC", "Entry timing", "USD", "Reported vs range"),
                                    table)))
+    if revision := _revision_detail(versions, value):
+        st.text(revision, width="stretch")
     if latest.withdrawn:
         st.caption("The latest entry withdrew guidance. Earlier ranges are shown for history only.")
     for i, row in enumerate(versions, 1):

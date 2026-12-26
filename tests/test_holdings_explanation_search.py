@@ -84,6 +84,176 @@ def test_search_shows_the_contrasting_note_once_with_a_source_and_holds_on_evide
     assert not any("Contrasting wording" in t.value for t in app.text)
 
 
+def test_neutral_top_hit_cannot_hide_a_more_specific_opposing_pair(tmp_path, portfolio, review, monkeypatch):
+    packet = _quarter_pair(review, baseline=3)
+    lock = replace(ENTRY, reason="Renewals support sales.", alternative="Pricing supports sales.")
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (lock,))
+    portfolio[1][KEY]["filing_success_at"] = _NOW.isoformat()
+    texts = {"title": "Renewals.", "a": "Renewals grew in Asia.", "b": "Renewals fell in Europe. <b>Review</b>",
+             "possible": "Renewals might decline.", "extra": "Renewals rose again in an earlier quarter."}
+    packet["notes"] = [dict(date=packet["published"], source=f"https://example.org/{k}", text=t)
+                       for k, t in texts.items()]
+    packet["quarters"][-1]["eps"] = .89
+    path = tmp_path / "data/local/holding_disclosures.json"
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(json.dumps({KEY[1]: packet}))
+    path.chmod(0o600)
+    app = _open(tmp_path)
+    _render(app)
+    next(w for w in app.checkbox if w.label.startswith("Find release notes")).check()
+    _render(app)
+    links = [b.proto.url for b in app.get("link_button") if "Note source" in b.label]
+    assert links == [f"https://example.org/{k}" for k in ("title", "a", "b")]
+    assert sum("Contrasting wording" in t.value for t in app.text) == 2
+    assert not any(texts["b"] in m.value for m in app.markdown)
+
+    lock = replace(lock, reason="Renewals rose.", alternative="Renewals did not rise.")
+    texts["b"] = "Renewals did not rise in Europe. <b>Review</b>"
+    packet["notes"][2]["text"] = texts["b"]
+    packet["notes"].append(dict(date="2025-09-01", source="https://example.org/early", text="Renewals fell."))
+    path.write_text(json.dumps({KEY[1]: packet}))
+    original = path.read_bytes()
+    _render(app)
+    control = next(w for w in app.checkbox if w.label.startswith("Find release notes"))
+    assert not control.value
+    control.check()
+    _render(app)
+    links = [b.proto.url for b in app.get("link_button") if "Note source" in b.label]
+    assert links == [f"https://example.org/{k}" for k in ("title", "a", "b")]
+    assert sum("Shared wording only" in t.value for t in app.text) == 3
+    assert any("cannot distinguish" in c.value for c in app.caption)
+    assert any("renewals" in t.value and "same period, segment and definition" in t.value for t in app.text)
+    assert not any(texts["b"] in m.value for m in app.markdown)
+    assert path.read_bytes() == original
+
+
+def test_thesis_test_finds_later_notes_only_for_the_active_revision_and_checked_issuer(
+        tmp_path, portfolio, review):
+    from src.company_research_notes import CompanyNotesScope, notes_paths
+    from src.research_thesis_journal import append_journal_entry
+    from test_company_research_notes import entry
+    from test_holdings_review_ui import _section
+
+    journal = notes_paths(CompanyNotesScope("local", *KEY), project_root=tmp_path).journal
+    thesis = entry("local")
+    condition = replace(thesis, entry_id="test", entry_type="invalidation", recorded_at="2026-11-08T16:00:00Z",
+                        source="Issuer release", source_ref="Original", source_published_at="2026-11-07T10:00:00Z",
+                        summary="Revisit if renewals fall.")
+    for row in (thesis, condition):
+        append_journal_entry(journal, row)
+    packet = _quarter_pair(review, baseline=3)
+    packet["quarters"][-1]["eps"] = .89
+    packet["notes"] = [
+        dict(date="2026-11-08", source="https://example.org/same", text="Renewals."),
+        dict(date="2026-11-09", source="https://example.org/first", text="Renewals grew."),
+        dict(date="2026-11-12", source="https://example.org/second", text="Renewals fell. <i>Verify</i>"),
+        dict(date="2026-11-13", source="https://example.org/unrelated", text="Sales rose."),
+    ]
+    path = tmp_path / "data/local/holding_disclosures.json"
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(json.dumps({KEY[1]: packet}))
+    path.chmod(0o600)
+    original = journal.read_bytes(), path.read_bytes()
+    check = portfolio[1][KEY]
+    check["filing_success_at"] = _NOW.isoformat()
+    app = _open(tmp_path)
+    _section(app, "Thesis")
+
+    def control():
+        return next((c for c in app.checkbox if c.label == "Check later notes against my FICT thesis test"), None)
+
+    def sources():
+        assert not app.exception
+        return [b.proto.url for b in app.get("link_button") if "Thesis test source" in b.proto.label]
+
+    assert control() and not control().value and not sources()
+    control().check().run()
+    assert sources() == ["https://example.org/first", "https://example.org/second"]
+    assert any("Contrasting wording" in t.value and "<i>Verify</i>" in t.value for t in app.text)
+    assert not any("<i>Verify</i>" in m.value for m in app.markdown)
+    assert (journal.read_bytes(), path.read_bytes()) == original
+    check["filing_success_at"] = "2026-12-15T21:59:59Z"
+    app.run()
+    assert not control() and not sources()
+    check["filing_success_at"] = _NOW.isoformat()
+    decision = replace(condition, entry_id="review", entry_type="review", evidence_direction="requires_review",
+                       recorded_at="2026-11-10T12:00:00Z", summary="Verify new evidence.")
+    append_journal_entry(journal, decision)
+    app.run()
+    assert not control().value and not sources()
+    control().check().run()
+    assert sources() == ["https://example.org/second"]
+    packet["notes"][2]["text"] = "Renewals rose."
+    path.write_text(json.dumps({KEY[1]: packet}))
+    app.run()
+    assert not control().value and not sources()
+    packet["notes"][2]["text"] = "Sales rose in a different segment."
+    path.write_text(json.dumps({KEY[1]: packet}))
+    control().check().run()
+    assert not control().value and not sources()
+    control().check().run()
+    assert not sources() and any("question remains open" in c.value for c in app.caption)
+    packet["accession"] = "0000001234-25-000054"
+    path.write_text(json.dumps({KEY[1]: packet}))
+    app.run()
+    assert not control() and not sources()
+    path.write_bytes(original[1])
+    append_journal_entry(journal, replace(thesis, entry_id="next", supersedes_entry_id=thesis.entry_id,
+                                          recorded_at="2026-11-11T10:00:00Z", summary="Check revenue quality."))
+    app.run()
+    assert not control() and not sources()
+
+
+def test_daily_thesis_lead_rechecks_the_selected_passages_before_opening(tmp_path, portfolio, review):
+    from src.company_research_notes import CompanyNotesScope, notes_paths
+    from src.research_thesis_journal import append_journal_entry
+    from test_company_research_notes import entry
+    from test_holdings_daily import _daily
+    from test_holdings_review_ui import _section
+
+    journal = notes_paths(CompanyNotesScope("local", *KEY), project_root=tmp_path).journal
+    thesis = entry("local")
+    condition = replace(thesis, entry_id="condition", entry_type="invalidation", recorded_at="2026-11-08T16:00:00Z",
+                        source="Original release", source_ref="Table 1", source_published_at=thesis.recorded_at,
+                        summary="Renewals fall in our retained subscription group.")
+    append_journal_entry(journal, thesis)
+    append_journal_entry(journal, condition)
+    packet = _quarter_pair(review, baseline=3)
+    packet["quarters"][-1]["eps"] = .89
+    packet["notes"] = [dict(date="2026-11-09", source="https://example.org/test", text="Renewals fell in Asia.")]
+    path = tmp_path / "data/local/holding_disclosures.json"
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(json.dumps({KEY[1]: packet}))
+    path.chmod(0o600)
+    portfolio[1][KEY].update(filing_success_at=_NOW.isoformat(), price_status="stale")
+    before = journal.read_bytes()
+    app = _open(tmp_path)
+    action = "hp-daily-thesis-" + KEY[1]
+    lead = "Later note matches my thesis test"
+    assert _daily(app).count(lead) == 1 and condition.summary not in _daily(app)
+    assert "Renewals fell" not in _daily(app) and "of stock value" not in _daily(app)
+    app.button(key=action).click().run()
+    assert not app.exception and app.radio(key="hp-section").value == "Thesis"
+    assert any("Renewals fell in Asia." in t.value for t in app.text)
+    _section(app, "Overview")
+    assert lead in _daily(app) and journal.read_bytes() == before
+    packet["notes"][0]["text"] = "Renewals rose in Asia."
+    path.write_text(json.dumps({KEY[1]: packet}))
+    app.button(key=action).click().run()
+    assert not app.exception and any("Thesis evidence changed" in w.value for w in app.warning)
+    assert not any("Renewals rose in Asia." in t.value for t in app.text)
+    _section(app, "Overview")
+    assert lead in _daily(app)
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    app.run()
+    assert lead not in _daily(app) and not any(b.key == action for b in app.button)
+    portfolio[1][KEY]["filing_comparison_incomplete"] = False
+    append_journal_entry(journal, replace(condition, entry_id="owner", entry_type="review",
+                                          evidence_direction="supported", recorded_at="2026-11-10T12:00:00Z"))
+    app.run()
+    assert not app.exception and lead not in _daily(app) and not any(b.key == action for b in app.button)
+
+
 def test_specific_wording_surfaces_a_negated_note_and_excludes_pre_release_matches(
         tmp_path, portfolio, review, monkeypatch):
     packet = _quarter_pair(review, baseline=3)

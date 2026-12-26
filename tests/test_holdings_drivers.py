@@ -391,10 +391,20 @@ def test_shared_tests_search_exact_later_transcriptions_without_approving_links(
     assert any("BBB" in w.value and "No distinct" in w.value for w in app.caption)
     assert not any(w.label.startswith("I reviewed") for w in app.checkbox)
     # A new sentence outside the original question's index still changes the search.
-    notes[B.identity]["facts"].append((date(2026, 5, 5), "Orders unchanged.", "https://example.org/shared"))
+    notes[B.identity]["facts"].append((date(2026, 5, 5), "Orders.", "https://example.org/shared"))
     app.run()
     assert find() == ["https://example.org/qualified", "https://example.org/shared"]
     assert any("BBB" in w.value and "Shared wording only" in w.value for w in app.text)
+    notes[B.identity]["facts"].extend([
+        (date(2026, 5, 5), "Orders rose in Europe.", "https://example.org/rise"),
+        (date(2026, 5, 5), "Orders fell in Asia.", "https://example.org/fall"),
+    ])
+    app.run()
+    assert set(find()) == {f"https://example.org/{k}" for k in ("qualified", "shared", "rise", "fall")}
+    assert sum("BBB" in w.value and "Shared wording only" in w.value for w in app.text) == 3
+    from src.holdings_explanation_search import later_test_matches
+    assert set(later_test_matches(original[0][0], notes, TODAY)) == {A.identity}
+    assert not any(w.label.startswith("I reviewed") for w in app.checkbox)
     notes[A.identity]["released"] = date(2026, 5, 4)
     notes[B.identity]["eps_conflict"] = True
     app.run()

@@ -126,6 +126,94 @@ def test_next_estimate_recalls_only_the_confirmed_comparable_lesson(tmp_path, po
     assert linked.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == records
 
 
+def test_lesson_at_lock_requires_explicit_input_and_exact_review_before_the_save(
+        tmp_path, portfolio, linked, review, monkeypatch):
+    from src.holdings_estimate_outcomes import _assessment_id, lesson_reference
+    from src.holding_disclosures import original_period_filing
+    from decimal import Decimal
+
+    clock = [_NOW]
+    monkeypatch.setattr(estimates, "_now", lambda: clock[0])
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    _confirm(app)
+    original = linked.outcomes.read_bytes()
+    lesson, = load_outcomes(linked.outcomes)
+    ref = lesson_reference(lesson)
+    assert ref != lesson_reference(replace(lesson, learning="Something else."))
+    records, revision = estimates.expectations(tmp_path)
+    ids = tuple((i.ticker, i.sec_cik) for i in portfolio[0])
+    old = estimates._packet(records)
+    anchor = original_period_filing(review[1][KEY], records[0].end)
+    first_id = _assessment_id(estimates.MatchedEstimate(records[0], Decimal(13)), anchor)
+    start, end = date(2027, 1, 1), date(2027, 3, 31)
+
+    def save(**overrides):
+        values = dict(lesson_ref=ref, lesson_change="Split pricing and renewals.", before_lesson_usd="12",
+                      snapshot=review[0][KEY], inventory=review[1][KEY])
+        estimates._save(tmp_path, ids, revision, KEY, str(start), str(end), ENTRY.basis, "15", **(values | overrides))
+
+    with pytest.raises(ValueError):
+        save()
+    clock[0] += timedelta(seconds=1)
+    for damage in (dict(lesson_ref="a" * 64), dict(lesson_change=""), dict(lesson_ref=""),
+                   dict(inventory=None), dict(snapshot=None), dict(before_lesson_usd="NaN")):
+        with pytest.raises(ValueError):
+            save(**damage)
+    assert estimates.expectations(tmp_path) == (records, revision)
+
+    def edit():
+        app.session_state["hp-expectations"] = True
+        app.run()
+        assert not app.exception
+
+    app.radio(key="hp-section").set_value("Financials")
+    edit()
+    _control(app.date_input, "Quarter starts").set_value(start)
+    _control(app.date_input, "Quarter ends").set_value(end)
+    edit()
+    note = "I separated pricing from renewals. <b>Decision</b>"
+    change = "How did the earlier lesson change my reasoning? (optional)"
+    initial = "My estimate before this change in full USD (optional)"
+    assert not _control(app.text_input, change).value
+    _control(app.text_input, "My expectation in full USD").set_value("15")
+    _control(app.text_input, initial).set_value("12")
+    _control(app.button, "Save my expectation").click()
+    edit()
+    assert any("Describe how" in w.value for w in app.warning)
+    _control(app.text_input, change).set_value(note)
+    _control(app.button, "Preview before locking").click()
+    edit()
+    assert estimates.expectations(tmp_path) == (records, revision)
+    assert any("USD 12" in t.value and "USD 15" in t.value for t in app.text)
+    # A stale submit cannot silently discard a requested link or transfer it to a replacement.
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    _control(app.button, "Save my expectation").click()
+    edit()
+    assert estimates.expectations(tmp_path) == (records, revision)
+    assert any("Nothing was saved" in w.value for w in app.warning)
+    assert _control(app.text_input, "My expectation in full USD").value == "15"
+    portfolio[1][KEY]["filing_comparison_incomplete"] = False
+    edit()
+    assert not _control(app.text_input, change).value and not _control(app.text_input, initial).value
+    _control(app.text_input, change).set_value(note)
+    _control(app.text_input, initial).set_value("12")
+    _control(app.button, "Save my expectation").click()
+    edit()
+    locked, _ = estimates.expectations(tmp_path)
+    assert locked[:-1] == records and locked[-1].lesson_ref == ref
+    assert locked[-1].before_lesson_usd == "12" and locked[-1].lesson_change == note
+    assert not locked[-1].thesis_ref
+    assert estimates._packet(locked)["schema"] == "holding-expectations-v4"
+    assert estimates._packet(locked)["entries"][:-1] == old["entries"]
+    assert _assessment_id(estimates.MatchedEstimate(locked[0], Decimal(13)), anchor) == first_id
+    edit()
+    assert any(note in t.value for t in app.text)
+    assert not any(note in m.value for m in app.markdown)
+    assert linked.outcomes.read_bytes() == original
+
+
 def test_legacy_lessons_keep_point_errors_and_never_supply_missing_forecast_bounds():
     from decimal import Decimal
 
@@ -200,15 +288,64 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
     assert any("Check gross retention." in t.value for t in app.text)
     assert not any("Later hindsight" in t.value for t in app.text)
     assert any("Both estimates were below" in c.value for c in app.caption)
+    assert any("Use of this lesson was not recorded" in c.value for c in app.caption)
     assert any("000000123424000003/report.htm" in b.proto.url and "Lesson source" in b.label
                for b in app.get("link_button"))
+
+    from src import holdings_intelligence
+    from src.holdings_estimate_outcomes import lesson_reference
+
+    reviewed, _ = load_outcomes(paths.outcomes)
+    updated = list(locked[0])
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *_: updated)
+    original_entry = updated[2]
+    updated[2] = replace(original_entry, lesson_change="I separated paid renewals from promotions.",
+                         before_lesson_usd="18", lesson_ref=lesson_reference(reviewed))
+
+    def same_quarter():
+        challenge()
+        return "".join(h.proto.body for h in app.get("html") if "Same-quarter forecast revision" in h.proto.body)
+
+    revised = same_quarter()
+    assert all(s in revised for s in ("$18.00", "$10.00", "$13.00", "$5.00", "$3.00", "2025-09-30"))
+    assert any("reduced absolute error by $2.00" in c.value for c in app.caption)
+    assert any("I separated paid renewals" in t.value for t in app.text)
+    updated[2] = replace(updated[2], before_lesson_usd="12.50")
+    assert "$12.50" in same_quarter()
+    assert any("increased absolute error by $2.50" in c.value for c in app.caption)
+    updated[2] = replace(updated[2], before_lesson_usd="16")
+    assert same_quarter() and any("absolute error was unchanged" in c.value for c in app.caption)
+    updated[2] = replace(updated[2], before_lesson_usd="")
+    assert not same_quarter() and any("no earlier amount" in c.value for c in app.caption)
+    updated[2] = replace(updated[2], before_lesson_usd="18", lesson_ref="a" * 64)
+    assert not same_quarter()
+    assert any("Cannot verify the lesson" in c.value for c in app.caption)
+    assert not any("Check gross retention" in t.value for t in app.text)
+    updated[2] = replace(updated[2], lesson_ref=lesson_reference(reviewed))
+
+    from test_holdings_estimate_accuracy import _summary
+    from test_holdings_expectations import _open as open_history
+
+    def history():
+        with monkeypatch.context() as records:
+            records.setattr(estimates, "expectations", lambda root: (updated, locked[1]))
+            records.setattr(estimates, "_now", lambda: _NOW)
+            panel = open_history(tmp_path, _NOW.date(), {KEY: snapshot})
+            panel.session_state["inventories"] = review[1]
+            panel.checkbox(key="hp-estimate-revisions").check().run()
+            assert not panel.exception
+            return _summary(panel, "Forecast revisions after lessons")
+
+    assert history() == [["FICT", "Net income", "Before", "1 of 1", "0", "0", "$5.00", "$3.00", "+$2.00", "1 / 0 / 0"]]
 
     def amended(facts, filings):
         _after_close(facts, filings)
         filings.append(_filing(prior_end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))
 
     refresh(_context(amended)["filing_inventory"])
+    assert history() == [["FICT", "Net income", "Before", "0 of 1", "0", "1", *(["—"] * 4)]]
     assert not challenge()
+    assert not any("Same-quarter forecast revision" in h.proto.body for h in app.get("html"))
     assert not any("inside a wider range" in c.value for c in app.caption)
     assert not any("Check gross retention." in t.value for t in app.text)
     assert paths.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == locked

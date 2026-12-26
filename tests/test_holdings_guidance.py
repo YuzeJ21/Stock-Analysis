@@ -169,6 +169,7 @@ def test_post_earnings_uses_only_guidance_on_file_before_the_lock(tmp_path, port
     assert "$2.00 above" in html and "$5.00 above" in html and "$1.00 above" in html
     assert html.count("Within range") == 1
     assert any("Lower bound +$18.00" in t.value and "Upper bound +$4.00" in t.value for t in app.text)
+    assert any("Midpoint absolute error $12.50 to $1.50" in t.value for t in app.text)
     threshold = next(t.value for t in app.text if "Equal absolute error" in t.value)
     assert "$126.00" in threshold and "above" in threshold
     assert "My absolute error $3.00" in threshold and "Boundary error $5.00" in threshold
@@ -184,6 +185,7 @@ def test_post_earnings_uses_only_guidance_on_file_before_the_lock(tmp_path, port
     html = table()
     assert "Retrospective" in html and "Withdrawn" in html and "$2.00 above" in html
     assert not any("Latest range vs" in t.value for t in app.text)
+    assert not any("Midpoint absolute error" in t.value for t in app.text)
     assert any(t.value == threshold for t in app.text)
     assert any(t.value == separation for t in app.text)
     checks[KEY]["filing_success_at"] = _NOW.isoformat()
@@ -218,6 +220,26 @@ def test_outside_guidance_uses_nearest_boundary_and_preserves_exact_half_cents()
     assert "$10.00 closer" in test(row, Decimal(100), Decimal(90))
     assert "$5.00 farther" in test(row, Decimal(130), Decimal(120))
     assert "above" in test(replace(row, high=row.low), Decimal(115))
+
+
+def test_guidance_midpoint_does_not_confuse_range_expansion_with_precision():
+    first = replace(_guide(), saved_at="2025-07-16T00:00:00Z")
+    last = replace(first, published="2025-08-01", saved_at="2025-08-02T00:00:00Z", low="100", high="135")
+
+    def detail(**updates):
+        return guidance._revision_detail([first, replace(last, **updates)], Decimal("130"))
+
+    assert "Range gap $5.00 to $0.00" in detail()
+    assert "Midpoint absolute error $12.50 to $12.50" in detail()
+    assert "without a closer midpoint" in detail()
+    assert "without a closer midpoint" in detail(low="95")
+    assert "without a closer midpoint" not in detail(low="125", high="134.99")
+    assert "Midpoint absolute error $12.50 to $0.005" in detail(low="125", high="134.99")
+    assert "Midpoint absolute error $12.50 to $0.00" in detail(low="130", high="130")
+    assert not detail(saved_at="2025-09-30T00:00:00Z")
+    assert not detail(low="", high="", withdrawn=True)
+    assert not guidance._revision_detail([first], Decimal("130"))
+    assert not guidance._revision_detail([first, last], None)
 
 
 def test_guidance_integrity_and_revision_order(tmp_path, portfolio, monkeypatch):
@@ -275,7 +297,7 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
     add("2025-04-01", "2025-06-30", "2025-05-10", "112", "117")
     add("2025-07-01", "2025-09-30", "2025-07-15", "110", "125")
     add("2025-07-01", "2025-09-30", "2025-08-15", "110", "126")
-    add("2025-07-01", "2025-09-30", "2025-09-15", "110", "131")
+    add("2025-07-01", "2025-09-30", "2025-09-15", "100", "135")
     ids = tuple(p.identity for p in profile.positions)
     for start, end, locked, amount in [
         ("2024-07-01", "2024-09-30", "2024-07-12", "95"),
@@ -301,7 +323,9 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
 
     html = table()
     assert html.count("2025-09-30") == 1 and all(s in html for s in (
-        "Withdrawal recorded", "Retrospective entry", "+$6.00", "$5.00 above", "Closer", "$3.00 above", "Farther"))
+        "Withdrawal recorded", "Retrospective entry", "+$20.00", "$5.00 above", "Closer", "$3.00 above", "Farther"))
+    assert "Midpoint error saved" in html and "$0.00" in html and "−$5.00" in html
+    assert any("without a closer midpoint" in t.value for t in app.text)
     assert any("1 of 2 comparable quarters" in c.value and "1 of 2 revised quarters" in c.value for c in app.caption)
     def departures():
         return "".join(h.proto.body for h in app.get("html") if "Outside guidance at lock" in h.proto.body)
@@ -309,12 +333,13 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
     comparison = departures()
     assert all(s in comparison for s in ("2025-06-30", "2025-09-30", "$125.00", "$121.00",
                                           "Closer by $3.00", "Farther by $1.00"))
-    assert all(s not in comparison for s in ("2024-09-30", "2025-03-31", "$126.00", "$131.00"))
+    assert all(s not in comparison for s in ("2024-09-30", "2025-03-31", "$126.00", "$135.00"))
     assert any("1 closer · 1 farther · 0 tied" in w.value for w in app.caption)
     assert len([w for w in app.get("link_button") if w.label.startswith("Boundary source")]) == 2
     checks[KEY]["filing_comparison_incomplete"] = True
     held = table()
     assert "Closer" not in held and "Farther" not in held and held.count("Check 10-Q") == 2
+    assert not any("Midpoint absolute error" in t.value for t in app.text)
     assert not departures() and not any("1 closer" in w.value for w in app.caption)
     assert forecasts.expectations(tmp_path) == forecasts_saved
     assert not any("comparable quarters" in c.value for c in app.caption)

@@ -9,15 +9,15 @@ import re
 
 from src.company_operating_metrics import _change, _metrics, _same_year_interval
 from src.company_research_notes import valid_notes_cik
-from src.company_sec_online_preview import _utc_timestamp
-from src.holdings_fundamentals import _STYLE, _amount, _link, _review, _source_retained
+from src.holdings_fundamentals import (
+    _STYLE, _amount, _link, _review, _source_retained, checked_history, latest_snapshot,
+)
 from src.holdings_profile import _profile, positions_enabled
 from src.personal_refresh_store import _file_revision
 from src.personal_research_list import MAX_TRACKED_ISSUERS, _json, _list_directory, _publish_private_file, _read_list
 from src.reported_earnings import _adjacent_quarters
 from src.sec_association_receipt import _json_object
 from src.sec_research_review import _ticker
-from src.verified_workbench_evidence import _verified_periods
 
 
 _FILE = "local.holding-kpis.json"
@@ -144,11 +144,10 @@ def _period_cell(row, measure, history):
 
 
 def _cells(issuer, measure, snapshot, inventory, today):
-    rows, _, reason = _review(issuer, snapshot, "local", today, inventory)
+    rows, checked, reason = _review(issuer, snapshot, "local", today, inventory)
     if not rows:
         return f'<td colspan="2">{escape(reason)}</td>'
-    context = snapshot["context"]
-    history = _verified_periods(context, as_of=_utc_timestamp(context["observed_at"]), current_only=False)
+    history, _ = checked_history(snapshot, checked, today)
     by_kind = {row.kind: _period_cell(row, measure, history) for row in rows}
     return "".join(f'<td>{by_kind.get(kind, escape(reason))}</td>' for kind in ("quarterly", "annual"))
 
@@ -195,8 +194,8 @@ def threshold_evidence(issuer, measure, rule, snapshot, inventory, today):
     row = next((p for p in rows if p.kind == kind), None)
     if not row:
         return (None, label + " · " + reason, None), None
-    context = snapshot["context"]
-    history = _verified_periods(context, as_of=_utc_timestamp(context["observed_at"]), current_only=False)
+    context = latest_snapshot(snapshot)["context"]
+    history, _ = checked_history(snapshot, checked, today)
     period, current, value = _reading(row, measure, history)
     if (value is None or row.currency != "USD" or
             (measure == "revenue" and period.facts["revenue"].definition[1] == "SalesRevenueGoodsNet")):

@@ -12,6 +12,7 @@ from src.config import AppConfig
 from src.holding_disclosures import load_disclosures
 from src.holdings_analytics import analyze_holdings, historical_close_day, opening_return
 from src.holdings_benchmarks import benchmark_review, render_benchmarks
+from src.holdings_fundamentals import quarter_sources
 from src.holdings_profile import load_position_profile, position_windows, positions_enabled
 from src.holdings_profile_ui import render_positions_editor
 from src.holdings_price_refresh import render_price_refresh
@@ -220,7 +221,8 @@ def _show_filing_comparison(st, issuer, evidence, row, update, *, now):
         render_thesis_documents(st, issuer, evidence, row, now=now)
 
 
-def _thesis(st, issuers, rows, updates, summaries, snapshots, today):
+def _thesis(st, issuers, rows, updates, summaries, snapshots, today, *, searches, focus):
+    from src.holdings_explanation_search import render_thesis_search
     from src.holdings_intelligence import render_thesis_context
     from src.holdings_sources import render_thesis_questions
 
@@ -229,6 +231,14 @@ def _thesis(st, issuers, rows, updates, summaries, snapshots, today):
     checked = {(r["ticker"], r["sec_cik"]): r for r in stored[1]} if stored else {}
     st.markdown("#### Thesis reviews")
     st.caption("Research questions are prompts. Only entries you save in Research Notes count as your thesis or review.")
+    if focus:
+        identity, receipt = focus
+        search = searches.get(identity)
+        if search and search.ranked and search.key == receipt:
+            st.session_state[search.key] = True
+            issuers = sorted(issuers, key=lambda i: (i.ticker, i.sec_cik) != identity)
+        else:
+            st.warning("Thesis evidence changed. Reopen Daily research to check the latest passages.")
     for issuer in issuers:
         key = issuer.ticker, issuer.sec_cik
         evidence, follow = by_issuer[key]
@@ -238,7 +248,9 @@ def _thesis(st, issuers, rows, updates, summaries, snapshots, today):
             timing = ("Review due" if due <= today.isoformat() else "Next review") + " · " + due if due else "Unscheduled"
             st.markdown(f"**{issuer.ticker}** · {timing}")
             now = datetime.now(timezone.utc)
-            render_thesis_context(st, issuer, follow, now)
+            thesis = render_thesis_context(st, issuer, follow, now)
+            if thesis and key in searches:
+                render_thesis_search(st, issuer, searches[key], summaries[key])
             _show_filing_comparison(st, issuer, evidence, checked.get(key), update, now=now)
             if key in summaries:
                 st.text("Review question · " + summaries[key]["question"], width="stretch")
@@ -387,6 +399,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
     research_focus = st.session_state.pop("hp-research-focus", None)
     release_focus = st.session_state.pop("hp-release-focus", None)
     result_focus = st.session_state.pop("hp-result-focus", None)
+    thesis_focus = st.session_state.pop("hp-thesis-focus", None)
     hypothesis_focus = st.session_state.pop("hp-hypothesis-focus", None)
     with st.expander("Portfolio review", key="holdings-review", on_change="rerun") as panel:
         if not panel.open:
@@ -501,9 +514,17 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                               unavailable=unavailable, versions=versions)
         for message in warnings:
             warn(message)
-        if history is not None:
+        if history is not None or section == "Thesis":
             from src.holdings_dashboard import filing_coverage
             coverage = filing_coverage(profile.positions, rows, checks, updates=updates, incomplete=incomplete, now=now)
+        searches = {}
+        if not unverified and section in ("Overview", "Thesis") and summaries:
+            from src.holdings_explanation_search import thesis_search
+            for issuer, evidence, follow in rows:
+                key = issuer.ticker, issuer.sec_cik
+                if issuer == evidence.issuer and key in coverage and key in summaries:
+                    searches[key] = thesis_search(issuer, follow, summaries[key], inventories.get(key),
+                                                  checks.get(key, {}), coverage[key], now, profile.revision)
         if section == "Overview":
             if not unverified:
                 from src.holdings_daily import render_daily
@@ -520,14 +541,15 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                            settings=settings, coverage=coverage, now=now, **scope)
                     estimates = overview_expectations(st, project_root)
                     verified = {k: v for k, v in snapshots.items() if k not in unavailable}
+                    quarter_inputs = quarter_sources(verified, versions)
                     calendar = render_earnings_exposure(
                         st, issuers, result, profile, inventories, checks=checks, benchmarks=benchmarks,
-                        summaries=summaries, incomplete=incomplete, entries=estimates, snapshots=verified,
+                        summaries=summaries, incomplete=incomplete, entries=estimates, snapshots=quarter_inputs,
                         limits=limits, release_focus=release_focus, **scope)
                     reports = render_intelligence(
                         st, issuers, rows, inventories, result, now=now, confirmed=profile.confirmed,
                         checks=checks, benchmarks=benchmarks,
-                        project_root=project_root, prior_checks=incomplete, entries=estimates, snapshots=verified,
+                        project_root=project_root, prior_checks=incomplete, entries=estimates, snapshots=quarter_inputs,
                         coverage=coverage)
                     targets = daily_result_targets(reports, profile, verified, inventories, checks, coverage,
                                                    incomplete, now)
@@ -542,13 +564,15 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                     render_post_earnings(st, issuers, profile, verified, inventories, checks, benchmarks,
                                          coverage=coverage, incomplete=incomplete, entries=estimates,
                                          reports=reports, result=result, now=now, project_root=project_root,
-                                         summaries=summaries, timing_available=calendar is not None, versions=versions)
+                                         summaries=summaries, timing_available=calendar is not None, versions=versions,
+                                         sources=quarter_inputs)
                     inbox = render_review_inbox(st, issuers, rows, updates, checks, profile=profile,
                                                 today=today, inventories=inventories, **scope)
                 with coverage_panel:
                     render_daily(st, result, alerts=alerts, calendar=calendar, reports=reports,
                                  followups=followups, coverage=coverage, inbox=inbox,
                                  confirmed=profile.confirmed, now=now, result_targets=targets,
+                                 thesis_targets={k: s.key for k, s in searches.items() if s.ranked and k not in incomplete},
                                  assumptions=hypothesis_targets(project_root, profile, summaries, now))
                     render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable,
                                      coverage=coverage, profile=profile, window=windows.get("1"), now=now)
@@ -568,25 +592,27 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             from src.holdings_guidance import render_guidance
             from src.holdings_kpi_review import render_kpi_review
             from src.holdings_sources import render_source_search
+            all_quarters = quarter_sources(snapshots, versions)
             if not unverified:
                 eligible = {k: v for k, v in inventories.items() if k not in prior and k not in unavailable}
                 verified = {k: v for k, v in snapshots.items() if k not in unavailable}
+                quarter_inputs = {k: v for k, v in all_quarters.items() if k in verified}
                 render_operating_metrics(st, issuers, summaries, eligible, **scope,
                                          profile=profile, checks=checks, focus=hypothesis_focus,
                                          watchlist=_watchlist(st, rows, updates, checks,
                                                               {p.identity for p in profile.positions},
                                                               verified, eligible, versions, incomplete, scope, now),
-                                         snapshots={k: v for k, v in verified.items() if k not in incomplete},
+                                         snapshots={k: v for k, v in quarter_inputs.items() if k not in incomplete},
                                          revision=profile.revision, now=datetime.now(timezone.utc))
-                render_earnings_review(st, issuers, verified, today=today, inventories=inventories,
+                render_earnings_review(st, issuers, quarter_inputs, today=today, inventories=inventories,
                                        profile_key=profile_key)
-                render_expectations(st, issuers, verified, today=today, inventories=inventories,
+                render_expectations(st, issuers, quarter_inputs, today=today, inventories=inventories,
                                     focus=estimate_focus, incomplete=incomplete, **scope)
-                render_guidance(st, issuers, profile, verified, eligible, checks, project_root=project_root, now=now)
-                render_kpi_review(st, issuers, snapshots, today=today, inventories=inventories, **scope)
+                render_guidance(st, issuers, profile, quarter_inputs, eligible, checks, project_root=project_root, now=now)
+                render_kpi_review(st, issuers, all_quarters, today=today, inventories=inventories, **scope)
             render_source_search(st, issuers, rows, summaries, inventories, today=today,
                                  profile_key=profile_key, prior_checks=prior)
-            render_holdings_fundamentals(st, issuers, snapshots, today=today, inventories=inventories,
+            render_holdings_fundamentals(st, issuers, all_quarters, today=today, inventories=inventories,
                                          prior_checks=prior, **scope)
             if summaries:
                 st.html(view.disclosures(summaries))
@@ -618,4 +644,4 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             if summaries:
                 st.html(view.disclosures(summaries, details=False))
         else:
-            _thesis(st, issuers, rows, updates, summaries, snapshots, today)
+            _thesis(st, issuers, rows, updates, summaries, snapshots, today, searches=searches, focus=thesis_focus)
