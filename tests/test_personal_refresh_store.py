@@ -486,6 +486,7 @@ def test_split_before_first_close_survives_restart_and_missing_event(tmp_path, s
 
 
 def test_old_monitor_cache_retains_prices_with_unknown_split_coverage(tmp_path, sources):
+    _track(tmp_path, OTHER)
     _refresh(_open(tmp_path))
     cache = next(tmp_path.rglob("*.monitor.json.gz"))
     data = json.loads(gzip.decompress(cache.read_bytes()))
@@ -495,9 +496,19 @@ def test_old_monitor_cache_retains_prices_with_unknown_split_coverage(tmp_path, 
     cache.write_bytes(gzip.compress(tracking._json(data)))
     before = cache.read_bytes()
     sources["calls"].clear()
-    status = _status(_open(tmp_path))
+    app = _open(tmp_path)
+    status = _status(app)
     assert "last_split" not in status and status["close"] == 11 and status["price_status"] == "checked"
     assert not sources["calls"] and cache.read_bytes() == before
+    assert any(c.value == "Companies to retry · FICT" for c in app.caption)
+    sources.update(day=11)
+    _refresh(app, "retry")
+    assert sources["calls"] == [PROFILE, price_source_url("FICT")]
+    reopened = _open(tmp_path)
+    assert _status(reopened)["last_split"] is None
+    assert not any(b.label == "Retry incomplete checks" for b in reopened.button)
+    other = monitor.latest_refresh_status(reopened.session_state, "local")[OTHER.ticker, OTHER.sec_cik]
+    assert other["price_success_at"] == "2026-11-10T22:00:00Z"
 
 
 def test_split_without_post_split_quote_withholds_previous_value_until_close(tmp_path, sources):

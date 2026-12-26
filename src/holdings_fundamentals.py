@@ -16,7 +16,7 @@ from src.online_research_context_store import _validate_snapshot
 from src.personal_research_list import _workbench_query
 from src.reported_earnings import attach_reported_earnings
 from src.sec_operating_drivers_ui import _topics
-from src.verified_workbench_evidence import _private_evidence_available, _verified_periods
+from src.verified_workbench_evidence import _private_evidence_available, _verified_periods, accession_counts
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,8 @@ class HoldingPeriod:
     cash_after_ppe: float | None
     net_income: float | None
     diluted_eps: float | None
+    prior_issue: str = ""
+    prior_operating_margin_pct: float | None = None
 
 
 def _earnings(context, period):
@@ -64,7 +66,31 @@ def _earnings(context, period):
     return trend.get("reported_earnings", {}).get(key, {}).get("fields", {})
 
 
-def _period_row(context, period, history):
+def _source_retained(period, saved, checked):
+    """Recheck the filing that supplied a figure and the original period it describes."""
+    return filing_versions_retained(saved, checked, period.kind, period.end, period.accession)
+
+
+def filing_versions_retained(saved, checked, kind, end, accession):
+    """Keep a filing basis only when both verified inventories agree on the relevant versions."""
+    if any(accession_counts(packet)[accession] != 1 for packet in (saved, checked)):
+        return False
+    if any(gap["period_end"] == end for packet in (saved, checked)
+           for gap in packet.get("metadata_gaps", ())):
+        return False
+
+    def relevant(packet):
+        return [r for r in packet["periods"][kind]
+                if r["period_end"] == end or r["accession"] == accession]
+
+    before, after = relevant(saved), relevant(checked)
+    if any(r["amendment"] and r["accession"] != accession for r in after):
+        return False
+    return bool(before and len(before) == len(after)
+                and all(same_filing_metadata(a, b) for a, b in zip(before, after, strict=True)))
+
+
+def _period_row(context, period, history, checked):
     metrics = _metrics((period,))
     earnings = _earnings(context, period)
 
@@ -72,22 +98,32 @@ def _period_row(context, period, history):
         return metrics[key].value if key in metrics else None
 
     matches = [p for p in history if _same_year_interval(p, period)]
-    growth = prior_end = prior_url = None
-    if len(matches) == 1 and "revenue" in metrics:
+    growth = prior_end = prior_url = prior_margin = None
+    prior_issue = ""
+    if len(matches) == 1:
         prior = matches[0]
         old = prior.facts.get("revenue")
-        current = period.facts["revenue"]
-        if old and old.definition == current.definition and old.value > 0:
+        current = period.facts.get("revenue")
+        if not _source_retained(prior, context["filing_inventory"], checked):
+            changes = (*checked["periods"][period.kind], *checked.get("metadata_gaps", ()))
+            amended = any(r["period_end"] == prior.end and r["amendment"] for r in changes)
+            prior_issue = "Prior filing amended." if amended else "Prior filing changed or incomplete."
+        elif "revenue" in metrics and old and current and old.definition == current.definition and old.value > 0:
             change = 100 * (current.value / old.value - 1)
             if isfinite(change):
                 growth, prior_end, prior_url = change, prior.end, prior.source_url
+                margin = metrics.get("operating_income_ratio")
+                earlier = _metrics((prior,)).get("operating_income_ratio")
+                if (margin and earlier and earlier.definitions == margin.definitions
+                        and isfinite(margin.value - earlier.value)):
+                    prior_margin = earlier.value
     return HoldingPeriod(
         period.kind, period.start, period.end, period.currency, period.form, period.accession,
         period.source_url, period.filed, period.observed_at, value("revenue"),
         metrics["revenue"].label if "revenue" in metrics else "Revenue", growth, prior_end, prior_url,
         value("operating_income"), value("operating_income_ratio"), value("cash_from_operations"),
         value("capital_expenditures"), value("cash_generation"), earnings.get("net_income", {}).get("value"),
-        earnings.get("diluted_eps", {}).get("value"),
+        earnings.get("diluted_eps", {}).get("value"), prior_issue, prior_margin,
     )
 
 
@@ -100,6 +136,8 @@ def _review(issuer, snapshot, profile_key, today, inventory):
     """Latest corroborated filing per kind at capture, never a fallback to an older period."""
     cutoff = min(datetime.combine(today, time.max, tzinfo=timezone.utc), datetime.now(timezone.utc))
     checked = _inventory(issuer, inventory, cutoff)
+    if inventory is not None and not checked:
+        return (), None, "The supplied SEC filing check could not be verified. Refresh this company in Overview."
     if snapshot is None:
         return (), checked, "No saved Workbench statements."
     try:
@@ -117,13 +155,21 @@ def _review(issuer, snapshot, profile_key, today, inventory):
         # Current-only here means latest at the time of capture, not current today.
         latest = _verified_periods(context, as_of=observed, current_only=True)
         history = _verified_periods(context, as_of=observed, current_only=False)
+        saved_counts = accession_counts(saved)
+        checked_counts = accession_counts(checked)
         rows, holds = [], []
         for kind, label in (("quarterly", "Quarter"), ("annual", "Year")):
             anchor = checked["latest"][kind]
             original = saved["latest"][kind]
             candidates = [p for p in latest if p.kind == kind and p in history]
-            if (len(candidates) == 1 and anchor and original and same_filing_metadata(anchor, original)):
-                rows.append(_period_row(context, candidates[0], history))
+            if ((anchor and checked_counts[anchor["accession"]] != 1)
+                    or (original and saved_counts[original["accession"]] != 1)):
+                holds.append(f"{label} has an ambiguous filing identifier. Check the filing history.")
+            elif (len(candidates) == 1 and anchor and original and same_filing_metadata(anchor, original)):
+                if _source_retained(candidates[0], saved, checked):
+                    rows.append(_period_row(context, candidates[0], history, checked))
+                else:
+                    holds.append(f"{label} filing versions changed or are incomplete. Refresh statements.")
             elif anchor and anchor["amendment"]:
                 holds.append(f"{label} held for amendment review ({anchor['form']}).")
             elif anchor and (not original or not same_filing_metadata(anchor, original)):
@@ -144,7 +190,7 @@ def financial_periods(issuer, snapshot, *, today, profile_key="local", inventory
 def _amount(number):
     if number is None:
         return "—"
-    for scale, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
+    for scale, suffix in ((10**12, "T"), (10**9, "B"), (10**6, "M")):
         if abs(number) >= scale:
             return f"{number / scale:,.2f}{suffix}"
     if 0 < abs(number) < .01:
@@ -158,7 +204,7 @@ def _link(url, label):
 
 
 def _cells(row):
-    growth = "—"
+    growth = escape(row.prior_issue) or "—"
     if row.revenue_yoy_pct is not None:
         growth = f"{row.revenue_yoy_pct:+.2f}% vs " + _link(row.prior_source, row.prior_end)
     margin = f"{row.operating_margin_pct:.2f}%" if row.operating_margin_pct is not None else "—"

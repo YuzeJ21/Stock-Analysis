@@ -46,6 +46,16 @@ def test_four_quarter_adjustment_uses_after_tax_sign_and_keeps_issuer_definition
     assert "<script>" not in html and URL in html and 'rel="noopener noreferrer"' in html
 
 
+def test_conflicting_original_does_not_qualify_as_a_matched_quarter():
+    from test_online_filing_context import NOW, _filing, _inventory as build
+
+    duplicate = _filing("2026-03-31", "2026-04-29", "0000001234-26-000002", "10-Q")
+    quarter = _filing("2026-03-31", "2026-05-01", _packet()["accession"], "10-Q")
+    result = disclosure_summary(COMPANY, _packet(), today=NOW.date(), inventory=build([duplicate, quarter]))
+    assert result["pe"] is None and result["adjusted_pe"] is None
+    assert "multiples withheld" in result["status"] and result["eps"] == 4
+
+
 def test_no_assumed_adjustments_or_spurious_multiples():
     packet = _packet()
     packet["quarters"][1].pop("effect")

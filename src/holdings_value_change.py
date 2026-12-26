@@ -1,16 +1,115 @@
 """Reconcile saved stock values without inferring trades, cash flows or investment returns."""
 
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal, localcontext
 
-from src.holdings_analytics import _checked_prices
-from src.holdings_profile import PositionSnapshot
+from src.company_sec_online_preview import _iso_date
+from src.holdings_analytics import _checked_prices, checked_session_prices, opening_paths
+from src.holdings_profile import Position, PositionSnapshot, position_windows
 from src.holdings_review import money
+from src.holdings_scenarios import _hold
+from src.holdings_sessions import adjacent_session, supported_year, trading_day, trailing_sessions
 
 
 def _price_day(iso):
     day = date.fromisoformat(iso)
-    return (day - timedelta(days=max(0, day.weekday() - 4))).isoformat()
+    if not supported_year(day):
+        return None
+    if not trading_day(day):
+        day = adjacent_session(day, -1)
+    return day.isoformat() if day else None
+
+
+def current_mix_prices(result, checks, now, confirmed):
+    if confirmed is not True:
+        return {}, "Confirm the positions in Setup."
+    if _hold(result):
+        return {}, "Verify the position date, current USD closes and split history for every stock."
+    series = {}
+    total = result["totals"]["value"]
+    for row in result["positions"]:
+        stock = Position(row["ticker"], row["sec_cik"], row["shares"])
+        prices, issue = checked_session_prices(stock, checks.get(stock.identity), result["positions_as_of"], now)
+        if issue:
+            return {}, f"{stock.ticker} · {issue}"
+        if (prices.index[-1] != result["as_of"] or prices.iloc[-1] != row["close"]
+                or row["weight_pct"] != row["value"] / total * 100):
+            return {}, f"{stock.ticker} · Prices or weights changed. Reopen Portfolio review."
+        series[stock.ticker] = prices
+    return series, None
+
+
+def confirmed_opening(history, result, period):
+    """Require the saved history to end at the exact quantities being reviewed."""
+    if not history:
+        return None
+    latest = history[-1]
+    current = {(row["ticker"], row["sec_cik"]): row["shares"] for row in result["positions"]}
+    if (not latest.confirmed or latest.as_of != result["positions_as_of"]
+            or current != {p.identity: p.shares for p in latest.positions}):
+        return None
+    windows = position_windows(history, {period: result["horizons"][period]})
+    opening = windows.get(period, {}).get("opening")
+    return opening if opening and opening.confirmed and opening.positions else None
+
+
+def previous_mix(history, result, checks, now):
+    """Reprice the entire prior sheet, including any names removed since that close."""
+    dates = trailing_sessions(_iso_date(result["as_of"]), 2)
+    if not dates or result["horizons"]["1"].get("dates") != dates:
+        return None
+    opening = confirmed_opening(history, result, "1")
+    if not opening:
+        return None
+    current = {(row["ticker"], row["sec_cik"]) for row in result["positions"]}
+    paths, issue = opening_paths(opening, result, "1", checks, today=now.date())
+    if issue:
+        return None
+    for stock in opening.positions:
+        if stock.identity in current:
+            continue
+        # A renamed or reassigned security needs review. Exited names also need
+        # a completed, matching close even though they are absent from the current mix.
+        if any(cik == stock.sec_cik or ticker.replace(".", "-") == stock.ticker.replace(".", "-")
+               for ticker, cik in current):
+            return None
+        prices, issue = checked_session_prices(stock, checks.get(stock.identity), opening.as_of, now)
+        if issue or tuple(prices.index[-2:]) != dates:
+            return None
+    return dates[0], paths
+
+
+def _value_row(identity, earlier_shares, later_shares, start_price, end_price):
+    q0, q1 = Decimal(str(earlier_shares)), Decimal(str(later_shares))
+    p0 = Decimal(str(start_price)) if start_price is not None else None
+    p1 = Decimal(str(end_price))
+    first = q0 * p0 if p0 is not None else Decimal(0)
+    last = q1 * p1
+    return dict(identity=identity, earlier=first, later=last, price_change=q0 * p1 - first,
+                quantity_change=(q1 - q0) * p1, difference=last - first, start_price=p0, end_price=p1,
+                earlier_shares=earlier_shares, later_shares=later_shares)
+
+
+def _totals(rows):
+    return {k: sum(row[k] for row in rows)
+            for k in ("earlier", "later", "price_change", "quantity_change", "difference")}
+
+
+def session_value_change(profile, result, checks, now):
+    """Value the two confirmed mixes on consecutive closes, even if the opening save is older."""
+    _, problem = current_mix_prices(result, checks, now, profile.confirmed)
+    if problem or not (prior := previous_mix(profile.history, result, checks, now)):
+        return None
+    opening = {(ticker, path["sec_cik"]): path for ticker, path in prior[1].items()}
+    closing = {(r["ticker"], r["sec_cik"]): r for r in result["positions"]}
+    with localcontext() as precision:
+        precision.prec = 96
+        rows = []
+        for key in opening | closing:
+            before, after = opening.get(key), closing.get(key)
+            p0, p1 = before["closes"] if before else (None, after["close"])
+            rows.append(_value_row(key, before["shares"] if before else 0, after["shares"] if after else 0, p0, p1))
+        return rows, _totals(rows)
 
 
 def compare_values(before, after, checks, *, today):
@@ -22,6 +121,9 @@ def compare_values(before, after, checks, *, today):
     opening = {p.identity: p for p in before.positions}
     closing = {p.identity: p for p in after.positions}
     rows, missing = [], []
+    if not start or not end:
+        reason = "The required close is outside the supported US calendar."
+        return dict(start=start, end=end, rows=[], missing=[(key, reason) for key in opening | closing], totals=None)
     with localcontext() as precision:
         precision.prec = 96
         for identity, position in (opening | closing).items():
@@ -32,19 +134,9 @@ def compare_values(before, after, checks, *, today):
             if problem or end not in quotes or (initial and start not in quotes):
                 missing.append((identity, problem or "Required close missing from the verified history."))
                 continue
-            q0 = Decimal(str(initial.shares)) if initial else Decimal(0)
-            q1 = Decimal(str(final.shares)) if final else Decimal(0)
-            p0 = Decimal(str(quotes[start])) if initial else None
-            p1 = Decimal(str(quotes[end]))
-            first = q0 * p0 if initial else Decimal(0)
-            last = q1 * p1
-            rows.append(dict(identity=identity, earlier=first, later=last, price_change=q0 * p1 - first,
-                             quantity_change=(q1 - q0) * p1, difference=last - first,
-                             start_price=p0, end_price=p1))
-        totals = None
-        if rows and not missing:
-            totals = {k: sum(row[k] for row in rows)
-                      for k in ("earlier", "later", "price_change", "quantity_change", "difference")}
+            rows.append(_value_row(identity, initial.shares if initial else 0, final.shares if final else 0,
+                                   quotes[start] if initial else None, quotes[end]))
+        totals = _totals(rows) if rows and not missing else None
     return dict(start=start, end=end, rows=rows, missing=missing, totals=totals)
 
 
@@ -53,9 +145,15 @@ def render_value_change(st, before, after, checks, *, today):
         return
     report = compare_values(before, after, checks, today=today)
     st.markdown("**What changed the stock value?**")
-    st.caption(f"USD closes · {report['start']} to {report['end']}. Weekend saves use Friday's close. "
-               "Missing weekdays and known split crossings stay unavailable. "
+    if not report["start"] or not report["end"]:
+        st.caption("This comparison needs both closes within the 2025–2029 US trading calendar.")
+        return
+    st.caption(f"USD closes · {report['start']} to {report['end']}. "
+               "Missing trading-day prices and known split crossings stay unavailable. "
                "The price adjustment basis is unverified. Older checks may lack split dates.")
+    for sheet, close in ((before, report["start"]), (after, report["end"])):
+        if sheet.as_of != close:
+            st.caption(f"Markets were closed on {sheet.as_of}. That sheet uses the {close} close.")
     if not before.confirmed or not after.confirmed:
         st.caption("Estimates include a provisional position sheet.")
     if report["missing"]:

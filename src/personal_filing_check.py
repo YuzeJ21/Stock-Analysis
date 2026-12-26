@@ -127,7 +127,7 @@ def _recent_current_reports(inventory, saved):
     return reports, len(withheld)
 
 
-def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused, result):
+def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused, result, research=None):
     profile = present_sec_company_profile(sec_receipt, issuer.sec_cik)
     symbol = issuer.ticker.replace('.', '-')
     if (profile['status'] != 'inspection_only' or len(profile['exchanges']) != 1
@@ -164,6 +164,8 @@ def _check_listing_close(issuer, sec_receipt, *, fetcher, observed_at, paused, r
         return dict(message="No completed close could be verified on the latest split basis. "
                             "Retry after the next market close."), None
     result['_quote'] = quote
+    if research is not None:
+        research["prices"] = prices
     return dated_price(quote, _utc_timestamp(prices["observed_at"])), None
 
 
@@ -213,7 +215,8 @@ def _attempt_time(observed_at):
 
 
 def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=None, fetcher=None,
-                            observed_at=None, include_prices=False, price_fetcher=None, saved_inventories=None, retry_scope=None):
+                            observed_at=None, include_prices=False, price_fetcher=None, saved_inventories=None,
+                            retry_scope=None, research_sources=None):
     """Check filings and optionally match dated closes using one SEC response per issuer."""
     if not personal_research_list_enabled(profile_key) or _mode_reason("research"):
         raise ValueError("Live filing checks require the local personal research profile")
@@ -241,7 +244,14 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
             continue
 
         url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-        receipt = fetch_sec_json_receipt(url, user_agent=user_agent, fetcher=fetcher, observed_at=now)
+        # Only the combined portfolio action needs the full source for Workbench.
+        # Keep it out of Monitor rows, session state and the persisted cache.
+        research = research_sources.get((ticker, cik)) if research_sources is not None else None
+        options = {}
+        if research is not None:
+            from src.sec_exact_filing import MAX_BANK_SCOPE_RAW_BYTES
+            options = dict(retain_raw=True, max_retained_raw_bytes=MAX_BANK_SCOPE_RAW_BYTES)
+        receipt = fetch_sec_json_receipt(url, user_agent=user_agent, fetcher=fetcher, observed_at=now, **options)
         if receipt["status"] != "ready":
             reason = receipt.get("reason")
             transport = receipt.get("transport_status")
@@ -256,6 +266,8 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
             if (reason == "sec_user_agent_required"
                     or (reason == "sec_receipt_unavailable" and transport != "resource_not_found")):
                 source_paused = transport or reason
+                if research_sources is not None:
+                    research_sources.clear()  # Do not start further SEC work on this click.
             continue
 
         if include_prices:
@@ -263,7 +275,8 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
                 result['price'] = dict(message="Multiple tracked issuers share this price-provider symbol.")
             else:
                 result['price'], prices_paused = _check_listing_close(
-                    issuer, receipt, fetcher=price_fetcher, observed_at=observed_at, paused=prices_paused, result=result)
+                    issuer, receipt, fetcher=price_fetcher, observed_at=observed_at, paused=prices_paused,
+                    result=result, research=research)
                 if prices_paused:
                     result["_price_provider_paused"] = True
 
@@ -277,6 +290,8 @@ def check_latest_sec_filings(tracked, *, profile_key, user_agent, project_root=N
                     _load_saved_inventory(issuer, profile_key=profile_key, project_root=project_root, as_of=now))
         result.update(status="checked", observed_at=inventory["observed_at"], source_url=url,
                       _filing_inventory=inventory)
+        if research is not None:
+            research["submissions"] = receipt
         results[-1] = _compare_checked_inventory(result, baseline, profile_key=profile_key, project_root=project_root)
     return results
 
@@ -485,22 +500,27 @@ def _review_cached_filings(results, tracked, profile_key, project_root, saved_in
 
 
 def incomplete_issuer_scope(results, *, today=None):
-    """Select failed, deferred, missing and aged closes, including across session rollover."""
+    """Include older saves without split evidence. An explicit null means the check found no split."""
     today = today or datetime.now(timezone.utc).date()
     return {(row["ticker"], row["sec_cik"]) for row in results
-            if row["status"] != "checked" or _close_needs_refresh(row.get("price", {}), today)}
+            if row["status"] != "checked" or _close_needs_refresh(row.get("price", {}), today)
+            or (row.get("_last_quote") is not None and "last_split" not in row["_last_quote"])}
 
 
 def refresh_tracked(tracked, previous, *, profile_key, project_root, user_agent, saved_inventories=None,
-                    retry_scope=None):
+                    retry_scope=None, research_sources=None):
     """Run one explicit check. Leave unselected issuers and their source timestamps alone."""
     checked = check_latest_sec_filings(tracked, profile_key=profile_key, user_agent=user_agent,
-        project_root=project_root, include_prices=True, saved_inventories=saved_inventories, retry_scope=retry_scope)
+        project_root=project_root, include_prices=True, saved_inventories=saved_inventories, retry_scope=retry_scope,
+        research_sources=research_sources)
     _retain_previous_checks(checked, previous)
     by_issuer = {(row["ticker"], row["sec_cik"]): row for row in previous}
     for row in checked:
         identity = row["ticker"], row["sec_cik"]
         record_attempt(row, by_issuer.get(identity, {}))
+        if research_sources is not None and identity in research_sources and not row.get("_quote"):
+            # A delayed or pre-split close can be rejected only after seeing history.
+            research_sources[identity].pop("prices", None)
         by_issuer[identity] = row
     return [by_issuer[issuer.ticker, issuer.sec_cik] for issuer in tracked]
 
@@ -706,7 +726,7 @@ def render_latest_sec_filing_check(st, tracked, *, profile_key, project_root, sa
             st.caption("Companies to retry · " + ", ".join(pair[0] for pair in scope if pair in pending))
             st.button("Retry incomplete checks", key=f"{key}:retry",
                       on_click=st.session_state.__setitem__, args=(request_key, (batch, pending)),
-                      help="Recheck failed, deferred or older prices and incomplete filings. "
+                      help="Recheck failed, deferred or older prices, missing split checks and incomplete filings. "
                            "Each price needs a new SEC listing check.")
         if results and not refresh:
             _review_cached_filings(results, tracked, profile_key, project_root, saved_inventories)

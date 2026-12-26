@@ -39,14 +39,22 @@ def _fetch_raw(url, user_agent):
         time.sleep(0.2)
 
 
+def usable_sec_identification(value):
+    """Check header compatibility locally before recording a provider attempt."""
+    # urllib passes string header values to http.client, which encodes them as Latin-1.
+    return (isinstance(value, str) and bool(value.strip()) and value.isprintable()
+            and all(ord(character) <= 255 for character in value))
+
+
 def fetch_sec_json_receipt(url, *, user_agent, fetcher=None, observed_at=None, retain_raw=False,
                            max_retained_raw_bytes=MAX_RETAINED_SEC_JSON_BYTES):
     held={'status':'unavailable','source_url':url if isinstance(url,str) and _URL.fullmatch(url) else None}
     if (type(retain_raw) is not bool or type(max_retained_raw_bytes) is not int
         or not 0<max_retained_raw_bytes<=MAX_OPTIONAL_RETAINED_SEC_JSON_BYTES):
         return {**held,'reason':'invalid_retention_request'}
-    if not isinstance(url,str) or not _URL.fullmatch(url): return {**held,'reason':'unsupported_sec_url'}
-    if not isinstance(user_agent,str) or not user_agent.strip() or any(c in user_agent for c in '\r\n'):
+    if not isinstance(url, str) or not _URL.fullmatch(url):
+        return {**held, 'reason': 'unsupported_sec_url'}
+    if not usable_sec_identification(user_agent):
         return {**held,'reason':'sec_user_agent_required'}
     if observed_at is not None and (not isinstance(observed_at,datetime) or observed_at.utcoffset() is None):
         return {**held,'reason':'invalid_observation'}
@@ -69,5 +77,6 @@ def fetch_sec_json_receipt(url, *, user_agent, fetcher=None, observed_at=None, r
     result={'status':'ready','payload':payload,'source_url':url,
             'observed_at':observed.strftime('%Y-%m-%dT%H:%M:%SZ'),
             'source_last_modified':modified,'payload_sha256':hashlib.sha256(raw).hexdigest()}
-    if retain_raw and len(raw)<=max_retained_raw_bytes:result['payload_raw_base64']=base64.b64encode(raw).decode('ascii')
+    if retain_raw and len(raw) <= max_retained_raw_bytes:
+        result['payload_raw_base64'] = base64.b64encode(raw).decode('ascii')
     return result

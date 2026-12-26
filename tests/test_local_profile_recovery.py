@@ -250,3 +250,47 @@ def test_backup_is_explicit_and_separate_from_verification(source_profile, tmp_p
         with pytest.raises(SystemExit):
             main(["--root", str(source_profile), *args])
     assert not backup.exists()
+
+
+@pytest.mark.parametrize("damage", [None, "kpis", "reviews", "expectations", "earnings dates", "hurdles", "guidance"])
+def test_restore_checks_optional_portfolio_files_even_with_matching_fingerprint(tmp_path, capsys, damage, monkeypatch):
+    from datetime import datetime, timezone
+    from src import holdings_events as events
+    from src import holdings_expectations as forecasts, holdings_kpi_review as kpis, holdings_review_inbox as inbox
+    from src import holdings_hurdle_store as hurdles
+    from src import holdings_guidance as guidance
+    from src.local_profile_recovery import backup_local_profile
+    from test_holdings_profile import _load, _path
+    from test_holdings_recovery import _args, _build
+
+    source = tmp_path / "source"
+    copy = tmp_path.resolve() / "restored"
+    tracked = _build(source)
+    profile = _load(source, tracked)
+    identity = profile.positions[0].identity
+    kpis._save(source, (identity,), {identity: "operating_income"}, None)
+    monkeypatch.setattr(forecasts, "_now", lambda: datetime(2026, 12, 7, tzinfo=timezone.utc))
+    monkeypatch.setattr(events, "_now", forecasts._now)
+    announcement = events.Announcement(*identity, "2026-11-30", "2026-12-21", "Before open", "2026-12-02",
+                                       "https://issuer.example/results", events._now().isoformat())
+    events._save(source, profile.revision, None, identity, announcement)
+    forecasts._save(source, (identity,), None, identity, "2027-01-01", "2027-03-31", "Revenues", "883.43")
+    item, = inbox._edits(profile)
+    inbox._save(source, tracked, profile, None, None, item, "Deferred")
+    if damage:
+        files = {"kpis": kpis._FILE, "reviews": inbox._FILE, "expectations": forecasts._FILE,
+                 "earnings dates": events._FILE, "hurdles": hurdles._FILE, "guidance": guidance._FILE}
+        path = _path(source).with_name(files[damage])
+        path.write_bytes(b"unreadable private content")
+
+    count, digest = backup_local_profile(source, copy)
+    result = main([*_args(copy, digest), "--source-root", str(source)])
+    out, err = capsys.readouterr()
+    if damage:
+        assert result == 1 and "Position recovery could not be verified" in err and not out
+    else:
+        assert result == 0 and "2 saved versions" in out and not err
+    private = (*identity, "operating_income", item.identity, "Deferred", "unreadable private content",
+               "883.43", "2027-03-31", announcement.source, announcement.report, str(tmp_path))
+    assert all(value not in out + err for value in private)
+    assert fingerprint_local_profile(copy) == (count, digest) == fingerprint_local_profile(source)

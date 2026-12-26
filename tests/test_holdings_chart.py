@@ -43,6 +43,15 @@ class _Screen:
         assert "%" in text
 
 
+def test_after_midnight_check_can_still_chart_the_prior_close_but_not_a_premature_price():
+    report, checks, funds = _example()
+    check = next(iter(checks.values()))
+    check["price_success_at"] = "2026-08-19T00:30:00Z"
+    assert render_price_path(_Screen(), report, checks, funds, window="5")
+    check["price_success_at"] = "2026-08-18T19:59:59Z"
+    assert not render_price_path(_Screen(), report, checks, funds, window="5")
+
+
 @pytest.mark.parametrize("window", ["5", "21"])
 def test_price_path_is_share_weighted_and_uses_exact_closes_for_each_window(window):
     screen = _Screen()

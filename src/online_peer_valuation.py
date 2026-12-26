@@ -308,6 +308,7 @@ def _issuer(row, classification, industry_key, as_of):
                 vendor_observed_at=row['vendor']['observed_at'],price_source_ref=prices['source_url'],
                 price_history_range=prices.get('history_range','1y'),
                 price_history_first_date=prices['bars'][0]['date'],price_history_last_date=prices['bars'][-1]['date'],
+                last_split=max((s['date'] for s in splits), default=None),
                 facts_sha256=row['facts']['payload_sha256'],price_sha256=prices.get('payload_sha256'),
                 vendor_normalized_sha256=row['vendor']['normalized_sha256'],rights_status=RIGHTS,**({'selected_security_scope':scope} if supported else {}))
 

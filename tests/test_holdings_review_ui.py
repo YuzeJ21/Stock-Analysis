@@ -17,7 +17,7 @@ from test_personal_research_list import search_session
 
 _NOW = datetime(2026, 12, 15, 22, tzinfo=timezone.utc)
 _DAYS = [day.date().isoformat() for i in range(35, -1, -1)
-         if (day := _NOW - timedelta(days=i)).weekday() < 5][-22:]
+         if (day := _NOW - timedelta(days=i)).weekday() < 5 and day.date().isoformat() != "2026-11-26"][-22:]
 
 
 class _Clock(datetime):

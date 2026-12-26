@@ -1,5 +1,6 @@
 """Compare retained issuer evidence and export a qualified current filing brief."""
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -69,6 +70,14 @@ class FilingPeriod:
 
 def _private_evidence_available():
     return not protected_workspace_mode() and _mode_reason('research') is None
+
+
+def accession_counts(inventory):
+    """Count filing records in a validated inventory, including missing documents."""
+    counts = Counter(item['accession'] for period in inventory['periods'].values() for item in period)
+    for key in ('earnings_reports', 'metadata_gaps'):
+        counts.update(item['accession'] for item in inventory.get(key, ()))
+    return counts
 
 
 def _facts_receipt(context, source_url, as_of):

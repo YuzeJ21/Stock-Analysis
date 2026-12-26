@@ -82,6 +82,22 @@ def _split_fetch(index=None, *, before_close=False):
     return fetch
 
 
+def test_replay_clips_whole_sources_before_selection_and_preserves_later_split_restrictions(scope, tmp_path):
+    funds.import_benchmark_csv("QQQ", CSV, source_url=SOURCE, **scope)
+    assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch())
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+    replay = dict(scope, today=date(2026, 11, 15), replay_end=date(2026, 10, 29))
+    prices, notes = funds.benchmark_review(**replay)
+    assert prices["SPY"] == prices["QQQ"] == (("2026-10-27", 10), ("2026-10-28", 11), ("2026-10-29", 12))
+    assert any("QQQ · Yahoo · 2026-10-27 to 2026-10-29" in s for s in notes)
+    assert not funds.load_benchmarks(**dict(scope, today=replay["today"]))
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+    assert "QQQ" in funds.refresh_benchmarks(**scope, fetcher=_split_fetch(3))
+    limited, notes = funds.benchmark_review(**replay)
+    assert set(limited) == {"SPY"}
+    assert any("QQQ" in s and "split on 2026-10-30" in s for s in notes)
+
+
 @pytest.mark.parametrize("next_event", [None, 0])
 def test_benchmark_never_reopens_prices_before_a_known_split(scope, next_event):
     assert not funds.refresh_benchmarks(**scope, fetcher=_split_fetch(2))

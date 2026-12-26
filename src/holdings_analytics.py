@@ -1,7 +1,7 @@
 """Private, price-only analysis of a fixed share basket over matched Monitor closes."""
 
 from collections.abc import Mapping
-from datetime import date
+from datetime import date, datetime, timezone
 from itertools import combinations
 from math import isclose, isfinite
 from sys import float_info
@@ -11,16 +11,15 @@ import pandas as pd
 from src.config import AppConfig
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holdings_profile import Position
-from src.monitor_brief import price_review
+from src.holdings_sessions import observed_close, trailing_sessions
+from src.monitor_brief import valid_close_time, verified_quote_url
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.personal_research_list import MAX_TRACKED_ISSUERS
 from src.review_metrics import benchmark_relative_return, max_drawdown, rolling_volatility
 from src.risk import allowed_position_percent, concentration_risk
 
 
-# Use the same elapsed-day limits as Monitor. These are observed bars, not
-# calendar estimates, and a missing bar is never filled from another date.
-_WINDOWS = {1: 5, 5: 11, 21: 40}
+_WINDOWS = (1, 5, 21)
 _BENCHMARKS = ("SPY", "QQQ")
 
 
@@ -72,7 +71,8 @@ def historical_close_day(positions, checks, *, today, positions_as_of=None):
             return None
         day = _iso_date(status.get("close_date"))
         observed = _utc_timestamp(status.get("price_success_at"))
-        if (not day or not observed or observed.date() > today or (common and day != common)
+        if (not observed_close(day, observed, datetime.now(timezone.utc)) or observed.date() > today
+                or (common and day != common)
                 or (positions_as_of is not None and (not effective or effective > day))
                 or not 0 <= (observed.date() - day).days <= CURRENT_MAX_AGE_DAYS
                 or (today - day).days <= CURRENT_MAX_AGE_DAYS
@@ -82,7 +82,7 @@ def historical_close_day(positions, checks, *, today, positions_as_of=None):
     return common
 
 
-def _checked_prices(position, status, today, *, historical=False, positions_as_of=None):
+def _checked_prices(position, status, today, *, historical=False, positions_as_of=None, now=None):
     if not isinstance(status, Mapping):
         return None, "No price check for this ticker and SEC issuer."
     if problem := _split_problem(status, positions_as_of):
@@ -99,17 +99,26 @@ def _checked_prices(position, status, today, *, historical=False, positions_as_o
         return None, "No valid closing date."
     if not 0 <= (today - day).days <= CURRENT_MAX_AGE_DAYS:
         return None, "The close is outside the allowed date range."
+    if not valid_close_time(day, status, today, now=now, historical=historical):
+        return None, "Check when the last regular close was observed."
     bars = status.get("closes")
     if not isinstance(bars, (tuple, list)) or not bars:
         return None, "No completed price history for this holding."
-    # price_review validates the exact provider URL, USD, ticker and quote.
-    if status.get("price_source", "Yahoo") != "Yahoo" or not price_review(position, status, today).source:
+    if not verified_quote_url(position, status):
         return None, "The USD price or its source could not be verified."
     prices = _prices(bars, today)
     if prices is None or tuple(bars[-1]) != (status["close_date"], status["close"]):
         return None, "The price history is incomplete or does not match the latest close."
     if status.get("last_split") and prices.index[0] < status["last_split"]:
         return None, "Price history crosses a disclosed split. Refresh prices before comparing periods."
+    return prices, None
+
+
+def checked_session_prices(position, status, positions_as_of, now, *, historical_day=None):
+    prices, issue = _checked_prices(position, status, historical_day or now.date(),
+                                    historical=historical_day is not None, positions_as_of=positions_as_of, now=now)
+    if issue or "last_split" not in status:
+        return None, issue or "Refresh prices to check for stock splits."
     return prices, None
 
 
@@ -129,15 +138,12 @@ def _position(position, prices, reason, shock):
     return row
 
 
-def _window(series, dates, steps):
+def _window(series, steps):
+    """A price omitted by every stock is still a missing session."""
     if series is None or len(series) <= steps:
         return None
     window = series.tail(steps + 1)
-    start, end = window.index[0], window.index[-1]
-    if (date.fromisoformat(end) - date.fromisoformat(start)).days > _WINDOWS[steps]:
-        return None
-    # A peer with a bar inside a gap invalidates this company's period.
-    if list(window.index) != [d for d in dates if start <= d <= end]:
+    if tuple(window.index) != trailing_sessions(date.fromisoformat(window.index[-1]), steps + 1):
         return None
     return window
 
@@ -189,7 +195,7 @@ def _horizon(rows, windows, benchmarks, reason):
     if not reason:
         missing = [ticker for ticker, series in windows.items() if series is None]
         if missing:
-            reason = "Too few matching closes for " + ", ".join(missing) + "."
+            reason = "Need consecutive US trading closes for " + ", ".join(missing) + "."
         else:
             values = {row["ticker"]: windows[row["ticker"]] * row["shares"] for row in rows}
             basket = pd.DataFrame(values).sum(axis=1, skipna=False)
@@ -212,7 +218,7 @@ def _horizon(rows, windows, benchmarks, reason):
     return result, basket
 
 
-def opening_return(sheet, result, period, checks, *, today):
+def opening_paths(sheet, result, period, checks, *, today):
     """Price the opening sheet over exactly the same sessions as the latest fixed share basket."""
     horizon = result["horizons"][period]
     if not sheet or not sheet.positions or not horizon["start"] or sheet.as_of > horizon["start"]:
@@ -225,8 +231,7 @@ def opening_return(sheet, result, period, checks, *, today):
         today = historical_close_day(sheet.positions, checks, today=today, positions_as_of=sheet.as_of)
         if not today or today.isoformat() != horizon["end"]:
             return None, "The opening holdings lack matching historical evidence."
-    opening = 0.0
-    closing = 0.0
+    paths = {}
     for position in sheet.positions:
         status = checks.get(position.identity)
         prices, reason = _checked_prices(position, status, today, historical=result["historical"],
@@ -239,8 +244,16 @@ def opening_return(sheet, result, period, checks, *, today):
         path = horizon["holding_paths"].get(position.ticker)
         if path and (path["sec_cik"] != position.sec_cik or path["closes"] != tuple(sample)):
             return None, "The issuer or prices changed since the latest comparison. Refresh the review."
-        opening += position.shares * float(sample.iloc[0])
-        closing += position.shares * float(sample.iloc[-1])
+        paths[position.ticker] = dict(sec_cik=position.sec_cik, shares=position.shares, closes=tuple(sample))
+    return paths, None
+
+
+def opening_return(sheet, result, period, checks, *, today):
+    paths, reason = opening_paths(sheet, result, period, checks, today=today)
+    if reason:
+        return None, reason
+    opening = sum(p["shares"] * float(p["closes"][0]) for p in paths.values())
+    closing = sum(p["shares"] * float(p["closes"][-1]) for p in paths.values())
     return (closing / opening - 1) * 100, None
 
 
@@ -301,12 +314,15 @@ def analyze_holdings(positions, checks, *, today, benchmarks=None, shock_pct=-20
             flagged, _ = concentration_risk(weight, limit, threshold)
             row.update(weight_pct=weight * 100, impact_pct=weight * shock_pct, concentrated=flagged)
     references = {symbol: _prices((benchmarks or {}).get(symbol, ()), today) for symbol in _BENCHMARKS}
-    dates = sorted({d for prices in history.values() if prices is not None for d in prices.index})
     horizons, correlations = {}, []
     for steps in _WINDOWS:
-        windows = {ticker: _window(series, dates, steps) for ticker, series in history.items()}
+        windows = {ticker: _window(series, steps) for ticker, series in history.items()}
         for row in rows:
             sample = windows[row["ticker"]]
+            if steps == 21 and sample is None and as_of:
+                dates = trailing_sessions(date.fromisoformat(as_of), steps + 1)
+                saved = history[row["ticker"]].index
+                row["first_missing_close"] = next((d for d in dates if d not in saved), None)
             if sample is not None:
                 row["returns_pct"][str(steps)] = _returns(sample) * 100
                 if steps == 21:

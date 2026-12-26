@@ -179,10 +179,18 @@ def backup_local_profile(root: Path, destination: Path) -> tuple[int, str]:
 
 def _verify_positions(root):
     """Exercise Monitor's private readers without rendering financial records."""
+    import fcntl
+
     from src.holdings_benchmarks import verify_benchmark_histories
+    from src.holdings_events import announcements
+    from src.holdings_expectations import expectations
+    from src.holdings_guidance import saved_guidance
+    from src.holdings_hurdle_store import saved_hurdles
+    from src.holdings_kpi_review import _load as load_kpi_choices
     from src.holdings_profile import load_position_profile
+    from src.holdings_review_inbox import _progress as load_review_progress
     from src.personal_refresh_store import load_refresh
-    from src.personal_research_list import load_research_list
+    from src.personal_research_list import _list_directory, load_research_list
 
     tracked = load_research_list("local", project_root=root)
     profile = load_position_profile("local", tracked, project_root=root)
@@ -194,6 +202,17 @@ def _verify_positions(root):
     # Monitor accepts a missing cache but must be able to reopen an existing one.
     load_refresh("local", tracked, project_root=root)
     histories = verify_benchmark_histories(profile_key="local", project_root=root)
+    # Optional files can contain choices and events for previously held issuers.
+    load_kpi_choices(root)
+    announcements(root)
+    expectations(root)
+    saved_guidance(root)
+    saved_hurdles(root)
+    with _list_directory(root) as directory:
+        if directory is None:
+            raise ValueError("Missing private portfolio directory")
+        fcntl.flock(directory, fcntl.LOCK_SH)
+        load_review_progress(directory)
     return len(profile.history), histories
 
 
@@ -213,7 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--verify-restore", action="store_true", help="Also verify restored ownership and permissions.")
     parser.add_argument("--verify-positions", action="store_true",
-                        help="With --verify-restore, check positions, Monitor evidence and saved benchmark histories.")
+                        help="With --verify-restore, check positions, Monitor evidence, benchmark histories, "
+                             "KPI choices, earnings dates, expectations, guidance, valuation assumptions and reviews.")
     args = parser.parse_args(argv)
     expected = args.expected_sha256
     if args.backup_to is not None and (args.verify_restore or args.source_root is not None or expected is not None):
@@ -255,9 +275,11 @@ def main(argv: list[str] | None = None) -> int:
             if fingerprint_local_profile(args.root, verify_permissions=True,
                                          source_root=args.source_root) != (count, checksum):
                 raise ValueError("Profile changed during position check")
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             print("Position recovery could not be verified. Check the saved versions, current tracked list, "
-                  "Monitor history, benchmark histories and private permissions on a stable copy.", file=sys.stderr)
+                  "Monitor history, benchmarks, KPI choices, earnings dates, expectations, guidance, valuation assumptions, "
+                  "review progress and private "
+                  "permissions on a stable copy.", file=sys.stderr)
             return 1
         print(f"Position history verified · {versions} saved versions · latest sheet matches the tracked list.")
         if histories:

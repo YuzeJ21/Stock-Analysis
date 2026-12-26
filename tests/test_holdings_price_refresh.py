@@ -1,6 +1,7 @@
 """Exercise the private combined refresh with synthetic Monitor checks and fund prices."""
 
 from datetime import timedelta
+import socket
 from urllib.error import HTTPError
 
 import pytest
@@ -15,6 +16,14 @@ from src.personal_research_list import load_research_list, remove_research_issue
 from test_holdings_benchmarks import _chart, _response
 from test_personal_filing_check import AGENT, FICT, OTHER, PROFILE
 from test_personal_refresh_store import _track, monitor_sources as monitor_sources
+
+
+@pytest.fixture(autouse=True)
+def _offline_refresh(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unexpected live price request")
+
+    monkeypatch.setattr(socket, "create_connection", unexpected)
 
 
 def _panel():
@@ -131,9 +140,13 @@ def test_cli_fund_success_cannot_mask_incomplete_company(tmp_path, sources, fund
     assert "Retry eligible now · 1 of 1" in report and "--benchmarks-only" not in report
 
 
-def test_cli_combined_checks_respect_profile_identification_and_explicit_scope(tmp_path, sources, monkeypatch):
+def test_cli_combined_checks_respect_profile_identification_and_explicit_scope(
+        tmp_path, sources, fund_sources, monkeypatch):
     monkeypatch.delenv("SEC_USER_AGENT")
     assert command.main(["--refresh-with-benchmarks"], project_root=tmp_path) == 2
+    monkeypatch.setenv("SEC_USER_AGENT", "研究 synthetic@example.invalid")
+    assert command.main(["--refresh-with-benchmarks"], project_root=tmp_path) == 2
+    assert not sources["calls"] and not list(tmp_path.rglob("*.monitor.json.gz"))
     monkeypatch.setenv("COMMERCIAL_RESEARCH_MODE", "true")
     assert command.main(["--benchmarks-only", "SPY"], project_root=tmp_path) == 2
     for flags in (["--benchmarks-only", "FICT"], ["--refresh", "--benchmarks-only", "both"],

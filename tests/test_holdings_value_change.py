@@ -1,6 +1,6 @@
 """Separate observed market changes from quantity differences without assuming transaction times."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -8,7 +8,7 @@ import pytest
 from src.holdings_analytics import analyze_holdings, opening_return
 from src.holdings_profile import Position, PositionSnapshot, load_position_profile, save_positions
 from src.holdings_value_change import compare_values
-from test_holdings_analytics import A, B, TODAY, DAYS, _prices
+from test_holdings_analytics import A, B, TODAY, DAYS, _check, _prices
 from test_holdings_review_ui import _DAYS, _open, _section, portfolio  # noqa: F401
 
 
@@ -49,6 +49,39 @@ def test_bad_history_holds_aggregate_but_not_unaffected_issuer(issue):
     assert [r["identity"] for r in report["rows"]] == [B.identity]
 
 
+@pytest.mark.parametrize("sheet_day", ["2026-07-03", "2026-07-04", "2026-07-05"])
+def test_a_closed_friday_and_following_weekend_use_thursday_only_for_stock_values(sheet_day):
+    from src.holdings_cash_flows import cash_period
+
+    quotes = [("2026-07-01", 90), ("2026-07-02", 100), ("2026-07-06", 110)]
+    checks = {A.identity: dict(_check(A, quotes), last_split=None)}
+    today = date(2026, 7, 6)
+    closed = _sheet(A, day=sheet_day)
+    monday = _sheet(A, day=str(today))
+    earlier = compare_values(closed, monday, checks, today=today)
+    assert earlier["start"] == "2026-07-02" and earlier["totals"]["price_change"] == 25
+    later = compare_values(_sheet(A, day="2026-07-01"), closed, checks, today=today)
+    assert later["end"] == "2026-07-02" and later["totals"]["price_change"] == 25
+    with pytest.raises(ValueError, match="trading days"):
+        cash_period(closed, monday, checks, today=today)
+    quotes.pop(1)
+    assert compare_values(closed, monday, checks, today=today)["totals"] is None
+
+
+def test_a_holiday_fallback_never_uses_an_unsupported_calendar_or_crosses_a_split():
+    quotes = [("2024-12-31", 100), ("2025-01-02", 110)]
+    checks = {A.identity: dict(_check(A, quotes), last_split=None)}
+    first, last = _sheet(A, day="2025-01-01"), _sheet(A, day="2025-01-02")
+    end = date(2025, 1, 2)
+    report = compare_values(first, last, checks, today=end)
+    assert report["totals"] is None and "calendar" in report["missing"][0][1]
+    quotes[:] = [("2026-11-25", 80), ("2026-11-27", 40)]
+    checks = {A.identity: dict(_check(A, quotes), last_split="2026-11-27")}
+    report = compare_values(_sheet(A, day="2026-11-26"), _sheet(A, day="2026-11-27"),
+                            checks, today=date(2026, 11, 27))
+    assert report["totals"] is None and "split" in report["missing"][0][1]
+
+
 def test_future_and_reversed_sheets_fail_closed():
     with pytest.raises(ValueError):
         compare_values(_sheet(A, day=DAYS[-1]), _sheet(A), _prices(), today=TODAY)
@@ -71,6 +104,17 @@ def test_history_compares_the_selected_versions_in_monitor(tmp_path, portfolio):
     earlier.select(0).run()
     assert not app.exception and any("Total change withheld" in w.value for w in app.warning)
     assert not any("Total change +$171.00" in t.value for t in app.text)
+
+
+def test_history_discloses_both_the_holiday_and_the_close_used(tmp_path, portfolio):  # noqa: F811
+    scope = dict(profile_key="local", tracked=portfolio[0], project_root=tmp_path)
+    positions = load_position_profile(**scope).positions
+    save_positions(**scope, positions=positions, as_of="2026-11-26")
+    save_positions(**scope, positions=positions, as_of="2026-11-27")
+    app = _open(tmp_path)
+    _section(app, "Setup")
+    assert any("closed on 2026-11-26" in c.value and "2026-11-25 close" in c.value for c in app.caption)
+    assert any("Total change +$10.00" in t.value for t in app.text)
 
 
 def _dated_prices():

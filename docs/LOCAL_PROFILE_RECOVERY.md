@@ -75,6 +75,10 @@ profile and keep the backup on storage the owner controls.
    even when its bytes match the backup. Expired prices can pass the integrity
    check and still be unavailable for a current comparison.
 
+   Saved KPI choices, earnings dates, personal quarterly expectations and portfolio review progress
+   are optional. Each existing file must open in the app's reader. Entries for previously held issuers
+   can remain in the backup.
+
    The command verifies the fingerprint again and reports counts of position
    versions and saved benchmark histories without printing holdings or prices.
    A missing or unreadable sheet, a mismatched current position or a concurrent

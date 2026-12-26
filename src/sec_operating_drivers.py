@@ -18,7 +18,7 @@ from src.sec_inline_filing import (
     CATALOG, ISO, IX, X, _number, _qname, _taxonomy, _tree, extract_inline_filing,
 )
 from src.sec_online_quarter_evidence import _identity_inventory
-from src.verified_workbench_evidence import _private_evidence_available
+from src.verified_workbench_evidence import _private_evidence_available, accession_counts
 from src.workspace_authorization import selected_workspace_session
 from src.workspace_evidence_policy import require_new_evidence_allowed
 
@@ -41,17 +41,20 @@ _SHARES = {'CommonStockSharesOutstanding': 'Common shares outstanding',
            'WeightedAverageNumberOfDilutedSharesOutstanding': 'Weighted average diluted shares'}
 _COMPANY_EXTENSION = re.compile(
     r'(?:[A-Za-z]+Revenue[s]?|[A-Za-z]*NetInterestIncome|NetDeposits|'
+    r'(?:Equity|Equities|Crypto|Cryptocurrency)NotionalTradingVolume|'
     r'AverageRevenuePerUser|AssetsUnderCustody|TotalPlatformAssets|PlatformAssets|(?:NumberOf)?FundedCustomers)'
 )
+_VEHICLE_COUNTS = {'VehicleDeliveries', 'TotalVehicleDeliveries', 'VehiclesDelivered', 'NumberOfVehiclesDelivered'}
 _POINT_EXTENSIONS = {'AssetsUnderCustody', 'TotalPlatformAssets', 'PlatformAssets',
                      'NumberOfFundedCustomers', 'FundedCustomers'}
+_Dimensions = tuple[tuple[str, str, str, str], ...]
 
 
 @dataclass(frozen=True)
 class Disclosure:
     label: str
     concept: tuple[str, str]
-    dimensions: tuple[tuple[str, str, str, str], ...]
+    dimensions: _Dimensions
     start: str | None
     end: str
     value: int | float
@@ -68,6 +71,16 @@ class OperatingDrivers:
     payload_sha256: str
     rows: tuple[tuple[Disclosure, Disclosure | None], ...]
     conflicts: int
+    conflicted_metrics: frozenset[tuple[_Dimensions, str, str]] = frozenset()
+
+
+def eligible_documents(inventory):
+    """Apply the same document selection to a verified inventory before display and acquisition."""
+    counts = accession_counts(inventory)
+    return {kind: item for kind, form in [('quarterly', '10-Q'), ('annual', '10-K')]
+            if (item := inventory['latest'].get(kind)) and item['form'] == form and not item['amendment']
+            and counts[item['accession']] == 1
+            and item['primary_document'].lower().endswith(('.htm', '.html', '.xhtml'))}
 
 
 def eligible_filings(financial, *, ticker, cik, as_of=None):
@@ -75,11 +88,7 @@ def eligible_filings(financial, *, ticker, cik, as_of=None):
         return {}
     try:
         inventory = _identity_inventory(financial, ticker, cik, financial.get('filing_inventory'), as_of)
-        if not inventory:
-            return {}
-        return {kind: item for kind, form in [('annual', '10-K'), ('quarterly', '10-Q')]
-                if (item := inventory['latest'].get(kind)) and item.get('form') == form
-                and item['primary_document'].lower().endswith(('.htm', '.html', '.xhtml'))}
+        return eligible_documents(inventory) if inventory else {}
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError, OverflowError):
         return {}
 
@@ -136,9 +145,11 @@ def _metric(uri, concept, currency, instant):
         label = (_INSTANT if instant else _DURATION).get(concept)
         if label:
             return label, (ISO, currency)
-    elif (re.fullmatch(r'https?://[a-zA-Z0-9.-]+/[0-9]{8}', uri) and _COMPANY_EXTENSION.fullmatch(concept)
+    elif (re.fullmatch(r'https?://[a-zA-Z0-9.-]+/[0-9]{8}', uri)
+          and (_COMPANY_EXTENSION.fullmatch(concept) or concept in _VEHICLE_COUNTS)
           and instant == (concept in _POINT_EXTENSIONS)):
-        unit = (X, 'pure') if concept.endswith('FundedCustomers') else (ISO, currency)
+        count = concept in _VEHICLE_COUNTS or concept.endswith('FundedCustomers')
+        unit = (X, 'pure') if count else (ISO, currency)
         return readable_tag(concept) + ' (issuer tag)', unit
     return None
 
@@ -150,7 +161,7 @@ def _prior(start, end, current):
     if not start:
         return True
     duration = (date.fromisoformat(end) - date.fromisoformat(start)).days
-    if current['kind'] == 'quarterly' and not 70 <= duration <= 105:
+    if not (70 <= duration <= 105 if current['kind'] == 'quarterly' else 300 <= duration <= 430):
         return False
     starts = (date.fromisoformat(current['period_start']) - date.fromisoformat(start)).days
     return 350 <= starts <= 380 and abs(starts-days) <= 14
@@ -223,7 +234,13 @@ def _extract(raw, packet):
                 continue
             value, unit = value * 100, '%'
         elif required_unit == (X, 'pure'):
-            unit = 'customers'
+            if value < 0 or value != int(value):
+                conflicts.add((key, latest))
+                continue
+            unit = 'vehicles' if qname[1] in _VEHICLE_COUNTS else 'customers'
+        elif qname[1].endswith('NotionalTradingVolume') and value < 0:
+            conflicts.add((key, latest))
+            continue
         item = Disclosure(label, qname, dimensions, start, end, value, unit, identifier,
                           *statements.get(identifier, (None, '')))
         if key in slot:
@@ -247,9 +264,12 @@ def _extract(raw, packet):
             item = replace(item, label=item.label + ' · prior scope unverified')
             prior = None
         rows.append((item, prior))
+    # A conflicting current fact cannot be replaced by another tag or an inferred subtotal.
+    blocked = frozenset((dimensions, uri, _DURATION[tag]) for ((uri, tag), dimensions), latest in conflicts
+                        if latest and tag in _DURATION)
     return OperatingDrivers(packet['source_url'], packet['observed_at'], packet['payload_sha256'],
                             tuple(sorted(rows, key=lambda pair: (pair[0].dimensions, pair[0].concept))),
-                            len(conflicts))
+                            len(conflicts), blocked)
 
 
 def inspect_drivers(financial, *, ticker, cik, kind, user_agent, as_of=None, fetcher=None):

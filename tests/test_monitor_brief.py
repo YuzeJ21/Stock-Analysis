@@ -178,7 +178,9 @@ def test_only_completed_matched_closes_in_watchlist_and_ambiguous_data_is_held()
 
     today = date(2026, 12, 15)
     issuer = TrackedIssuer("FICT", "0000000123", "Company", "saved_research")
-    bars = tuple(((today - timedelta(days=21-i)).isoformat(), 100+i) for i in range(22))
+    days = [d for i in range(36, -1, -1) if (d := today - timedelta(days=i)).weekday() < 5
+            and d != date(2026, 11, 26)][-22:]
+    bars = tuple((d.isoformat(), 100 + i) for i, d in enumerate(days))
     check = dict(closes=bars, close=121, close_date=str(today), currency="USD",
                  price_status="checked", price_url=price_source_url(issuer.ticker))
     quote = price_review(issuer, check, today)
@@ -191,6 +193,66 @@ def test_only_completed_matched_closes_in_watchlist_and_ambiguous_data_is_held()
         assert price_review(issuer, {**check, **bad}, today).changes == ("—",) * 3
     assert price_review(issuer, dict(check, closes=bars[-2:]), today).changes == ("+0.83%", "—", "—")
     assert "Historical" in price_review(issuer, check, today + timedelta(days=8)).date_label
+
+
+@pytest.mark.parametrize("missing,expected", [
+    (-2, ("—", "—", "—")), (-4, ("+0.83%", "—", "—")), (-13, ("+0.83%", "+4.31%", "—")),
+])
+def test_watchlist_never_skips_over_missing_sessions_or_counts_non_trading_rows(missing, expected):
+    from datetime import date
+    from src.monitor_brief import price_review
+    from src.online_company_prices import price_source_url
+    from test_holdings_review_ui import _DAYS
+    from test_personal_filing_check import FICT
+
+    bars = [(d, 100 + i) for i, d in enumerate(_DAYS)]
+    bars.pop(missing)
+    bars.insert(0, ("2026-11-12", 98))
+    check = dict(closes=bars, close=121, close_date=_DAYS[-1], currency="USD", price_status="checked",
+                 price_url=price_source_url(FICT.ticker))
+    quote = price_review(FICT, check, date.fromisoformat(_DAYS[-1]))
+    assert quote.amount == "$121.00" and quote.changes == expected
+    assert len(quote.periods) == 3 - expected.count("—")
+
+
+def test_watchlist_respects_the_latest_split_without_hiding_later_complete_windows():
+    from datetime import date
+    from src.monitor_brief import price_review
+    from src.online_company_prices import price_source_url
+    from test_holdings_review_ui import _DAYS
+    from test_personal_filing_check import FICT
+
+    status = dict(closes=[(d, 100 + i) for i, d in enumerate(_DAYS)], close=121, close_date=_DAYS[-1],
+                  currency="USD", price_status="checked", price_url=price_source_url(FICT.ticker))
+    today = date.fromisoformat(_DAYS[-1])
+    assert price_review(FICT, dict(status, last_split=_DAYS[-6]), today).changes == ("+0.83%", "+4.31%", "—")
+    for damage in (dict(last_split="bad"), dict(last_split=_DAYS[-1]), dict(split_review_date=_DAYS[-1])):
+        assert price_review(FICT, dict(status, **damage), today).changes == ("—",) * 3
+
+
+def test_watchlist_shows_completed_closes_across_a_holiday_and_flags_premature_checks():
+    from datetime import date
+    from src.monitor_brief_ui import watchlist_html
+    from src.online_company_prices import price_source_url
+    from src.personal_research_list import FilingFollowUps, FilingInboxRow
+    from test_personal_filing_check import FICT
+
+    row = (FICT, FilingInboxRow(FICT, "no_saved_filing"), FilingFollowUps())
+    quote = dict(closes=[("2026-11-25", 10), ("2026-11-27", 11)], close=11, close_date="2026-11-27",
+                 currency="USD", price_status="checked", filing_status="checked",
+                 price_success_at="2026-11-27T17:59:59Z", price_url=price_source_url(FICT.ticker))
+
+    def render():
+        return watchlist_html([row], {}, {(FICT.ticker, FICT.sec_cik): quote}, today=date(2026, 11, 27))
+
+    early = render()
+    assert "$11.00" not in early and "+10.00%" not in early and "1 with source issues" in early
+    quote["price_success_at"] = "2026-11-27T18:00:00Z"
+    html = render()
+    assert "$11.00" in html and "+10.00%" in html and "1 session from 2026-11-25" in html
+    assert "1 checked" in html and "21 sessions" in html
+    quote["filing_comparison_incomplete"] = True
+    assert "1 with source issues" in render() and "+10.00%" in render()
 
 
 def test_period_events_separate_recorded_work_from_supported_upcoming_events():

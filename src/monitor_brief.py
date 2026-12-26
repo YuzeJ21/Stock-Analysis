@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from math import isfinite
 
 from src.company_sec_online_preview import _utc_timestamp
+from src.holdings_concentration import stock_exposure, stock_values
+from src.holdings_scenarios import _hold
+from src.holdings_sessions import observed_close, trailing_sessions
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_company_prices import price_source_url
 from src.personal_research_list import FilingUpdates, question_stamp
@@ -50,6 +53,28 @@ def _positive(value):
     return type(value) in (int, float) and 0 < value <= 1e20 and isfinite(value)
 
 
+def verified_quote_url(issuer, status):
+    url = price_source_url(issuer.ticker.replace(".", "-"))
+    if (status.get("price_source", "Yahoo") == "Yahoo" and status.get("price_url") == url
+            and status.get("currency") == "USD" and _positive(status.get("close"))):
+        return url
+    return ""
+
+
+def valid_close_time(day, status, today, *, now=None, historical=False):
+    # Date-only calculations use the requested day. A recorded timestamp must
+    # be no later than the review, even if the claimed close date is older.
+    cutoff = now or datetime.combine(today, time.max, timezone.utc)
+    if "price_success_at" in status:
+        observed = _utc_timestamp(status["price_success_at"])
+        if now is None:
+            current = datetime.now(timezone.utc)
+            cutoff = current if historical else min(current, cutoff)
+    else:
+        observed = cutoff
+    return observed_close(day, observed, cutoff)
+
+
 def price_review(issuer, status, today):
     """Compare raw completed closes only on the validated side of a split.
 
@@ -59,10 +84,10 @@ def price_review(issuer, status, today):
     if not status:
         return PriceReview()
     day, close = _day(status.get("close_date")), status.get("close")
-    url = price_source_url(issuer.ticker.replace(".", "-"))
+    url = verified_quote_url(issuer, status)
     state = status.get("price_status")
-    if (not day or day > today or not _positive(close) or status.get("currency") != "USD"
-            or status.get("price_url") != url or state not in {"checked", "stale", "unavailable", "not_attempted"}):
+    if (not day or day > today or not url or not valid_close_time(day, status, today)
+            or state not in {"checked", "stale", "unavailable", "not_attempted"}):
         return PriceReview(date_label="Check unavailable" if state == "unavailable" else "No verified close")
     age = (today - day).days
     label = f"{day} · {age}d ago" if age else str(day)
@@ -83,8 +108,12 @@ def price_review(issuer, status, today):
     if not dates or dates[-1] != day or values[-1] != close:
         return base
     changes, periods = [], []
-    for steps, max_days in ((1, 5), (5, 11), (21, 40)):
-        if len(values) <= steps or (day - dates[-steps-1]).days > max_days:
+    split = _day(status.get("last_split"))
+    if status.get("split_review_date") or (status.get("last_split") is not None and (not split or split > day)):
+        return base
+    for steps in (1, 5, 21):
+        if (len(values) <= steps or (split and dates[-steps-1] < split)
+                or tuple(map(str, dates[-steps-1:])) != trailing_sessions(day, steps + 1)):
             changes.append("—")
             continue
         pct = (close / values[-steps-1] - 1) * 100
@@ -92,7 +121,8 @@ def price_review(issuer, status, today):
             changes.append("—")
             continue
         changes.append(f"{pct:+.2f}%")
-        periods.append(f"{steps} bars from {dates[-steps-1]} at USD {values[-steps-1]:,.6g}")
+        period = "1 session" if steps == 1 else f"{steps} sessions"
+        periods.append(f"{period} from {dates[-steps-1]} at USD {values[-steps-1]:,.6g}")
     return PriceReview(amount, label, tuple(changes), url, tuple(periods))
 
 
@@ -115,11 +145,27 @@ def check_predates_baseline(issuer, evidence, observed_at):
     return bool(baseline and stamp and stamp < baseline)
 
 
+def filing_matches(update, stamp):
+    """Return whether any reports match the check, and whether any belong to another observation."""
+    if not update:
+        return False, False
+    reports = (*update.periodic, *update.current_reports)
+    matched = sum(_utc_timestamp(item.observed_at) == stamp for item in reports)
+    return matched > 0, matched != len(reports)
+
+
+def research_values(result):
+    """Keep every held identity even when the common valuation cannot support review weights."""
+    eligible = not _hold(result) and all(row["weight_pct"] is not None for row in result["positions"])
+    values = stock_values(result["positions"]) if eligible else {}
+    return {(r["ticker"], r["sec_cik"]): values.get(r["ticker"]) for r in result["positions"]}
+
+
 def holding_follow_ups(result, rows, updates, checks, *, now):
     """Show what part of the displayed stocks has a follow-up, independently of research gaps."""
     if result["historical"]:
         return None
-    names = {(r["ticker"], r["sec_cik"]): r["weight_pct"] for r in result["positions"]}
+    names = research_values(result)
     tracked = {(i.ticker, i.sec_cik): (i, evidence, follow) for i, evidence, follow in rows}
     tasks = {"Filings since baseline": [], "Thesis review due": [], "Open filing questions": []}
     gaps = {"Missing filing baseline": [], "SEC check needed": [], "Filing comparison incomplete": [],
@@ -140,12 +186,10 @@ def holding_follow_ups(result, rows, updates, checks, *, now):
         elif checked and stamp < baseline:
             gaps["Check predates saved evidence"].append(key)
         elif checked:
-            update = updates.get(key, FilingUpdates())
-            reports = (*update.periodic, *update.current_reports)
-            matching = [item for item in reports if _utc_timestamp(item.observed_at) == stamp]
+            matching, mismatch = filing_matches(updates.get(key), stamp)
             if matching:
                 tasks["Filings since baseline"].append(key)
-            if len(matching) != len(reports) or check.get("filing_comparison_incomplete"):
+            if mismatch or check.get("filing_comparison_incomplete"):
                 gaps["Filing comparison incomplete"].append(key)
         if follow.journal_due and follow.journal_due <= now.date().isoformat():
             tasks["Thesis review due"].append(key)
@@ -159,12 +203,13 @@ def holding_follow_ups(result, rows, updates, checks, *, now):
     def group(keys):
         unique = tuple(dict.fromkeys(keys))
         weight = None
-        if result["as_of"] and all(v is not None for v in names.values()):
-            weight = sum(names[key] for key in unique)
+        if names and None not in names.values():
+            _, weight = stock_exposure(names, unique)
         return tuple(ticker for ticker, _ in unique), weight
 
     return dict(total=len(names), flagged=group(key for keys in tasks.values() for key in keys),
                 gaps=group(key for keys in gaps.values() for key in keys),
+                incomplete_checks=frozenset(gaps["Filing comparison incomplete"]),
                 categories={label: group(keys) for label, keys in (tasks | gaps).items() if keys})
 
 

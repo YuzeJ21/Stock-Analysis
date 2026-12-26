@@ -8,6 +8,7 @@ from src.company_research_notes import CompanyNotesScope, load_company_notes, va
 from src.online_peer_sources import SESSION_KEY as PEER_SESSION_KEY
 from src.online_research_tools import build_online_research_context, run_online_scenario
 from src.online_scenario_ui import render_calculation, render_cases, same_source
+from src.online_sec_receipt import usable_sec_identification
 from src.online_company_identity import _mode_reason
 from src.sec_online_quarter_view import ase_net_ppe_html, nee_quarter_cash_html
 
@@ -17,14 +18,20 @@ SEC_AGENT_KEY = 'company-research-sec-identification'
 
 def sec_request_identification(st, *, show_input=False):
     configured = os.getenv('SEC_USER_AGENT')
-    if configured:
+    if usable_sec_identification(configured):
         return configured
     if show_input:
         st.session_state[SEC_AGENT_KEY] = st.text_input(
             'SEC request identification (name and contact)',
             value=st.session_state.get(SEC_AGENT_KEY, ''), key=SEC_AGENT_KEY + ':entry',
             help='Used for SEC requests in this app session. No credential or environment setting is changed.')
-    return st.session_state.get(SEC_AGENT_KEY)
+    entered = st.session_state.get(SEC_AGENT_KEY)
+    if usable_sec_identification(entered):
+        return entered
+    if show_input and (configured or entered):
+        st.warning("SEC identification cannot be used as a request header. Enter your name and contact "
+                   "on one line using Latin-1 characters. This entry applies only to this session.")
+    return None
 
 
 def _label(value):

@@ -9,6 +9,7 @@ import sys
 from src.holdings_benchmarks import BENCHMARK_TICKERS
 from src.holdings_price_refresh import check_funds
 from src.online_research_context_store import PROJECT_ROOT
+from src.online_sec_receipt import usable_sec_identification
 from src.personal_filing_check import daily_check_summary, incomplete_issuer_scope, refresh_tracked
 from src.personal_refresh_store import RefreshConflict, load_refresh, save_refresh
 from src.personal_research_list import load_research_list
@@ -77,8 +78,8 @@ def main(argv=None, *, project_root=PROJECT_ROOT):
             print("No incomplete checks to retry.")
             return 0
         contact = os.environ.get("SEC_USER_AGENT", "")
-        if not contact.strip() or not contact.isprintable():
-            print("Provide SEC_USER_AGENT in the local environment to check sources.", file=sys.stderr)
+        if not usable_sec_identification(contact):
+            print("Provide SEC_USER_AGENT as a single line of printable Latin-1 text to check sources.", file=sys.stderr)
             return 2
         results = refresh_tracked(tracked, previous or (), profile_key="local", project_root=project_root,
                                   user_agent=contact, retry_scope=retry_scope)

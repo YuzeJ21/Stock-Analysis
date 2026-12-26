@@ -127,6 +127,22 @@ def test_historical_replay_rejects_quantities_dated_after_the_common_close():
         analyze_holdings((A, B), checks, today=later, historical=True, positions_as_of=later.isoformat())
 
 
+@pytest.mark.parametrize("day,observed,valid", [
+    ("2026-11-27", "17:59:59", False), ("2026-11-27", "18:00:00", True),
+    ("2026-11-26", "22:00:00", False), ("2026-11-28", "22:00:00", False),
+    ("2026-12-15", "20:59:59", False), ("2026-12-15", "21:00:00", True),
+])
+def test_current_and_historical_values_require_a_completed_session(day, observed, valid):
+    today = date.fromisoformat(day)
+    check = dict(_check(A, [(day, 100)]), price_success_at=f"{day}T{observed}Z", last_split=None)
+    checks = {A.identity: check}
+    result = analyze_holdings((A,), checks, today=today)
+    assert result["totals"]["value"] == (250 if valid else None)
+    check.update(price_status="stale", original_price_status="checked")
+    later = today + timedelta(days=10)
+    assert historical_close_day((A,), checks, today=later) == (today if valid else None)
+
+
 def test_zero_and_unknown_basis_have_separate_cost_rules():
     known = replace(A, cost_basis=0)
     review = analyze_holdings((known, replace(B, cost_basis=None)), _prices(), today=TODAY)
@@ -136,6 +152,16 @@ def test_zero_and_unknown_basis_have_separate_cost_rules():
     assert review["totals"]["pnl"] is None and review["totals"]["value"] == 525
     assert review["horizons"]["21"]["pnl"] == 25
     assert analyze_holdings((known,), _prices(), today=TODAY)["totals"]["pnl_pct"] is None
+
+
+@pytest.mark.parametrize("stamp", [None, "malformed", "2026-08-19T00:15:00Z", "2026-08-18T19:59:59Z"])
+def test_a_bad_receipt_loses_its_own_value_and_all_aggregates_but_keeps_the_other_stock(stamp):
+    checks = _prices()
+    checks[A.identity]["price_success_at"] = stamp
+    report = _review(checks)
+    assert report["totals"]["value"] is None and report["horizons"]["1"]["return_pct"] is None
+    assert "regular close" in report["positions"][0]["reason"] and report["positions"][0]["value"] is None
+    assert report["positions"][1]["value"] == 225 and report["positions"][1]["weight_pct"] is None
 
 
 def test_zero_net_change_still_explains_both_holdings_and_keeps_subcent_prices():
@@ -162,6 +188,35 @@ def test_missing_intermediate_bar_holds_only_affected_windows():
     assert report["horizons"]["5"]["pnl"] is not None
     assert report["horizons"]["21"]["reason"] and not report["correlations"]
     assert report["positions"][0]["returns_pct"]["21"] is None
+
+
+@pytest.mark.parametrize("missing,expected", [
+    (-2, set()), (-4, {"1"}), (-10, {"1", "5"}),
+])
+def test_a_shared_missing_close_cannot_turn_multiple_sessions_into_one_return(missing, expected):
+    checks = _prices()
+    for status in checks.values():
+        bars = status["closes"]
+        bars.insert(0, ("2026-07-17", 100))
+        bars.pop(missing)
+    funds = {"SPY": checks[A.identity]["closes"], "QQQ": checks[B.identity]["closes"]}
+    report = _review(checks, benchmarks=funds)
+    assert report["totals"]["value"] == 525
+    assert {k for k, h in report["horizons"].items() if h["pnl"] is not None} == expected
+    assert not report["correlations"] and report["totals"]["drawdown_pct"] is None
+    for position in report["positions"]:
+        assert {k for k, change in position["returns_pct"].items() if change is not None} == expected
+    for k, h in report["horizons"].items():
+        if k not in expected:
+            assert not h["contributions"] and h["benchmarks"]["SPY"]["gap_pct"] is None
+
+
+@pytest.mark.parametrize("start,end", [("2026-11-25", "2026-11-27"), ("2025-01-08", "2025-01-10"),
+                                       ("2026-07-02", "2026-07-06"), ("2026-12-24", "2026-12-28")])
+def test_scheduled_closures_do_not_count_as_missing_prices(start, end):
+    checks = {A.identity: _check(A, [(start, 50), (end, 55)])}
+    result = analyze_holdings((A,), checks, today=date.fromisoformat(end))
+    assert result["horizons"]["1"]["return_pct"] == pytest.approx(10)
 
 
 def test_missing_or_invalid_benchmark_never_shortens_a_comparison():

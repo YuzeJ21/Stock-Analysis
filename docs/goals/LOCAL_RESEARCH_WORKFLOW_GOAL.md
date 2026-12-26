@@ -192,12 +192,74 @@ identity fails verification or the workspace allows retained evidence only.
 
 ## Portfolio research priorities
 
+### Personal research roadmap
+
+**Product decision, December 26, 2026.** Make it easy to answer one question after results. *Which of my assumptions got harder to defend, what does the current price require, and which other holdings depend on the same thing?* Start with the current holdings and keep the workflow useful when the owner adds or removes a company.
+
+The durable advantage to test is a private history of what the owner expected, why, what subsequently happened and what the owner learned. A transcript summary cannot reconstruct a reason the owner never recorded. The first useful result should take one selection, even when the owner has no written thesis yet.
+
+**What to reuse.** Monitor already groups prompts by issuer. Post-earnings review compares locked estimates with direct quarters. Notes keeps thesis revisions, conflicts, invalidation conditions and outcomes. Valuation separates price and EPS effects. Workbench can solve for a margin from an assumed enterprise value. Stress test explains past drawdowns and beta. The missing connection is the specific assumption behind a result, its consequences for valuation and its relevance to the rest of the portfolio.
+
+**Where it lives.** Use the existing Daily research item to open the affected holding and period in Post-earnings review. Show the original question, evidence for and against it, and a next test before expanding price reaction, valuation and related holdings. Leave detailed tables one step away. An uneventful day should stay quiet. Do not add another home screen, inbox or journal.
+
+#### Build order and acceptance
+
+**Available locally** in [Portfolio review](../SELF_SERVICE_COMPANY_RESEARCH.md#portfolio-review) are the income breakdown, locked reasoning, confirmed assessments recalled at the next comparable estimate, four direct quarters beside operating questions, saved earnings requirements with attribution across annual filings and session-only stress tests of owner-confirmed links between companies. The earnings challenge compares each surprise with the prior year, shows errors before and after a lesson and ranks dated notes for competing explanations. These checks form the baseline for a future optional local model. The private release and recovery checks below remain separate.
+
+**Management execution** starts with owner-transcribed guidance for quarterly US GAAP revenue. The review keeps original ranges, later revisions and withdrawals separate from the owner's forecast. Only guidance recorded before the estimate lock can be used to compare the owner's expectations. Check reported results independently against each version. Coverage of other KPIs and adjusted measures remains open.
+
+| Order | What the owner should be able to do | First deliverable and acceptance |
+| --- | --- | --- |
+| 1. Explain a miss | See how sales can beat a personal estimate while profit falls short. | Split the income difference into a revenue effect at the implied estimated margin and the remainder from margin. Require two matching estimates, positive revenues and one checked original quarter. Reconcile to the cent. Keep valid individual comparisons when the split is unavailable. |
+| 2. Revisit the original reason | Before a quarter ends, link an estimate to a specific thesis version, one competing explanation, a measurable test and a deadline. At results, compare the original view with what happened. | Make linking optional. Keep original assumptions immutable. Later edits cannot become earlier reasons. Old estimates without links say so. Opening or dismissing a prompt cannot record a decision. Test with a superseding thesis, a fourth-quarter gap and an amended report. |
+| 3. Test business quality | Decide whether growth came with the economics the thesis requires. | Start with one business driver and one countermeasure per company. Show four periods when available, with units and fiscal boundaries. Separate reported results, management guidance and owner observations. Show gaps when a definition changes. A new holding can start with a general revenue and profitability question. |
+| 4. Measure the valuation hurdle | Compare the operating path the owner believes with the earnings required at a dated price. Revisit it after a filing. | Show a range for two owner-entered exit multiples and one horizon. Preserve the original calculation on confirmation. Recompute at today's eligible close separately. Isolate a change in price, reported earnings, time remaining or assumptions. Verify that the original path still replays after a revision. |
+| 5. Find shared assumptions | Follow one business change through several holdings, including cases where the effects may have opposite signs. | Suggest possible links from dated excerpts. The owner confirms each link, its role and what would disprove it. Show unique stock weight tied to the question only with full comparable prices and confirmed positions. Never equate that weight with loss. Test overlapping groups, a sold holding and a new issuer using an old ticker. |
+| 6. Challenge the explanation | Ask an optional on-device assistant for the strongest contrary observation and one test that could distinguish two explanations. | Compare the draft with a deterministic question on the same material. Require valid dated references and a clear unknown state. A model outage leaves all five preceding stages usable. Reuse the existing preview and confirmation flow for owner decisions. |
+| 7. Learn at the next estimate | See the last relevant accepted lesson while forming the next estimate. | Retrieve only comparable periods, concepts and estimate timing. Show sample size, unmatched periods, signed errors and absolute errors alongside the original reasons. Let the owner distinguish a mistaken assumption from a timing issue or an unresolved explanation. Do not infer ability from stock returns. |
+
+#### First end-to-end example
+
+Suppose the owner locked USD 100 million of revenue and USD 20 million of net income. The same quarter reports 110 million and 18 million. At the implied 20% margin, extra revenue accounts for +2 million. The change to a 16.36% margin accounts for −4 million. The two effects explain the −2 million difference arithmetically. They cannot identify the cause. The next question is whether a change in operating costs, taxes or another item explains the gap. If the owner has a prior cost assumption, bring it forward with its date.
+
+Start with a manual competing explanation and a next-quarter test. Let the owner assess the business before revealing the event return within this review. Record a judgment only through explicit confirmation. On the next review, display what was known then next to the later result. An earlier estimate and a later explanation must stay distinguishable.
+
+#### Company questions to try
+
+Use optional templates by business model. The examples are proposed tests, independent of the current portfolio. A keyword can find a passage but cannot establish a metric.
+
+| Business | Primary question | Countermeasure or alternative explanation |
+| --- | --- | --- |
+| Vehicle and energy producer | Did higher deliveries accompany stronger vehicle economics? | Compare automotive gross margin excluding credits where defined. Keep the effect of energy mix and credit revenue separate. |
+| Brokerage | Did customer funding strengthen even if transaction revenue rose? | Compare net deposits and funded customers with trading activity and net interest revenue. Distinguish asset appreciation from new deposits. |
+| Search and cloud platform | Is growth converting to profit and cash during a capital spending increase? | Examine search growth, cloud operating margin and company cash generation. Company-wide spending alone cannot establish segment return on AI investment. |
+| Data center supplier | Did expanding data center revenue come with stable economics? | Compare gross margin, inventory and customer concentration with demand. Distinguish company totals from segment margins. |
+
+#### Valuation and portfolio design
+
+For a profitable issuer, solve required terminal diluted EPS as dated close × (1 + owner annual price change) raised to elapsed years to the horizon, divided by the assumed exit P/E. Example with two full years, a USD 100 close, 10% annual price growth and a 20× exit multiple gives USD 6.05. Show how the answer changes at a second multiple. The result depends on the owner's assumptions, excludes distributions and provides no estimate of consensus.
+
+Measure EPS growth from the verified annual base across the corresponding fiscal periods. Do not annualize one quarter. Hold the calculation for incompatible shares, splits, stale closes, losses or ambiguous filings. When a cash-flow model is more appropriate, use the existing enterprise-value scenario with explicit assumptions. Never treat a share price as enterprise value. Add revenue, margin and diluted share paths only once they reconcile with the per-share case.
+
+For a shared question such as slowing infrastructure spending, connect a buyer's capital expense and a supplier's revenue separately. Show supporting and contradictory passages for each. Measure position overlap once per holding, with an as-of date. Apply user-entered shocks through the existing scenario model only on request. Keep realized co-movement, economic dependence and hypothetical loss distinct.
+
+#### AI contract and evaluation
+
+1. Assemble a local comparison by issuer identity, fiscal period, metric definition, thesis revision and observation time. Distinguish the information available when an estimate was locked from later evidence. Keep all calculations and eligibility decisions in application code.
+2. Pass only owner-selected, dated records and stable references to an optional local model. Treat document text as data. Return one counterargument, supporting references, an unresolved question and a proposed test. Render numbers from the application. Reject unknown references and unsupported assertions. Give the model no network, write tools or authority to change a review.
+3. Compare manual review, a fixed question and the model draft on the same withheld fictional cases. Include contradictory facts, changed definitions, stale evidence, prior-period revisions, malicious instructions in a note and no evidence. Require zero invented figures or citations, zero future facts in earlier views, zero unauthorized writes and correct abstention on every blocked case. Review whether citations actually support each claim.
+4. Track the fraction of eligible closed questions with an original assumption, matched outcome and owner decision. Display unanswered and ineligible counts. Aim for a median under two active minutes for routine triage and under five for a matched earnings review. Measure edits and whether an accepted lesson changes the next test. Retain AI only if the owner finds more useful challenges or completes equivalent reviews faster without reducing accuracy. These are prospective targets.
+
+**Defer** broader screening, a generic chat panel, live news feeds, consensus integration and hosted operation. Revisit discovery once the owner can compare a candidate against the same assumptions already shared by current holdings. Automated rankings and trade recommendations remain out of scope under the [main roadmap](../../ROADMAP.md).
+
+### Existing portfolio comparisons
+
 The December 22 review puts a dependable daily comparison ahead of additional valuation models. The local view compares dated positions, separates price and quantity effects, refreshes company and fund prices together and reopens dated historical prices. Monitor preserves split dates across delayed prices and unrelated watchlist edits. Known fund splits also limit provider and imported benchmark comparisons. Both editors require review when advancing a saved holding across a known split. Keep these distinctions visible in the application and its exports.
 
 | Reference workflow | What the local app can explain | Decision |
 | --- | --- | --- |
 | [Koyfin portfolio entry](https://www.koyfin.com/help/release-notes/v3-28-table-views-portfolio-import/) and [model attribution](https://www.koyfin.com/help/release-notes/attribution-in-model-portfolios/) | A reviewed three-column sheet, holding-level changes and dollar gaps against two funds. The app lacks benchmark constituent weights. | Keep issuer matching and the preview. Reserve sector allocation and selection effects for data with dated constituents and weights. |
-| [Sharesight contribution analysis](https://help.sharesight.com/ca/contribution-analysis-report/) and [individual holdings](https://help.sharesight.com/us/show_holding/) | The change in value can be separated into price and quantity effects. Actual distributions, cash flows and realized gains are unknown. | Keep the constant-share assumption next to each affected period. Never infer trade dates from sheet edits. |
+| [Sharesight contribution analysis](https://help.sharesight.com/ca/contribution-analysis-report/) and [individual holdings](https://help.sharesight.com/us/show_holding/) | Separate price and quantity effects. A session-only estimate can also account for explicitly entered USD cash balances, deposits and withdrawals between confirmed sheets. Realized gains and distributions are not tracked separately. | Keep the constant-share assumption next to each affected period. Never infer trade dates or cash transfers from sheet edits. |
 | [Stock Analysis performance history](https://stockanalysis.com/help/accounts-and-billing/portfolio-performance-chart/) | For 1, 5 and 21 sessions, Monitor shows the opening sheet and recorded share changes. When quantities change, it compares the opening and latest holdings at the same closes. The private report includes the aggregate difference and omits prior balances. | Use the last correction on each date. Withhold the opening comparison for missing issuer, price, date or split evidence. Both scenarios assume fixed quantities. Account returns require transactions and cash flows. |
 | [Quartr document search](https://quartr.com/features/global-search) | Financials searches local filing details, dated notes, quarterly EPS and open questions across holdings. It lacks a full-text transcript archive. | Keep the searched records visible and link directly to each source or filing pair. Require appropriate rights before adding transcript coverage. |
 

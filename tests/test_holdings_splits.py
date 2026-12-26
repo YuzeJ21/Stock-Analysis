@@ -55,4 +55,7 @@ def test_older_cache_does_not_claim_split_verification_in_download():
     result = _review(_prices())
     profile = PositionProfile((A, B), DAYS[0], False, (), "id")
     assert result["unknown_splits"] == [A.ticker, B.ticker]
-    assert "did not retain split dates" in printable_review(result, {}, profile).decode()
+    report = printable_review(result, {}, profile).decode()
+    assert "did not retain split dates" in report and "Annualized estimate · Split checks missing" in report
+    assert "Price shocks and any correlations are estimates" in report
+    assert "Drawdown and recovery" not in report

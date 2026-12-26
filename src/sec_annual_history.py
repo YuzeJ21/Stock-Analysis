@@ -100,7 +100,7 @@ def build_sec_annual_history(
 
 def fetch_sec_online_research_view(
     ticker: str, *, user_agent: str, ticker_map_receipt=None, source_fetcher=None, observed_at=None,
-    exact_quarter_requested: bool = False, expected_cik: str | None = None,
+    exact_quarter_requested: bool = False, expected_cik: str | None = None, submissions_receipt=None,
 ) -> dict[str, Any]:
     """Fetch Companyfacts once for independent annual and direct quarterly views."""
     from src.sec_fundamentals_preview import build_sec_fundamentals_preview
@@ -166,11 +166,19 @@ def fetch_sec_online_research_view(
         from src.online_company_identity import _mode_reason, present_sec_company_profile
         mode_reason = _mode_reason('research')
         from src.sec_exact_filing import MAX_BANK_SCOPE_RAW_BYTES
-        profile_receipt = {'status':'unavailable','reason':mode_reason} if mode_reason else fetch_sec_json_receipt(
-            f'https://data.sec.gov/submissions/CIK{cik}.json', user_agent=user_agent,
-            fetcher=source_fetcher, observed_at=observed_at, retain_raw=True,
-            max_retained_raw_bytes=MAX_BANK_SCOPE_RAW_BYTES,
-        )
+        url = f'https://data.sec.gov/submissions/CIK{cik}.json'
+        if mode_reason:
+            profile_receipt = {'status': 'unavailable', 'reason': mode_reason}
+        elif submissions_receipt is not None:
+            if (not isinstance(submissions_receipt, Mapping) or submissions_receipt.get("source_url") != url
+                    or submissions_receipt.get("status") != "ready" or expected_cik != cik):
+                raise ValueError("The supplied SEC submissions receipt does not match the selected issuer.")
+            profile_receipt = submissions_receipt
+        else:
+            profile_receipt = fetch_sec_json_receipt(
+                url, user_agent=user_agent, fetcher=source_fetcher, observed_at=observed_at, retain_raw=True,
+                max_retained_raw_bytes=MAX_BANK_SCOPE_RAW_BYTES,
+            )
         view['sec_listing_profile'] = present_sec_company_profile(profile_receipt, cik)
     if receipt and cik:
         identity={k:receipt[k] for k in ('source_url','observed_at','source_last_modified','payload_sha256')}

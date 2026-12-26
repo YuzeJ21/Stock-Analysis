@@ -1,0 +1,285 @@
+"""Owner feedback on synthetic linked quarterly estimates through the private portfolio view."""
+from dataclasses import replace
+from datetime import date, timedelta
+import json
+
+import pytest
+
+from src import holdings_expectations as estimates
+from src.company_research_notes import CompanyNotesScope, notes_paths
+from src.holdings_profile import load_position_profile
+from src.research_outcome_review import load_outcomes
+from src.research_thesis_journal import append_journal_entry
+from test_company_research_notes import entry
+from test_holdings_expectations import BEFORE, ENTRY
+from test_holdings_fundamentals import FICT, KEY, _context
+from test_holdings_post_earnings import _after_close, _render, review as review
+from test_holdings_review_ui import _NOW, _open
+from test_online_filing_context import _filing
+from test_online_research_tools import reseal_inventory
+
+pytest_plugins = ("test_holdings_review_ui",)
+
+
+@pytest.fixture
+def linked(tmp_path, portfolio, review, monkeypatch):
+    tracked, checks = portfolio
+    paths = notes_paths(CompanyNotesScope("local", *KEY), project_root=tmp_path)
+    original = replace(entry("local"), recorded_at="2025-06-01T00:00:00Z", effective_at="2025-06-01T00:00:00Z",
+                       summary="Renewals protect profit.")
+    append_journal_entry(paths.journal, original)
+    ref, _ = estimates._current_thesis(tmp_path, KEY, BEFORE)
+    ids = tuple((i.ticker, i.sec_cik) for i in tracked)
+    with monkeypatch.context() as clock:
+        clock.setattr(estimates, "_now", lambda: BEFORE)
+        for basis, target in (("NetIncomeLoss", "10"), ("Revenues", "140")):
+            estimates._save(tmp_path, ids, estimates.expectations(tmp_path)[1], KEY, ENTRY.start, ENTRY.end,
+                            basis, target, reason="Customers renew.", thesis_ref=ref)
+    append_journal_entry(paths.journal, replace(original, entry_id="later", supersedes_entry_id=original.entry_id,
+                                               recorded_at="2025-10-01T15:00:00Z", summary="A newer thesis."))
+    old = review[1][KEY]
+    stamp = (_NOW - timedelta(hours=1)).isoformat()
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
+    checks[KEY]["filing_success_at"] = stamp
+    return paths
+
+
+def _control(group, label):
+    return next(w for w in group if w.label == label)
+
+
+def _preview(app, measure):
+    _control(app.checkbox, f"Assess my {measure} assumption").check()
+    _render(app)
+    _control(app.radio, "How did the evidence affect this assumption?").set_value("Mixed")
+    _control(app.text_input, "Reviewer").set_value("Fixture owner")
+    _control(app.text_area, "What did you learn from this result?").set_value("The renewal rate held up.")
+    _control(app.text_area, "What will you test next time?").set_value("Separate pricing from retention.")
+    _control(app.button, "Preview assessment").click()
+    _render(app)
+    assert not _control(app.checkbox, "I reviewed this assessment and its filing").value
+
+
+def _confirm(app):
+    _control(app.checkbox, "I reviewed this assessment and its filing").check()
+    _control(app.button, "Save assessment in Notes").click()
+    _render(app)
+
+
+def test_next_estimate_recalls_only_the_confirmed_comparable_lesson(tmp_path, portfolio, linked, review, monkeypatch):
+    from src.holdings_estimate_outcomes import _previous_lesson
+
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    _confirm(app)
+    saved = linked.outcomes.read_bytes()
+    records = estimates.expectations(tmp_path)
+
+    def prepare(start, end):
+        _control(app.date_input, "Quarter starts").set_value(start)
+        _control(app.date_input, "Quarter ends").set_value(end)
+        app.session_state["hp-expectations"] = True
+        app.run()
+        assert not app.exception
+
+    def lesson():
+        return " ".join(t.value for t in app.text if "Next test" in t.value)
+
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+    assert not app.exception and not lesson()
+    prepare(date(2026, 10, 1), date(2026, 12, 31))
+    assert not lesson()
+    start, end = date(2027, 1, 1), date(2027, 3, 31)
+    prepare(start, end)
+    assert "Separate pricing from retention." in lesson() and "Customers renew." in lesson()
+    assert "Mixed" in lesson() and "USD +3" in lesson()
+    assert "A newer thesis." not in lesson()
+    assert not _control(app.text_input, "What has to be true for this estimate? (optional)").value
+    _control(app.text_input, "My expectation in full USD").set_value("31")
+    _control(app.selectbox, "US GAAP figure").select("Revenues")
+    prepare(start, end)
+    assert not lesson() and not _control(app.text_input, "My expectation in full USD").value
+    _control(app.selectbox, "US GAAP figure").select("NetIncomeLoss")
+    prepare(start, end)
+    assert lesson()
+    draft = dict(root=tmp_path, cutoff=_NOW, start=start, basis=ENTRY.basis)
+    assert not _previous_lesson(replace(FICT, sec_cik="0000005678"), records[0],
+                                review[0][KEY], review[1][KEY], **draft)
+    assert not _previous_lesson(FICT, records[0], review[0][KEY], None, **draft)
+    assert not _previous_lesson(FICT, records[0], review[0][KEY], review[1][KEY],
+                                **dict(draft, cutoff=_NOW - timedelta(minutes=1)))
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    prepare(start, end)
+    assert not lesson()
+    portfolio[1][KEY]["filing_comparison_incomplete"] = False
+
+    def amended(facts, filings):
+        _after_close(facts, filings)
+        filings.append(_filing(ENTRY.end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    review[1][KEY] = _context(amended)["filing_inventory"]
+    prepare(start, end)
+    assert not lesson()
+    assert linked.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == records
+
+
+def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hindsight(
+        tmp_path, portfolio, review, monkeypatch):
+    from src.holding_disclosures import original_period_filing
+    from src.holdings_estimate_outcomes import _assessment_id
+    from src.research_outcome_review import SCHEMA_VERSION, ResearchOutcome, append_reviewed_outcome
+
+    paths = notes_paths(CompanyNotesScope("local", *KEY), project_root=tmp_path)
+    decision = replace(entry("local"), recorded_at="2024-06-01T00:00:00Z", effective_at="2024-06-01T00:00:00Z")
+    append_journal_entry(paths.journal, decision)
+    ref, _ = estimates._current_thesis(tmp_path, KEY, BEFORE)
+    ids = tuple((i.ticker, i.sec_cik) for i in portfolio[0])
+    for year, basis, value in ((2024, "NetIncomeLoss", "13"), (2024, "Revenues", "90"),
+                               (2025, "NetIncomeLoss", "10"), (2025, "Revenues", "121")):
+        with monkeypatch.context() as clock:
+            clock.setattr(estimates, "_now", lambda: BEFORE.replace(year=year))
+            estimates._save(tmp_path, ids, estimates.expectations(tmp_path)[1], KEY, f"{year}-07-01", f"{year}-09-30",
+                            basis, value, reason=f"Customer retention in {year}.", thesis_ref=ref)
+    snapshot = review[0][KEY]
+
+    def refresh(old):
+        stamp = (_NOW - timedelta(hours=1)).isoformat()
+        review[1][KEY] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
+        portfolio[1][KEY]["filing_success_at"] = stamp
+
+    refresh(review[1][KEY])
+    prior_end = "2024-09-30"
+    anchor = original_period_filing(review[1][KEY], prior_end)
+    prior, _ = estimates._direct_quarter(FICT, snapshot, review[1][KEY], _NOW, prior_end)
+    locked = estimates.expectations(tmp_path)
+    for row in locked[0][:2]:
+        income = row.basis == "NetIncomeLoss"
+        when = BEFORE + timedelta(seconds=-1 if income else 1)
+        figure = estimates.MatchedEstimate(row, prior.figures[row.basis])
+        record = ResearchOutcome(SCHEMA_VERSION, _assessment_id(figure, anchor), "local", row.ticker,
+                                 decision.thesis_id, decision.entry_id, when.isoformat(), row.saved_at,
+                                 anchor["accepted_at"], "Fixture owner", "mixed", "Earlier assessment.", "SEC 10-Q",
+                                 f"{anchor['source_url']} · {row.basis} · {row.end}", anchor["accepted_at"],
+                                 "Check gross retention." if income else "Later hindsight about pricing.")
+        append_reviewed_outcome(paths.outcomes, record, confirm_reviewed=True)
+    saved = paths.outcomes.read_bytes()
+    app = _open(tmp_path)
+
+    def challenge():
+        _render(app)
+        next(c for c in app.checkbox if c.label.startswith("Challenge my estimates")).check()
+        _render(app)
+        return [h.proto.body for h in app.get("html") if "Forecast gaps before and after" in h.proto.body]
+
+    table, = challenge()
+    assert all(t in table for t in ("2024-09-30", "2025-09-30", "+$4.00", "+$3.00"))
+    assert any("Check gross retention." in t.value for t in app.text)
+    assert not any("Later hindsight" in t.value for t in app.text)
+    assert any("Both estimates were below" in c.value for c in app.caption)
+    assert any("000000123424000003/report.htm" in b.proto.url and "Lesson source" in b.label
+               for b in app.get("link_button"))
+
+    def amended(facts, filings):
+        _after_close(facts, filings)
+        filings.append(_filing(prior_end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    refresh(_context(amended)["filing_inventory"])
+    assert not challenge()
+    assert not any("Check gross retention." in t.value for t in app.text)
+    assert paths.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == locked
+
+
+def test_separate_confirmed_assessments_share_a_filing_and_keep_the_original_thesis(tmp_path, portfolio, linked):
+    journal = linked.journal.read_bytes()
+    locked = estimates.expectations(tmp_path)
+    profile = load_position_profile("local", portfolio[0], project_root=tmp_path)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    assert not linked.outcomes.exists()
+    _confirm(app)
+    first, = load_outcomes(linked.outcomes)
+    assert first.original_thesis_entry_id == "entry-one" and first.outcome_state == "mixed"
+    assert first.observation_start == BEFORE.isoformat() and first.observation_end == first.source_published_at
+    assert first.source_published_at.startswith("2025-11-03T22:11:00")
+    assert first.learning == "Separate pricing from retention." and "NetIncomeLoss" in first.source_ref
+    assert "000000123425000003/report.htm" in first.source_ref
+    assert "10" in first.summary and "13" in first.summary and "The renewal rate held up." in first.summary
+    app = _open(tmp_path)
+    _render(app)
+    assert any(first.learning in t.value for t in app.text)
+    assert not any(w.label == "Assess my Net income assumption" for w in app.checkbox)
+    _preview(app, "Revenue")
+    _confirm(app)
+    earlier, later = load_outcomes(linked.outcomes)
+    assert earlier == first and "Revenues" in later.source_ref
+    assert later.outcome_id != first.outcome_id and first.observation_start == later.observation_start
+    assert linked.journal.read_bytes() == journal and estimates.expectations(tmp_path) == locked
+    assert load_position_profile("local", portfolio[0], project_root=tmp_path) == profile
+
+
+@pytest.mark.parametrize("same_issuer", [True, False])
+def test_estimate_locked_after_preview_cannot_inherit_an_unconfirmed_lesson(
+        tmp_path, portfolio, linked, monkeypatch, same_issuer):
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    ids = tuple((i.ticker, i.sec_cik) for i in portfolio[0])
+    key = KEY if same_issuer else next(k for k in ids if k != KEY)
+    locked_at = _NOW + timedelta(seconds=1)
+    monkeypatch.setattr(estimates, "_now", lambda: locked_at)
+    estimates._save(tmp_path, ids, estimates.expectations(tmp_path)[1], key,
+                    "2027-01-01", "2027-03-31", "NetIncomeLoss", "17")
+    locked = estimates.expectations(tmp_path)
+    later = locked_at + timedelta(seconds=1)
+    monkeypatch.setattr("test_holdings_review_ui._NOW", later)
+    _confirm(app)
+    if same_issuer:
+        assert not linked.outcomes.exists()
+        assert any("Preview again" in w.value for w in app.warning)
+        _control(app.button, "Preview assessment").click()
+        _render(app)
+        _confirm(app)
+    saved, = load_outcomes(linked.outcomes)
+    assert saved.reviewed_at == (later if same_issuer else _NOW).isoformat()
+    assert estimates.expectations(tmp_path) == locked
+
+
+def test_changed_draft_and_unmatched_filing_check_cannot_save_a_preview(tmp_path, portfolio, linked):
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    _control(app.text_area, "What will you test next time?").set_value("Changed after preview.")
+    _confirm(app)
+    assert not linked.outcomes.exists()
+    assert not any(w.label == "Save assessment in Notes" for w in app.button)
+    _control(app.button, "Preview assessment").click()
+    _render(app)
+    portfolio[1][KEY]["filing_success_at"] = _NOW.isoformat()
+    _confirm(app)
+    assert not linked.outcomes.exists()
+    assert not any(w.label.startswith("Assess my") for w in app.checkbox)
+
+
+def test_assessment_rechecks_the_displayed_packet_and_removal_of_a_linked_revision(tmp_path, portfolio,
+                                                                                   linked, review):
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Revenue")
+    assert _control(app.button, "Save assessment in Notes").disabled
+    old = review[1][KEY]
+    stamp = (_NOW - timedelta(minutes=20)).isoformat()
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
+    portfolio[1][KEY]["filing_success_at"] = stamp
+    _confirm(app)
+    assert not linked.outcomes.exists()
+    assert not any(w.label == "Save assessment in Notes" for w in app.button)
+    _preview(app, "Revenue")
+    linked.journal.unlink()
+    _confirm(app)
+    assert not linked.outcomes.exists()
+    assert any("Linked thesis unavailable" in text.value for text in app.text)
+    assert not any(w.label.startswith("Assess my") for w in app.checkbox)

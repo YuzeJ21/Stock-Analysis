@@ -27,7 +27,7 @@ _METHOD = ("USD stocks only. Historical changes assume the displayed quantities 
            "closes with unverified adjustment basis. Benchmark histories can include externally imported closes.")
 
 
-def _saved_research(warn, issuers, scope):
+def _saved_research(warn, issuers, scope, *, history=None):
     """Only the latest save supplies figures. Earlier verified filings can still restrict them."""
     saved, inventories, unavailable = {}, {}, set()
     for issuer in issuers:
@@ -38,6 +38,8 @@ def _saved_research(warn, issuers, scope):
             if not matches:
                 continue
             saved[key] = matches[0]
+            if history is not None:
+                history[key] = matches
             inventory = latest_saved_filing_inventory(matches, issuer)
             if inventory:
                 inventories[key] = inventory
@@ -127,6 +129,8 @@ def _position_timing(profile, result, windows=None):
 
 def printable_review(result, summaries, profile, *, provenance=(), windows=None, warnings=()):
     """Self-contained price and disclosure report. Exclude note contents and draft scenarios."""
+    from src.holdings_risk import printable_drawdown
+
     parts = ['<!doctype html><html lang="en"><head><meta charset="utf-8">',
              '<meta name="viewport" content="width=device-width, initial-scale=1">',
              '<meta name="referrer" content="no-referrer">',
@@ -154,7 +158,8 @@ def printable_review(result, summaries, profile, *, provenance=(), windows=None,
         parts.append(f'<small>{escape(line)}</small><br>')
     for symbol in ("QQQ", "SPY"):
         parts += [f'<h2>21 sessions against {symbol}</h2>', view.attribution(result["horizons"]["21"], symbol)]
-    parts += [f'<h2>Price shock · {view.pct(result["totals"]["shock_pct"])}</h2>', view.stress(result),
+    parts += [printable_drawdown(result, profile),
+              f'<h2>Price shock · {view.pct(result["totals"]["shock_pct"])}</h2>', view.stress(result),
               view.disclosures(summaries), '<p>Research only. No trading instructions or forecast.</p></body></html>']
     return ''.join(parts).encode("utf-8")
 
@@ -233,7 +238,7 @@ def _thesis(st, issuers, rows, updates, summaries, snapshots, today):
 def _follow_ups(st, result, rows, updates, checks, *, confirmed):
     summary = holding_follow_ups(result, rows, updates, checks, now=datetime.now(timezone.utc))
     if not summary or not summary["categories"]:
-        return
+        return summary
     tickers, weight = summary["flagged"]
     gaps = len(summary["gaps"][0])
     label = f"Research follow-ups · {len(tickers)} of {summary['total']} holdings"
@@ -249,7 +254,8 @@ def _follow_ups(st, result, rows, updates, checks, *, confirmed):
             st.caption("Filing changes compare the last successful SEC check with your saved baseline. "
                        "See Latest filings and prices for dates, documents and gaps.")
         if weight is None:
-            st.caption("Weights require verified closes on the same date for every holding.")
+            st.caption("Weights require verified closes on the same date for every holding, "
+                       "a position date by that close and verified split checks.")
         else:
             st.caption(f"Stock weights use {result['as_of']} closes. Cash is excluded.")
         if "Check predates saved evidence" in summary["categories"]:
@@ -262,6 +268,7 @@ def _follow_ups(st, result, rows, updates, checks, *, confirmed):
                       args=("hp-section", "Thesis"))
             st.button("Inspect financial evidence", key="hp-go-financials", on_click=st.session_state.__setitem__,
                       args=("hp-section", "Financials"))
+    return summary
 
 
 def _performance(st, result, checks, benchmarks, windows):
@@ -280,7 +287,7 @@ def _performance(st, result, checks, benchmarks, windows):
     render_price_path(st, result, checks, benchmarks, window=period)
 
 
-def _analysis(st, profile, checks, scope, today, section, *, history_unverified=False):
+def _analysis(st, profile, checks, scope, today, section, *, history_unverified=False, limits=None):
     prior = historical_close_day(profile.positions, checks, today=today, positions_as_of=profile.as_of)
     historical = False
     if prior and profile.as_of and profile.as_of <= prior.isoformat():
@@ -295,7 +302,7 @@ def _analysis(st, profile, checks, scope, today, section, *, history_unverified=
     path = Path(scope["project_root"]) / "config.yaml"
     try:
         config = AppConfig.load(path) if path.is_file() else AppConfig({})
-        benchmarks, sources = benchmark_review(**scope, today=prior if historical else today)
+        benchmarks, sources = benchmark_review(**scope, today=today, replay_end=prior if historical else None)
         result = analyze_holdings(profile.positions, checks, today=today, benchmarks=benchmarks,
                                   shock_pct=shock, config=config, historical=historical, positions_as_of=profile.as_of)
     except (OSError, YAMLError, AttributeError, TypeError, ValueError):
@@ -303,8 +310,9 @@ def _analysis(st, profile, checks, scope, today, section, *, history_unverified=
         return None
     if history_unverified:
         result["history_unverified"] = True
-    if note := _split_notice(result):
-        st.caption(note)
+    if section != "Stress test" or not result["as_of"]:
+        if note := _split_notice(result):
+            st.caption(note)
     for row in result["positions"]:
         if row["reason"] and "split" in row["reason"] and section != "Overview":
             st.warning(f"{row['ticker']} · {row['reason']}")
@@ -323,11 +331,21 @@ def _analysis(st, profile, checks, scope, today, section, *, history_unverified=
     if note := _position_timing(profile, result, windows):
         st.warning(note)
     if section == "Stress test":
+        from src.holdings_risk import render_holdings_risk
+        from src.holdings_scenarios import render_portfolio_scenarios
+        render_holdings_risk(st, result, confirmed=profile.confirmed, sources=sources,
+                             opening_window=windows.get("21"), checks=checks, today=today,
+                             benchmarks=benchmarks, now=datetime.now(timezone.utc))
+        if not history_unverified and (result["unknown_splits"] or result["horizons"]["21"]["reason"]):
+            st.button("Open price refresh in Overview", key="hp-risk-refresh-options",
+                      help="Review the available checks. Opening Overview makes no requests.",
+                      on_click=st.session_state.__setitem__, args=("hp-section", "Overview"))
         selected = ()
         if result["totals"]["value"] and len(result["positions"]) > 2:
             selected = st.multiselect("Test a group together", [r["ticker"] for r in result["positions"]],
                                       placeholder="Choose two or more holdings", key="hp-group")
         st.html(view.stress(result, selected))
+        render_portfolio_scenarios(st, result, confirmed=profile.confirmed, revision=profile.revision, limits=limits)
     elif section == "Performance":
         _performance(st, result, checks, benchmarks, windows)
     else:
@@ -338,16 +356,24 @@ def _analysis(st, profile, checks, scope, today, section, *, history_unverified=
         for line in sources:
             if line.startswith(("QQQ", "SPY")):
                 st.caption(line)
-    return result, sources, windows
+    if section == "Performance" and not historical and not history_unverified:
+        from src.holdings_cash_flows import render_cash_flows
+        render_cash_flows(st, profile, checks, today=today)
+    return result, sources, windows, benchmarks
 
 
 def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
     if not rows or not positions_enabled(profile_key):
         return
+    estimate_focus = st.session_state.pop("hp-expectation-focus", None)
+    valuation_focus = st.session_state.pop("hp-valuation-focus", None)
+    research_focus = st.session_state.pop("hp-research-focus", None)
+    release_focus = st.session_state.pop("hp-release-focus", None)
     with st.expander("Portfolio review", key="holdings-review", on_change="rerun") as panel:
         if not panel.open:
             return
-        today = datetime.now(timezone.utc).date()
+        now = datetime.now(timezone.utc)
+        today = now.date()
         scope = dict(profile_key=profile_key, project_root=project_root)
         tracked = tuple(issuer for issuer, _, _ in rows)
         identities = tuple((i.ticker, i.sec_cik) for i in tracked)
@@ -382,6 +408,20 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             return
         index = {(issuer.ticker, issuer.sec_cik): issuer for issuer in tracked}
         issuers = tuple(index[row.identity] for row in profile.positions)
+        selected_issuer = None
+        if research_focus is not None:
+            revision, identity = research_focus
+            if not unverified and revision == profile.revision and index.get(identity) in issuers:
+                selected_issuer = index[identity]
+                st.session_state["hp-section"] = "Financials"
+            else:
+                st.warning("Recheck the position sheet and Monitor history before opening this company.")
+        if valuation_focus is not None:
+            if not unverified and valuation_focus in tuple(p.identity for p in profile.positions):
+                st.session_state["hp-section"] = "Valuation"
+                st.session_state[f"holdings-valuation:{profile_key}:company"] = valuation_focus[0]
+            else:
+                st.warning("Recheck the holding and Monitor history before opening this valuation.")
         section = st.radio("Portfolio view", _SECTIONS, horizontal=True, key="hp-section", label_visibility="collapsed")
         st.caption(_status(profile) + (" · Edit in Setup." if not profile.confirmed else ""))
         if section == "Setup":
@@ -390,24 +430,37 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             st.caption("Update company closes in Monitor → Latest filings and prices. "
                        "Update Workbench statements and peers in Financials.")
             return
-        if section == "Overview":
-            render_price_refresh(st, tracked, **scope, today=today)
+        settings = None
+        if not unverified and (section in ("Overview", "Valuation") or (profile.confirmed and section == "Stress test")):
+            from src.holdings_alerts import alert_settings
+            settings = alert_settings(st, **scope)
+        limits = settings[0] if profile.confirmed and settings else None
+        if section == "Overview" and not unverified:
+            from src.holdings_alerts import render_alerts
+            coverage_panel = st.container()
+            render_price_refresh(st, tracked, **scope, today=today, now=now, issuers=issuers,
+                                 position_revision=profile.revision, alert_settings=settings)
+            inbox_panel = st.container()
         if section in ("Overview", "Performance", "Stress test"):
-            analysis = _analysis(st, profile, checks, scope, today, section, history_unverified=unverified)
+            analysis = _analysis(st, profile, checks, scope, today, section, history_unverified=unverified, limits=limits)
             if not analysis or section != "Overview":
                 return
-            result, sources, windows = analysis
-            _follow_ups(st, result, rows, updates, checks, confirmed=profile.confirmed)
+            result, sources, windows, benchmarks = analysis
+            followups = _follow_ups(st, result, rows, updates, checks, confirmed=profile.confirmed)
         if section == "Financials":
             from src.holdings_refresh import render_holdings_refresh
-            render_holdings_refresh(st, issuers, **scope)
+            render_holdings_refresh(st, issuers, focus=selected_issuer, **scope)
         if section == "Overview" and result["historical"]:
             st.download_button("Download historical price review",
                                data=printable_review(result, {}, profile, provenance=sources, windows=windows),
                                file_name=f"portfolio-history-{result['as_of']}.html", mime="text/html",
                                key="hp-history-export", on_click="ignore")
             return
-        snapshots, saved_inventories, unavailable = _saved_research(warn, issuers, scope)
+        versions = {}
+        snapshots, saved_inventories, unavailable = _saved_research(warn, issuers, scope, history=versions)
+        history = None
+        if section in ("Valuation", "Overview") and not unverified:
+            history = {key: saves[:10] for key, saves in versions.items()}
         if unverified:
             unavailable.update(identities)
             if section in ("Financials", "Valuation"):
@@ -415,17 +468,60 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
         inventories, prior = _apply_prior_filing_checks(
             st.session_state, issuers, _inventories(st.session_state, issuers, saved_inventories),
             now=datetime.now(timezone.utc))
+        # A failed check can lack a retained inventory. It still cannot verify a current comparison.
+        incomplete = prior | unavailable | {
+            key for key, check in checks.items()
+            if check.get("filing_status") not in (None, "checked") or check.get("filing_comparison_incomplete")
+        }
         if prior:
             dates = ", ".join(f"{key[0]} ({inventories[key]['observed_at'][:10]})" for key in sorted(prior))
             notice = (f"Latest Monitor filing check incomplete for {dates}. The listed dates are the last verified "
                       "checks. Previously superseded figures remain withheld.")
             warn(notice)
         summaries, warnings = load_disclosures(issuers, **scope, today=today, inventories=inventories,
-                                              unavailable=unavailable)
+                                              unavailable=unavailable, versions=versions)
         for message in warnings:
             warn(message)
+        if history is not None:
+            from src.holdings_dashboard import filing_coverage
+            coverage = filing_coverage(profile.positions, rows, checks, updates=updates, incomplete=incomplete, now=now)
         if section == "Overview":
-            st.caption("The private download includes positions, benchmark attribution, a −20% stress test and "
+            if not unverified:
+                from src.holdings_daily import render_daily
+                from src.holdings_dashboard import render_dashboard
+                from src.holdings_events_ui import render_earnings_exposure
+                from src.holdings_intelligence import overview_expectations, render_intelligence
+                from src.holdings_post_earnings import render_post_earnings
+                from src.holdings_review_inbox import render_review_inbox
+                if followups:
+                    incomplete.update(followups["incomplete_checks"])
+                with inbox_panel:
+                    alerts = render_alerts(st, result, profile, issuers, checks, benchmarks, history, inventories,
+                                           settings=settings, coverage=coverage, now=now, **scope)
+                    estimates = overview_expectations(st, project_root)
+                    verified = {k: v for k, v in snapshots.items() if k not in unavailable}
+                    calendar = render_earnings_exposure(
+                        st, issuers, result, profile, inventories, checks=checks, benchmarks=benchmarks,
+                        summaries=summaries, incomplete=incomplete, entries=estimates, snapshots=verified,
+                        limits=limits, release_focus=release_focus, **scope)
+                    reports = render_intelligence(
+                        st, issuers, rows, inventories, result, now=now, confirmed=profile.confirmed,
+                        checks=checks, benchmarks=benchmarks,
+                        project_root=project_root, prior_checks=incomplete, entries=estimates, snapshots=verified)
+                    render_post_earnings(st, issuers, profile, verified, inventories, checks, benchmarks,
+                                         coverage=coverage, incomplete=incomplete, entries=estimates,
+                                         reports=reports, result=result, now=now, project_root=project_root,
+                                         summaries=summaries, timing_available=calendar is not None)
+                    inbox = render_review_inbox(st, issuers, rows, updates, checks, profile=profile,
+                                                today=today, inventories=inventories, **scope)
+                with coverage_panel:
+                    render_daily(st, result, alerts=alerts, calendar=calendar, reports=reports,
+                                 followups=followups, coverage=coverage, inbox=inbox,
+                                 confirmed=profile.confirmed, now=now)
+                    render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable,
+                                     coverage=coverage, profile=profile, window=windows.get("1"), now=now)
+            st.caption("The private download includes positions, benchmark attribution, verified drawdown and recovery "
+                       "when available, a −20% stress test and "
                        "available transcribed disclosures. Journal entries and unsaved scenarios stay out.")
             report = printable_review(result, summaries, profile, provenance=sources, windows=windows,
                                       warnings=report_warnings)
@@ -433,8 +529,26 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                file_name="portfolio-review.html", mime="text/html", key="hp-export", on_click="ignore")
             return
         if section == "Financials":
+            from src.holdings_drivers import render_operating_metrics
+            from src.holdings_earnings_review import render_earnings_review
+            from src.holdings_expectations import render_expectations
             from src.holdings_fundamentals import render_holdings_fundamentals
+            from src.holdings_guidance import render_guidance
+            from src.holdings_kpi_review import render_kpi_review
             from src.holdings_sources import render_source_search
+            if not unverified:
+                eligible = {k: v for k, v in inventories.items() if k not in prior and k not in unavailable}
+                verified = {k: v for k, v in snapshots.items() if k not in unavailable}
+                render_operating_metrics(st, issuers, summaries, eligible, **scope,
+                                         profile=profile, checks=checks,
+                                         snapshots={k: v for k, v in verified.items() if k not in incomplete},
+                                         revision=profile.revision, now=datetime.now(timezone.utc))
+                render_earnings_review(st, issuers, verified, today=today, inventories=inventories,
+                                       profile_key=profile_key)
+                render_expectations(st, issuers, verified, today=today, inventories=inventories,
+                                    focus=estimate_focus, incomplete=incomplete, **scope)
+                render_guidance(st, issuers, profile, verified, eligible, checks, project_root=project_root, now=now)
+                render_kpi_review(st, issuers, snapshots, today=today, inventories=inventories, **scope)
             render_source_search(st, issuers, rows, summaries, inventories, today=today,
                                  profile_key=profile_key, prior_checks=prior)
             render_holdings_fundamentals(st, issuers, snapshots, today=today, inventories=inventories,
@@ -442,8 +556,30 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             if summaries:
                 st.html(view.disclosures(summaries))
         elif section == "Valuation":
+            from functools import partial
+            from src.holdings_alerts import valuation_alert
+            from src.holdings_earnings_hurdle import render_hurdle
+            from src.holdings_portfolio_valuation import render_portfolio_valuation
             from src.holdings_valuation import render_holdings_valuation
-            render_holdings_valuation(st, issuers, snapshots, today=today, profile_key=profile_key, inventories=inventories)
+            from src.holdings_valuation_monitor import render_valuation_monitor
+            alert_for = None
+            hurdle_for = None
+            if history is not None:
+                history = {k: v for k, v in history.items() if k not in unavailable}
+                hurdle_for = partial(render_hurdle, st, history={k: versions[k] for k in history},
+                                     inventories=inventories, checks=checks, coverage=coverage,
+                                     now=now, profile=profile, project_root=project_root)
+                if settings and settings[1]:
+                    alert_for = partial(valuation_alert, bands=settings[1], profile=profile, checks=checks,
+                                        history=history, inventories=inventories, coverage=coverage, now=now)
+                render_valuation_monitor(st, issuers, history, inventories=inventories,
+                                         today=today, profile_key=profile_key, coverage=coverage,
+                                         bands=settings[1] if settings else None)
+                render_portfolio_valuation(st, issuers, profile, checks, history, inventories=inventories,
+                                           coverage=coverage, today=today, profile_key=profile_key, limits=limits)
+            render_holdings_valuation(st, issuers, snapshots, today=today, profile_key=profile_key,
+                                      inventories=inventories, history=history, alert_for=alert_for,
+                                      hurdle_for=hurdle_for)
             if summaries:
                 st.html(view.disclosures(summaries, details=False))
         else:

@@ -15,7 +15,7 @@ from src.online_peer_valuation import MAX_CANDIDATES
 from src.online_research_context_store import list_research_contexts, save_research_context
 from src.online_research_tools import build_online_research_context
 from src.online_research_tools_ui import sec_request_identification
-from src.online_sec_receipt import fetch_sec_json_receipt
+from src.online_sec_receipt import fetch_sec_json_receipt, usable_sec_identification
 from src.personal_research_list import MAX_TRACKED_ISSUERS, TrackedIssuer, load_research_list
 from src.sec_annual_history import fetch_sec_online_research_view
 from src.source_request_status import source_request_message
@@ -35,6 +35,7 @@ class RefreshResult:
     status: str
     detail: str
     snapshot_id: str | None = None
+    incomplete: bool = False
 
 
 def _now():
@@ -73,10 +74,11 @@ def _peer_check(issuer, user_agent):
     return state.get(PEER_SESSION_KEY)
 
 
-def _close(issuer, financial, pauses):
+def _close(issuer, financial, pauses, *, prices=None):
     if "Yahoo" in pauses:
         return {}, None
-    prices = fetch_online_company_prices(issuer.ticker, include_verified_session_close=True)
+    if prices is None:
+        prices = fetch_online_company_prices(issuer.ticker, include_verified_session_close=True)
     if prices.get("transport_status") in _BACKOFF:
         pauses.add("Yahoo")
     day = _iso_date(prices.get("last_price_date"))
@@ -118,7 +120,8 @@ def _regression(previous, context, periods):
     return None
 
 
-def _refresh_one(issuer, directory, pauses, *, profile_key, project_root, user_agent, include_peers):
+def _refresh_one(issuer, directory, pauses, *, profile_key, project_root, user_agent, include_peers,
+                 sources=None, verify_positions=None):
     ticker, cik = issuer.ticker, issuer.sec_cik
     scope = dict(profile_key=profile_key, ticker=ticker, sec_cik=cik, project_root=project_root)
     if not _directory_match(issuer, directory):
@@ -126,6 +129,7 @@ def _refresh_one(issuer, directory, pauses, *, profile_key, project_root, user_a
     _check_scope((issuer,), profile_key, project_root)
     financial = fetch_sec_online_research_view(
         ticker, user_agent=user_agent, expected_cik=cik, ticker_map_receipt=directory,
+        submissions_receipt=sources["submissions"] if sources is not None else None,
     )
     transport = financial.get("transport_status")
     if transport in _BACKOFF:
@@ -136,10 +140,15 @@ def _refresh_one(issuer, directory, pauses, *, profile_key, project_root, user_a
         message = source_request_message("SEC", transport) or "SEC facts or issuer identity could not be verified."
         return RefreshResult(ticker, "held", message)
     try:
-        prices, link = _close(issuer, financial, pauses)
+        # A failed or deferred Monitor quote must stay missing until another explicit check.
+        prices, link = _close(issuer, financial, pauses, prices=sources.get("prices", {}) if sources is not None else None)
     except _SOURCE_ERRORS:
         prices, link = {}, None
-    peers = _peer_check(issuer, user_agent) if include_peers and link and not pauses else None
+    peers = None
+    if include_peers and link and not pauses:
+        if verify_positions:
+            verify_positions()
+        peers = _peer_check(issuer, user_agent)
     now = _now()
     notes = load_company_notes(CompanyNotesScope(profile_key, ticker, cik), project_root=project_root)
     context = build_online_research_context(financial, prices, peers, link, ticker=ticker,
@@ -178,50 +187,73 @@ def _refresh_one(issuer, directory, pauses, *, profile_key, project_root, user_a
         if reason := _regression(previous, context, periods):
             return RefreshResult(ticker, "held", reason)
         if previous["source_revision"] == context["source_revision"]:
-            return RefreshResult(ticker, "unchanged", detail, latest[0]["snapshot_id"])
+            return RefreshResult(ticker, "unchanged", detail, latest[0]["snapshot_id"], incomplete=partial)
+    if verify_positions:
+        verify_positions()
     saved = save_research_context(context, **scope)
-    return RefreshResult(ticker, "partial" if partial else "saved", detail, saved["snapshot_id"])
+    return RefreshResult(ticker, "partial" if partial else "saved", detail, saved["snapshot_id"], incomplete=partial)
 
 
-def refresh_holdings(issuers, *, profile_key, project_root, user_agent, include_peers=False, progress=None):
-    """Check a bounded selection sequentially. Only the SEC directory is shared."""
+def refresh_holdings(issuers, *, profile_key, project_root, user_agent, include_peers=False, progress=None,
+                     research_sources=None, verify_positions=None, peer_issuers=()):
+    """Check a bounded selection. The combined action reuses this click's exact Monitor sources."""
     _check_scope(issuers, profile_key, project_root)
-    if not isinstance(user_agent, str) or not user_agent.strip() or not user_agent.isprintable():
+    if (type(include_peers) is not bool or not isinstance(peer_issuers, tuple)
+            or (peer_issuers and include_peers) or any(i not in issuers for i in peer_issuers)):
+        raise ValueError("Verify the exact holdings selected for industry comparisons.")
+    if not usable_sec_identification(user_agent):
         raise ValueError("SEC request identification is required.")
+    if verify_positions:
+        verify_positions()
+    if research_sources is not None and not any("submissions" in row for row in research_sources.values()):
+        return tuple(RefreshResult(i.ticker, "deferred", "No verified SEC filing check. Retry later.") for i in issuers)
     directory = fetch_sec_json_receipt(_DIRECTORY, user_agent=user_agent)
     if directory.get("status") != "ready":
         reason = source_request_message("SEC", directory.get("transport_status")) or "SEC directory unavailable."
         return tuple(RefreshResult(issuer.ticker, "held", reason) for issuer in issuers)
     rows, pauses = [], set()
     for index, issuer in enumerate(issuers, 1):
+        if verify_positions:
+            verify_positions()
         if progress:
             progress(index, issuer.ticker)
+        sources = research_sources.get((issuer.ticker, issuer.sec_cik), {}) if research_sources is not None else None
         if "SEC" in pauses:
             row = RefreshResult(issuer.ticker, "deferred", "SEC access paused. Retry later.")
+        elif sources is not None and "submissions" not in sources:
+            row = RefreshResult(issuer.ticker, "deferred", "No verified SEC filing check. Retry later.")
         else:
             try:
                 row = _refresh_one(issuer, directory, pauses, profile_key=profile_key, project_root=project_root,
-                                   user_agent=user_agent, include_peers=include_peers)
+                                   user_agent=user_agent, include_peers=include_peers or issuer in peer_issuers,
+                                   sources=sources,
+                                   verify_positions=verify_positions)
             except _SOURCE_ERRORS:
                 row = RefreshResult(issuer.ticker, "held", "Research could not be verified or saved. Check this issuer in Workbench.")
         rows.append(row)
     return tuple(rows)
 
 
-def render_holdings_refresh(st, issuers, *, profile_key, project_root):
+def render_holdings_refresh(st, issuers, *, profile_key, project_root, focus=None):
     """Refresh only after an explicit click. Avoid retaining transport payloads in the session."""
     if (not issuers or profile_key != "local" or not _private_evidence_available()
             or not can_workspace_access(profile_key, WorkspaceAction.APPEND)):
         return ()
     user_agent = sec_request_identification(st)
+    key = "holdings-research-" + sha256(repr(issuers).encode()).hexdigest()[:16]
+    if focus is not None:
+        if focus not in issuers:
+            return ()
+        st.session_state[key + "-scope"] = focus
+        st.session_state[key + "-peers"] = False
     if not user_agent:
         st.caption("Enter SEC request identification in Latest filings and prices to refresh financials.")
-        return ()
-    key = "holdings-research-" + sha256(repr(issuers).encode()).hexdigest()[:16]
-    with st.expander("Refresh company research"):
+    with st.expander("Refresh company research", expanded=focus is not None):
         st.caption("Save verified SEC reports and matched Yahoo closes locally. Existing snapshots stay available.")
         choice = st.selectbox("Research scope", [None, *issuers], key=key + "-scope",
                               format_func=lambda item: f"{item.ticker} · CIK {item.sec_cik}" if item else "All holdings")
+        if not user_agent:
+            return ()
         include_peers = st.checkbox("Include industry comparisons", key=key + "-peers",
             help=f"Checks up to {MAX_CANDIDATES} candidates per company. This can take several minutes.")
         if not st.button("Refresh and save research", key=key + "-refresh"):

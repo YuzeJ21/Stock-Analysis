@@ -1,6 +1,7 @@
 """Portfolio research counts use only held identities and no private note content."""
 from dataclasses import replace
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -14,7 +15,9 @@ from src.personal_research_list import (
 from src.research_thesis_journal import append_journal_entry
 from test_company_research_notes import entry
 from test_holdings_analytics import A, B, _prices, _review
-from test_holdings_review_ui import _html, _open, portfolio  # noqa: F401
+from test_holdings_review_ui import _html, _open
+
+pytest_plugins = ("test_holdings_review_ui",)
 
 NOW = datetime(2026, 8, 18, 22, tzinfo=timezone.utc)
 STAMP = "2026-08-18T21:30:00Z"
@@ -34,7 +37,10 @@ def _update(stamp=STAMP):
 def _summary(rows, *, checks=None, updates=None, result=None):
     if checks is None:
         checks = {key: dict(filing_status="checked", filing_success_at=STAMP) for key in (A.identity, B.identity)}
-    return holding_follow_ups(result or _review(_prices()), rows, updates or {}, checks, now=NOW)
+    if result is None:
+        prices = {key: dict(check, last_split=None) for key, check in _prices().items()}
+        result = _review(prices, positions_as_of="2026-08-17")
+    return holding_follow_ups(result, rows, updates or {}, checks, now=NOW)
 
 
 def test_overlapping_follow_ups_count_value_once_and_exclude_unheld_and_reassigned_names():
@@ -45,7 +51,7 @@ def test_overlapping_follow_ups_count_value_once_and_exclude_unheld_and_reassign
             _row(B.ticker, "0000009999", journal_due="2026-08-01"),
             _row("WATCH", "0000009998", note_status="unavailable")]
     summary = _summary(rows, updates={A.identity: _update()})
-    assert summary["flagged"] == (("AAA",), pytest.approx(300 / 525 * 100))
+    assert summary["flagged"] == (("AAA",), pytest.approx(Decimal(30000) / 525))
     assert summary["total"] == 2 and summary["gaps"] == ((), 0)
     assert len(summary["categories"]) == 3
     table = follow_up_table(summary)
@@ -70,6 +76,7 @@ def test_recent_checks_and_verified_submission_baselines_are_distinct(problem):
     summary = _summary([(issuer, evidence, follow), _row(*B.identity)], checks=checks, updates={A.identity: update})
     assert bool(summary["flagged"][0]) == (problem == "old")
     assert ("Filing comparison incomplete" in summary["categories"]) == (problem == "wrong_observation")
+    assert summary["incomplete_checks"] == ({A.identity} if problem == "wrong_observation" else set())
     assert ("Missing filing baseline" in summary["categories"]) == (problem == "wrong_cik")
     assert ("SEC check needed" in summary["categories"]) == (problem in ("old", "outage", "future"))
 
@@ -84,8 +91,22 @@ def test_incomplete_prices_leave_tasks_visible_without_partial_weights_or_histor
     assert _summary(rows, result=dict(_review(_prices()), historical=True)) is None
 
 
+@pytest.mark.parametrize("gap", ["split", "newer_sheet"])
+def test_unverified_basket_keeps_follow_ups_but_never_assigns_weight(gap):
+    rows = [_row(*A.identity, journal_due="2026-08-17"), _row(*B.identity, note_status="unavailable")]
+    prices = {key: dict(check, last_split=None) for key, check in _prices().items()}
+    if gap == "split":
+        del prices[B.identity]["last_split"]
+    result = _review(prices, positions_as_of="2026-08-19" if gap == "newer_sheet" else "2026-08-17")
+    summary = _summary(rows, result=result)
+    assert summary["flagged"] == (("AAA",), None) and summary["gaps"] == (("BBB",), None)
+    assert all(weight is None for _, weight in summary["categories"].values())
+
+
 def test_overview_shows_estimated_weight_and_opens_thesis_without_changing_any_file(tmp_path, portfolio):
     tracked, checks = portfolio
+    for check in checks.values():
+        check["last_split"] = None
     issuer = tracked[0]
     path = notes_paths(CompanyNotesScope("local", issuer.ticker, issuer.sec_cik), project_root=tmp_path).journal
     append_journal_entry(path, entry("local", issuer.ticker))
@@ -112,7 +133,7 @@ def test_unverified_metadata_gap_and_new_report_can_coexist_without_double_count
     checks = latest_refresh_status(state, "local")
     checks[B.identity] = dict(filing_status="checked", filing_success_at=STAMP)
     summary = _summary([_row(*A.identity), _row(*B.identity)], checks=checks, updates={A.identity: _update()})
-    assert summary["flagged"] == summary["gaps"] == (("AAA",), pytest.approx(300 / 525 * 100))
+    assert summary["flagged"] == summary["gaps"] == (("AAA",), pytest.approx(Decimal(30000) / 525))
     assert set(summary["categories"]) == {"Filings since baseline", "Filing comparison incomplete"}
 
 

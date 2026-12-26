@@ -82,6 +82,30 @@ def test_exact_direct_periods_include_qualified_earnings_yoy_and_cash(tmp_path):
     assert "0.89" not in markup
 
 
+@pytest.mark.parametrize("form,document", [("10-K/A", "change.htm"), ("10-K", "other.htm"),
+                                           ("10-K/A", "")])
+def test_new_prior_year_evidence_holds_only_growth_across_financials_and_kpis(tmp_path, form, document):
+    from src import holdings_kpi_review
+
+    def prior_change(facts, filings):
+        filings.append(dict(_filing("2024-12-31", "2026-05-01", "0000001234-26-000038", form),
+                            primaryDocument=document))
+
+    saved = _snapshot(_context())
+    inventory = _context(prior_change)["filing_inventory"]
+    rows = _periods(saved, inventory=inventory)
+    annual = rows["annual"]
+    assert annual.revenue == 150 and rows["quarterly"].revenue == 130
+    assert annual.revenue_yoy_pct is None and annual.prior_source is None
+    assert annual.prior_operating_margin_pct is None
+    assert "Prior filing" in annual.prior_issue
+    cells = holdings_kpi_review._cells(FICT, "revenue", saved, inventory, NOW.date())
+    assert "USD 150.00" in cells and annual.prior_issue in cells and "+25.00%" not in cells
+    app = _render(tmp_path, snapshots={KEY: saved}, inventories={KEY: inventory})
+    app.radio[0].set_value("Fiscal year").run()
+    assert not app.exception and annual.prior_issue in _text(app) and "+25.00%" not in _text(app)
+
+
 @pytest.mark.parametrize("issue", ["profile", "issuer", "checksum", "receipt", "future", "empty"])
 def test_no_financial_substitution_on_failed_checks(issue):
     data = _context()
@@ -99,6 +123,54 @@ def test_no_financial_substitution_on_failed_checks(issue):
     assert not _periods(None if issue == "empty" else saved)
 
 
+@pytest.mark.parametrize("fault", ["damaged", "other issuer", "empty", "future"])
+def test_supplied_invalid_inventory_cannot_reinstate_saved_financials_or_kpi(fault):
+    from src.holdings_kpi_review import threshold_reading
+
+    context = _context()
+    saved = _snapshot(context)
+    inventory = context["filing_inventory"]
+    if fault == "damaged":
+        inventory = dict(inventory, packet_digest="0" * 64)
+    elif fault == "other issuer":
+        inventory = _other_issuer(context)["filing_inventory"]
+    elif fault == "empty":
+        inventory = {}
+    else:
+        from test_holdings_valuation import reseal_inventory
+        inventory = reseal_inventory(dict(inventory, observed_at=(NOW + timedelta(days=1)).isoformat()))
+    assert not _periods(saved, inventory=inventory)
+    hit, detail, url = threshold_reading(FICT, "revenue", ("Quarter above", "120"), saved, inventory, NOW.date())
+    assert hit is None and not url and "could not be verified" in detail
+    assert _periods(saved)["quarterly"].revenue == 130
+
+
+def test_bad_filing_inventory_holds_only_that_company_until_rechecked(tmp_path):
+    context = _context()
+    saved = {KEY: _snapshot(context), (OTHER.ticker, OTHER.sec_cik): _snapshot(_other_issuer(context))}
+    bad = dict(context["filing_inventory"], packet_digest="f" * 64)
+    app = _render(tmp_path, issuers=(FICT, OTHER), snapshots=saved, inventories={KEY: bad})
+    html = _text(app)
+    assert "could not be verified" in html and "000000123425000003" not in html
+    assert "MOCK" in html and "0.89" in html
+    app.session_state.inventories = {KEY: context["filing_inventory"]}
+    app.run()
+    assert not app.exception and "000000123425000003" in _text(app)
+
+
+def test_another_filing_for_the_current_quarter_holds_that_period_even_when_the_latest_anchor_is_identical():
+    from test_online_filing_context import _filing
+
+    def additional_version(facts, filings):
+        filings.append(_filing("2025-09-30", "2025-10-31", "0000001234-25-000057", "10-Q"))
+
+    saved = _snapshot(_context())
+    inventory = _context(additional_version)["filing_inventory"]
+    assert inventory["latest"]["quarterly"] == saved["context"]["filing_inventory"]["latest"]["quarterly"]
+    periods = _periods(saved, inventory=inventory)
+    assert "quarterly" not in periods and periods["annual"].net_income == 24
+
+
 def test_earnings_use_their_own_proof_and_yoy_requires_matching_definition():
     data = _context()
     trend = data["business_trend"]
@@ -107,6 +179,7 @@ def test_earnings_use_their_own_proof_and_yoy_requires_matching_definition():
     old["fields"]["revenue"]["concept"] = "RevenueFromContractWithCustomerExcludingAssessedTax"
     rows = _periods(_snapshot(data))
     assert rows["annual"].revenue_yoy_pct is None and rows["annual"].net_income == 24
+    assert rows["annual"].prior_operating_margin_pct is None
     assert rows["quarterly"].revenue == 130
     assert rows["quarterly"].diluted_eps is None and rows["quarterly"].net_income is None
 

@@ -1,6 +1,7 @@
 """Private, explicit SEC disclosure inspection in Financial Trends."""
 from __future__ import annotations
 
+from decimal import Decimal
 from html import escape
 
 from src.personal_research_list import personal_research_list_enabled
@@ -56,7 +57,7 @@ def _calculated(drivers):
             groups.setdefault(key, {}).setdefault(item.label, []).append(item)
     results = []
     for (dimensions, start, end, currency, taxonomy), facts in groups.items():
-        if len(facts.get('Revenue', [])) != 1:
+        if len(facts.get('Revenue', [])) != 1 or (dimensions, taxonomy, 'Revenue') in drivers.conflicted_metrics:
             continue
         revenue = facts['Revenue'][0]
         if revenue.value <= 0:
@@ -72,6 +73,9 @@ def _calculated(drivers):
         if (len(dimensions) != 1 or dimensions[0][3] != 'AutomotiveMember'
                 or revenue.row_label != 'total automotive revenues' or revenue.statement is None):
             continue
+        if any((dimensions, taxonomy, metric) in drivers.conflicted_metrics
+               for metric in ('Gross profit', 'Cost of revenue', 'Cost of goods and services')):
+            continue
         cost_items = facts.get('Cost of revenue', []) + facts.get('Cost of goods and services', [])
         if (len(cost_items) != 1 or cost_items[0].value < 0 or cost_items[0].statement != revenue.statement
                 or cost_items[0].row_label != 'total automotive cost of revenues'):
@@ -81,6 +85,8 @@ def _calculated(drivers):
             results.append(('Gross margin', _member_label(revenue), 100 * (revenue.value-cost.value)/revenue.value,
                             '(Revenue − cost) ÷ revenue', (revenue, cost)))
         credits_scope = ((*dimensions[0][:3], 'AutomotiveRegulatoryCreditsMember'),)
+        if (credits_scope, taxonomy, 'Revenue') in drivers.conflicted_metrics:
+            continue
         candidates = groups.get((credits_scope, start, end, currency, taxonomy), {}).get('Revenue', [])
         if (len(candidates) == 1 and revenue.value > candidates[0].value
                 and candidates[0].statement == revenue.statement
@@ -94,16 +100,28 @@ def _calculated(drivers):
     return results
 
 
+def _year_change(item, previous):
+    if not previous:
+        return '—'
+    new, old = Decimal(str(item.value)), Decimal(str(previous.value))
+    if item.unit == '%':
+        return f'{new - old:+,.2f} pp'
+    if old <= 0:
+        return '—'
+    return f'{new / old - 1:+,.2%}'
+
+
 def drivers_html(drivers: OperatingDrivers, *, filter_text=''):
     needle = filter_text.strip().casefold()
     visible = [(item, previous) for item, previous in drivers.rows if needle in
                f'{_member_label(item)} {item.label} {_definitions(item)}'.casefold()]
     parts = ['<div style="overflow-x:auto"><table><thead><tr><th>Reported measure</th>'
-             '<th>Selected period</th><th>Prior year in this filing</th></tr></thead><tbody>']
+             '<th>Selected period</th><th>Prior year in this filing</th><th>Yearly change</th></tr></thead><tbody>']
     for item, previous in visible[:100]:
         parts.append(f'<tr><th scope="row">{escape(_member_label(item))} · {escape(item.label)} '
                      f'({escape(item.unit)})<br><small>{_definitions(item)}</small></th>'
-                     f'<td>{_link(drivers.source, item)}</td><td>{_link(drivers.source, previous)}</td></tr>')
+                     f'<td>{_link(drivers.source, item)}</td><td>{_link(drivers.source, previous)}</td>'
+                     f'<td>{_year_change(item, previous)}</td></tr>')
     parts.append('</tbody></table></div>')
     if len(visible) > 100:
         parts.append(f'<p>Showing 100 of {len(visible)}. Narrow the filter to see additional results.</p>')

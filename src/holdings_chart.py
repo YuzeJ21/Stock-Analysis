@@ -37,7 +37,8 @@ def render_price_path(st, result, checks, benchmarks, *, window="21"):
         path = paths.get(position.ticker)
         if not path or path["sec_cik"] != position.sec_cik or path["shares"] != position.shares:
             return False
-        prices, _ = _checked_prices(position, checks.get(position.identity), as_of,
+        # The price date is the end of the chart. Its receipt can be later.
+        prices, _ = _checked_prices(position, checks.get(position.identity), as_of, now=datetime.now(timezone.utc),
                                     historical=result.get("historical", False),
                                     positions_as_of=result.get("positions_as_of"))
         if prices is None or row["reason"] or prices.iloc[-1] != row["close"]:

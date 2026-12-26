@@ -19,6 +19,8 @@ from src.sec_association_receipt import _json_object
 
 
 HISTORY_LIMIT = 40
+# Keep a full quarter plus room for the closes surrounding a results announcement.
+CLOSE_HISTORY_LIMIT = 90
 _MAX_BYTES = MAX_TRACKED_ISSUERS * (MAX_NORMALIZED_BYTES + 128 * 1024)
 _SCHEMA = "personal-monitor-v1"
 _RESTRICTIONS = "personal-monitor-restrictions-v1"
@@ -42,7 +44,7 @@ def quote_evidence(profile, prices):
             or any(not isinstance(item, dict) or not _iso_date(item.get("date")) for item in events)):
         return None, None
     since = max((split["date"] for split in events), default=None)
-    included = [bar for bar in prices["bars"][-35:] if since is None or bar["date"] >= since]
+    included = [bar for bar in prices["bars"][-CLOSE_HISTORY_LIMIT:] if since is None or bar["date"] >= since]
     if not included:
         # On a split day before the first completed close, every available bar
         # can still belong to the old share basis.
@@ -202,7 +204,7 @@ def _decode(record, issuer, now):
                 or (entry["price_status"] in {"checked", "stale"}
                     and profile["observed_at"] != entry["filing_attempt_at"])
                 or prices["observed_at"] != entry["price_success_at"]
-                or _utc_timestamp(profile["observed_at"]) > now or len(prices["bars"]) > 35
+                or _utc_timestamp(profile["observed_at"]) > now or len(prices["bars"]) > CLOSE_HISTORY_LIMIT
                 or prices["adjustment_basis"] != "provider_close_adjustment_basis_unverified"):
             raise ValueError("Invalid Monitor quote")
         boundary = quote.get("last_split")

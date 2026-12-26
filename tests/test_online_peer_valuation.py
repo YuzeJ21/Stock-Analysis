@@ -95,6 +95,18 @@ def test_hand_checked_comparison_keeps_actual_sources_and_does_not_promote_saved
     assert c==before and not {'score','target_price','recommendation','peer_ready'} & set(v)
 
 
+def test_accepted_multiples_distinguish_an_empty_split_check_from_the_latest_disclosed_split():
+    packet = collection()
+    packet['issuers'][0]['prices']['splits'] = [
+        dict(date='2025-11-03', numerator=2, denominator=1),
+        dict(date='2025-12-15', numerator=3, denominator=1),
+    ]
+    result = build(packet)
+    assert result['status'] == 'research_comparison'
+    assert result['subject']['last_split'] == '2025-12-15'
+    assert all(row['last_split'] is None for row in result['peers'])
+
+
 def test_filing_agent_accession_prefix_is_not_mistaken_for_issuer_cik():
     assert build()['peer_count']==3
 

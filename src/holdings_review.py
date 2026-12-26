@@ -1,6 +1,16 @@
 """Presentation for a read-only, dated review of locally entered holdings."""
 from html import escape
 
+from src.holdings_concentration import stock_values, stock_weights
+
+
+def exact_usd(value, *, signed=False):
+    """Display Decimal price thresholds without rounding past a sub-cent limit."""
+    prefix = "−" if value < 0 else "+" if signed and value > 0 else ""
+    value = abs(value)
+    amount = f"{value:,.2f}" if value == round(value, 2) else f"{value.normalize():,f}"
+    return f"{prefix}${amount}"
+
 
 def money(v, *, signed=False):
     if v is None:
@@ -40,6 +50,8 @@ border-bottom:1px solid var(--hp-line);color:inherit;white-space:nowrap}
 background:var(--terminal-panel,#fff);box-shadow:1px 0 var(--hp-line)}
 .hp-review .hp-scroll thead th,.hp-review .hp-scroll thead th:first-child{background:var(--hp-soft)}
 .hp-review .hp-scroll tbody tr:last-child>*{border-bottom:0}
+.hp-review .hp-alerts td:last-child{
+white-space:normal;text-align:left;min-width:16rem}
 .hp-review .hp-scroll td.hp-loss{color:#a43d27}
 .hp-review .hp-scroll td.hp-gain{color:#106246}
 .hp-review .hp-notice{border-left:3px solid #327e66;padding:.45rem .8rem;margin:.6rem 0;line-height:1.5}
@@ -100,19 +112,26 @@ def overview(result):
               "Verify Monitor history" if result.get("history_unverified") else result["as_of"] or "Check price dates"),
         _card("Unrealized change", money(totals["pnl"], signed=True), pnl_context),
         _card("21-session price return", pct(h["return_pct"]), money(h["pnl"], signed=True)),
-        _card("21-session volatility", pct(totals["volatility_pct"], signed=False), "Annualized · historical"),
+        _card("21-session volatility", pct(totals["volatility_pct"], signed=False),
+              "Annualized estimate · Split checks missing" if result["unknown_splits"] else "Annualized · historical"),
     ]
     html = '<div class="hp-cards">' + "".join(cards) + "</div>"
+    weights = stock_weights(result)
     if not result["reason"]:
-        biggest = max(rows, key=lambda row: row["weight_pct"])
-        html += (f'<div class="hp-notice">{_e(biggest["ticker"])} accounts for '
-                 f'<strong>{pct(biggest["weight_pct"], signed=False)}</strong> of the stocks shown. '
-                 f'A 10% move in that holding changes their combined value by '
-                 f'{money(biggest["value"] * 0.1)} if all other prices stay flat.</div>')
+        values = stock_values(rows)
+        biggest = max(values.values())
+        names = [ticker for ticker, value in values.items() if value == biggest]
+        leader = _e(", ".join(names)) + (" accounts for" if len(names) == 1 else " are tied at")
+        each = " each" if len(names) > 1 else ""
+        holding = "that holding" if len(names) == 1 else "any one of them"
+        html += (f'<div class="hp-notice">{leader} '
+                 f'<strong>{pct(weights[names[0]], signed=False)}</strong>{each} of the stocks shown. '
+                 f'A 10% move in {holding} changes the combined stock value by '
+                 f'{money(biggest / 10)} if all other prices stay flat.</div>')
     html += _table("Position values and cost basis", ("Holding", "Shares", "Cost / share", "Price date", "Close", "Value",
                    "Weight", "Unrealized", "Return on cost"), [
         (r["ticker"], f'{r["shares"]:,}', money(r["cost_basis"]), r["date"] or "—", money(r["close"]), money(r["value"]),
-         pct(r["weight_pct"], signed=False), money(r["pnl"], signed=True), pct(r["pnl_pct"])) for r in rows])
+         pct(weights.get(r["ticker"]), signed=False), money(r["pnl"], signed=True), pct(r["pnl_pct"])) for r in rows])
     # The whole history was withheld, so no individual missing-price diagnosis is supported.
     if result.get("history_unverified"):
         return _wrap(html)
@@ -216,13 +235,14 @@ def attribution(horizon, benchmark):
 
 def stress(result, selected=()):
     totals = result["totals"]
-    rows = [(r["ticker"], pct(r["weight_pct"], signed=False), money(r["shock_pnl"], signed=True),
+    weights = stock_weights(result)
+    rows = [(r["ticker"], pct(weights.get(r["ticker"]), signed=False), money(r["shock_pnl"], signed=True),
              pct(r["impact_pct"]), "—" if r["concentrated"] is None else "Above" if r["concentrated"] else "Within")
             for r in result["positions"]]
     group = [r for r in result["positions"] if r["ticker"] in selected]
     if totals["value"] and 1 < len(group) < len(rows):
         rows.append((" + ".join(r["ticker"] for r in group),
-                     pct(sum(r["weight_pct"] for r in group), signed=False),
+                     pct(sum(weights[r["ticker"]] for r in group), signed=False),
                      money(sum(r["shock_pnl"] for r in group), signed=True),
                      pct(sum(r["impact_pct"] for r in group)), "—"))
     rows.append(("All together", "100%" if totals["value"] is not None else "—",
@@ -230,6 +250,9 @@ def stress(result, selected=()):
     html = _table("Price shock", ("Move applied to", "Weight", "Change in value", "Portfolio impact", "Size limit"), rows)
     html += (f'<small>The configured size threshold is {result["concentration_pct"]:g}% of stock value. '
              'This flag measures concentration only. Each individual case holds other positions flat.</small>')
+    if result["unknown_splits"]:
+        html = ("<small>Split checks missing · Verify shares and cost per share. "
+                "Price shocks and any correlations are estimates.</small>" + html)
     if result["correlations"]:
         html += '<h4>Co-movement over 21 sessions</h4>' + _table(
             "Daily return correlations", ("Pair", "Correlation", "Both down"),

@@ -1,0 +1,445 @@
+"""Only synthetic owner estimates and local SEC fixtures, with no external transport."""
+
+from dataclasses import replace
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from hashlib import sha256
+import json
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from src import holdings_expectations as review
+from src.online_research_context_store import _snapshot
+from test_holdings_fundamentals import FICT, KEY, NOW, OTHER, _context
+from test_holdings_profile import _add, _position, _save
+from test_online_filing_context import _filing
+
+
+BEFORE = datetime(2025, 6, 30, 16, tzinfo=timezone.utc)
+ENTRY = review.Expectation(*KEY, "2025-07-01", "2025-09-30", "NetIncomeLoss", "10", BEFORE.isoformat())
+
+
+def _held(root):
+    tracked = _add(root)
+    _save(root, tracked, (_position(tracked[0]),))
+    return tracked
+
+
+def _path(root):
+    return root / "outputs/local/personal-research-lists" / review._FILE
+
+
+def _record(root, revision=None, entry=ENTRY):
+    return review._save(root, (KEY,), revision, KEY, entry.start, entry.end, entry.basis, entry.usd)
+
+
+def _app():
+    from pathlib import Path
+
+    import streamlit as st
+
+    from src.holdings_expectations import render_expectations
+    state = st.session_state
+    state["hp-expectations"] = True
+    render_expectations(st, state.issuers, state.snapshots, today=state.today, profile_key="local",
+                        inventories={}, project_root=Path(state.root))
+
+
+def _open(root, today, snapshots=None, issuers=(FICT,)):
+    app = AppTest.from_function(_app, default_timeout=15)
+    for key, value in dict(issuers=issuers, today=today, snapshots=snapshots or {}, root=str(root)).items():
+        app.session_state[key] = value
+    app.run()
+    assert not app.exception
+    return app
+
+
+def _text(app):
+    return " ".join(w.value for w in [*app.caption, *app.markdown, *app.warning])
+
+
+def test_online_free_form_requires_explicit_save_and_shows_verified_result_after_reopening(tmp_path, monkeypatch):
+    _held(tmp_path)
+    path = _path(tmp_path)
+    original = {p: p.read_bytes() for p in path.parent.iterdir()}
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    app = _open(tmp_path, BEFORE.date())
+    app.date_input[0].set_value(date.fromisoformat(ENTRY.start))
+    app.date_input[1].set_value(date.fromisoformat(ENTRY.end))
+    app.text_input[0].set_value("10")
+    assert not path.exists()
+    app.button[0].click().run()
+    assert not app.exception and app.success
+    assert "Waiting for the quarter to close" in _text(app)
+    assert review.expectations(tmp_path)[0] == (ENTRY,)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert {p: p.read_bytes() for p in path.parent.iterdir() if p != path} == original
+    saved = path.read_bytes()
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    snapshots = {KEY: _snapshot(_context())}
+    text = _text(_open(tmp_path, NOW.date(), snapshots))
+    assert "Analyst consensus is unavailable" in text and "2025-06-30 16:00:00 UTC" in text
+    assert "Reported USD 13 · Difference +3 (+30.00%)" in text
+    assert "000000123425000003/report.htm" in text and "Observed 2026-10-30" in text
+    assert "USD 10" not in _text(_open(tmp_path, NOW.date(), snapshots, (OTHER,)))
+    assert path.read_bytes() == saved
+
+
+def test_lock_reason_and_thesis_then_reopen_after_revision_without_rewriting_either_record(tmp_path, monkeypatch):
+    from src.company_research_notes import CompanyNotesScope, notes_paths
+    from src.research_thesis_journal import append_journal_entry
+    from test_company_research_notes import entry
+
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    path = notes_paths(CompanyNotesScope("local", *KEY), project_root=tmp_path).journal
+    original = replace(entry("local"), recorded_at="2025-05-01T14:00:00Z", effective_at="2025-05-01T14:00:00Z",
+                       summary="Renewals keep contribution stable.")
+    append_journal_entry(path, original)
+    journal = path.read_bytes()
+    reason = "Renewals cover fixed costs."
+    alternative = "A temporary rebate could explain the same result."
+    app = _open(tmp_path, BEFORE.date())
+    app.date_input[0].set_value(date.fromisoformat(ENTRY.start))
+    app.date_input[1].set_value(date.fromisoformat(ENTRY.end))
+    app.text_input[0].set_value("10")
+    app.text_input[1].set_value(reason)
+    app.text_input[2].set_value(alternative)
+    app.checkbox[0].check()
+    assert not _path(tmp_path).exists()
+    app.button[0].click().run()
+    assert not app.exception and app.success and not any(t.value for t in app.text_input)
+    assert path.read_bytes() == journal
+    (locked,), version = review.expectations(tmp_path)
+    assert locked.reason == reason and locked.alternative == alternative and locked.thesis_ref
+    assert original.summary.encode() not in _path(tmp_path).read_bytes()
+    newer = replace(original, entry_id="new", supersedes_entry_id=original.entry_id,
+                    recorded_at="2025-07-01T17:00:00Z", summary="Pricing is the new driver.")
+    append_journal_entry(path, newer)
+    before = path.read_bytes(), _path(tmp_path).read_bytes()
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    with pytest.raises(ValueError):
+        review._save(tmp_path, (KEY,), version, KEY, "2027-01-01", "2027-03-31", "Revenues", "100",
+                     thesis_ref=locked.thesis_ref)
+
+    def history():
+        case = _open(tmp_path, NOW.date(), {KEY: _snapshot(_context())})
+        return " ".join(t.value for t in case.text if not t.value.startswith("Current thesis"))
+
+    text = history()
+    assert all(s in text for s in (reason, alternative, original.summary))
+    assert newer.summary not in text
+    assert (path.read_bytes(), _path(tmp_path).read_bytes()) == before
+    path.unlink()
+    text = history()
+    assert reason in text and "Linked thesis unavailable" in text and original.summary not in text
+    assert _path(tmp_path).read_bytes() == before[1]
+
+
+def test_thesis_link_is_optional_and_cannot_follow_another_issuer_or_a_future_revision(tmp_path, monkeypatch):
+    from src.company_research_notes import CompanyNotesScope, notes_paths
+    from src.research_thesis_journal import append_journal_entry
+    from test_company_research_notes import entry
+
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    other = (FICT.ticker, OTHER.sec_cik)
+    thesis = replace(entry("local"), recorded_at=BEFORE.isoformat(), effective_at=BEFORE.isoformat())
+    for identity in (KEY, other):
+        append_journal_entry(notes_paths(CompanyNotesScope("local", *identity), project_root=tmp_path).journal, thesis)
+    assert review._current_thesis(tmp_path, KEY, BEFORE.replace(hour=15)) == ("", None)
+    other_ref, _ = review._current_thesis(tmp_path, other, BEFORE)
+    assert other_ref and other_ref != review._current_thesis(tmp_path, KEY, BEFORE)[0]
+    with pytest.raises(ValueError):
+        review._save(tmp_path, (KEY,), None, KEY, ENTRY.start, ENTRY.end, ENTRY.basis, ENTRY.usd, thesis_ref=other_ref)
+    assert not _path(tmp_path).exists()
+    _record(tmp_path)
+    app = _open(tmp_path, BEFORE.date())
+    history = next(s for s in app.selectbox if s.label == "Saved expectations")
+    history.select(history.options[1]).run()
+    assert not app.exception and "No reasoning or thesis was linked" in _text(app)
+    assert not any("Linked thesis" in t.value for t in app.text)
+
+
+def test_old_estimates_remain_unlinked_after_saving_a_new_reason(tmp_path, monkeypatch):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    _record(tmp_path)
+    old = json.loads(_path(tmp_path).read_bytes())
+    assert old["schema"] == "holding-expectations-v1" and "reason" not in old["entries"][0]
+    _, version = review.expectations(tmp_path)
+    review._save(tmp_path, (KEY,), version, KEY, ENTRY.start, ENTRY.end, "Revenues", "30", reason="Price mix")
+    rows, _ = review.expectations(tmp_path)
+    assert rows[0] == ENTRY and rows[1].reason == "Price mix"
+    updated = json.loads(_path(tmp_path).read_bytes())
+    assert updated["entries"][0] == old["entries"][0]
+    assert updated["schema"] == "holding-expectations-v2"
+    for changes in (dict(reason="a\nb"), dict(reason=" " * 50), dict(alternative="x" * 321),
+                    dict(thesis_ref="not a revision"), dict(reason=None)):
+        with pytest.raises(ValueError):
+            replace(ENTRY, **changes)
+
+
+def test_continue_a_quarter_in_the_same_session_without_retyping_dates_or_carrying_amount(tmp_path, monkeypatch):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    app = _open(tmp_path, BEFORE.date())
+    app.date_input[0].set_value(date.fromisoformat(ENTRY.start))
+    app.date_input[1].set_value(date.fromisoformat(ENTRY.end))
+    app.text_input[0].set_value("10")
+    app.button[0].click().run()
+    assert not app.exception and app.success and not app.text_input[0].value
+    coverage = next(n.proto.body for n in app.get("html") if "Estimate coverage" in n.proto.body)
+    assert "2025-07-01 to 2025-09-30" in coverage and "Net income" in coverage and "Open" in coverage
+    quarter = next(s for s in app.selectbox if s.label == "Fiscal dates")
+    quarter.select(quarter.options[1]).run()
+    assert not app.exception and not app.date_input and not app.text_input[0].value
+    figure = next(s for s in app.selectbox if s.label == "US GAAP figure")
+    assert "Net income" not in figure.options and "Revenue" in figure.options
+    assert review.expectations(tmp_path)[0] == (ENTRY,)
+    app.text_input[0].set_value("120")
+    app.button[0].click().run()
+    assert not app.exception and app.success and not any(s.label == "Fiscal dates" for s in app.selectbox)
+    assert review.expectations(tmp_path)[0] == (ENTRY, replace(ENTRY, basis="Revenues", usd="120"))
+
+
+def test_no_open_dates_inferred_for_missing_sold_changed_or_expired_holdings(tmp_path, monkeypatch):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    _record(tmp_path)
+    app = _open(tmp_path, BEFORE.date(), issuers=(FICT, OTHER))
+    panel = next(n.proto.body for n in app.get("html") if "Estimate coverage" in n.proto.body)
+    assert "MOCK" in panel and "No dates entered" in panel
+    for issuers in ((OTHER,), (replace(FICT, sec_cik=OTHER.sec_cik),)):
+        app = _open(tmp_path, BEFORE.date(), issuers=issuers)
+        assert not any("Estimate coverage" in n.proto.body for n in app.get("html"))
+    cutoff = datetime(2025, 9, 30, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(review, "_now", lambda: cutoff)
+    app = _open(tmp_path, cutoff.date())
+    assert not any("Estimate coverage" in n.proto.body for n in app.get("html"))
+    assert "Waiting for the quarter to close" in _text(app)
+
+
+def test_reference_before_locking_follows_the_selected_issuer_and_clears_drafts(tmp_path, monkeypatch):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    saved = _snapshot(_context())
+    app = _open(tmp_path, NOW.date(), {KEY: saved}, (FICT, OTHER))
+    assert "Latest saved 10-Q definitions" in _text(app)
+    assert "2025-07-01 to 2025-09-30" in _text(app) and "000000123425000003/report.htm" in _text(app)
+    assert "Revenue (Revenues)" in _text(app) and "Net income (NetIncomeLoss)" in _text(app)
+    app.text_input[0].set_value("54321")
+    app.text_input[1].set_value("Only for the first business")
+    app.text_input[2].set_value("Only for its original estimate")
+    app.selectbox[0].select((OTHER.ticker, OTHER.sec_cik)).run()
+    assert not app.exception and not any(t.value for t in app.text_input)
+    assert "Latest saved 10-Q definitions" not in _text(app) and not _path(tmp_path).exists()
+
+
+def test_reference_withholds_newer_or_amended_quarters_and_respects_observation_time():
+    def mutate(facts, filings):
+        filings.append(_filing("2025-09-30", "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    def newer(facts, filings):
+        filings.append(_filing("2026-03-31", "2026-05-01", "0000001234-26-000039", "10-Q"))
+
+    def ambiguous(facts, filings):
+        filings.append(_filing("2025-10-26", "2025-10-28", "0000001234-25-000003", "8-K", items="2.02"))
+
+    saved = _snapshot(_context())
+    for checked, cutoff in ((_context(mutate)["filing_inventory"], NOW), (_context(newer)["filing_inventory"], NOW),
+                            (_context(ambiguous)["filing_inventory"], NOW),
+                            (None, NOW.replace(hour=0)), ({}, NOW)):
+        result, reason = review._direct_quarter(FICT, saved, checked, cutoff)
+        assert result is None and reason
+    result, _ = review._direct_quarter(FICT, saved, None, NOW)
+    assert result.matches(ENTRY)
+    assert not result.matches(replace(ENTRY, sec_cik=OTHER.sec_cik))
+
+
+def test_immutable_rows_reject_stale_saves_changes_in_holdings_and_backdating(tmp_path, monkeypatch):
+    issuers = _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    _record(tmp_path)
+    _, revision = review.expectations(tmp_path)
+    revenue = replace(ENTRY, basis="Revenues", usd="120")
+    for old_revision, new in ((None, revenue), (revision, replace(revenue, start="2025-07-02")),
+                              (revision, replace(ENTRY, usd="42")),
+                              (revision, replace(ENTRY, basis="ProfitLoss"))):
+        with pytest.raises(ValueError):
+            _record(tmp_path, old_revision, new)
+    assert _record(tmp_path, revision, revenue) == (ENTRY, revenue)
+    rows, revision = review.expectations(tmp_path)
+    assert rows == (ENTRY, revenue)
+    original = _path(tmp_path).read_bytes()
+    future = replace(ENTRY, start="2025-10-01", end="2025-12-31")
+    monkeypatch.setattr(review, "_now", lambda: datetime(2025, 12, 31, tzinfo=timezone.utc))
+    with pytest.raises(ValueError):
+        _record(tmp_path, revision, future)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    _save(tmp_path, issuers, ())
+    with pytest.raises(ValueError):
+        _record(tmp_path, revision, future)
+    assert _path(tmp_path).read_bytes() == original
+
+
+@pytest.mark.parametrize("change", [dict(usd="NaN"), dict(usd="2e6"), dict(usd="123.456"), dict(basis="EBITDA"),
+                                    dict(start="2025-01-03"), dict(end="2025-12-31"), dict(saved_at=NOW.isoformat())])
+def test_require_plain_usd_exact_supported_basis_and_future_direct_quarter(change):
+    with pytest.raises(ValueError):
+        replace(ENTRY, **change)
+
+
+def test_in_progress_estimate_has_distinct_timing_and_is_locked_before_the_closing_date(tmp_path, monkeypatch):
+    _held(tmp_path)
+    clock = datetime(2025, 9, 29, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(review, "_now", lambda: clock)
+    saved, = _record(tmp_path)
+    assert saved.saved_at == clock.isoformat()
+    assert "During the quarter" in _text(_open(tmp_path, clock.date()))
+    monkeypatch.setattr(review, "_now", lambda: datetime(2025, 9, 30, 0, tzinfo=timezone.utc))
+    previous = _path(tmp_path).read_bytes()
+    with pytest.raises(ValueError):
+        _record(tmp_path, review.expectations(tmp_path)[1], replace(ENTRY, basis="Revenues"))
+    assert _path(tmp_path).read_bytes() == previous
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(_context())})
+    assert "During the quarter" in _text(app) and "Difference +3" in _text(app)
+
+
+@pytest.mark.parametrize("damage", ("checksum", "future_clock", "symlink", "permissions"))
+def test_untrusted_records_prevent_read_or_overwrite(tmp_path, monkeypatch, damage):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    _record(tmp_path)
+    path = _path(tmp_path)
+    if damage == "symlink":
+        other = path.rename(path.with_suffix(".backup"))
+        path.symlink_to(other)
+    elif damage == "permissions":
+        path.chmod(0o644)
+    else:
+        packet = json.loads(path.read_bytes())
+        packet["entries"][0]["saved_at"] = "2025-06-30T19:00:00+00:00"
+        if damage == "future_clock":
+            packet.pop("sha256")
+            packet["sha256"] = sha256(review._json(packet)).hexdigest()
+        path.write_bytes(review._json(packet))
+    original = path.read_bytes()
+    with pytest.raises(ValueError):
+        review.expectations(tmp_path)
+    with pytest.raises(ValueError):
+        _record(tmp_path)
+    assert path.read_bytes() == original
+
+
+def test_only_exact_quarter_issuer_observation_and_us_gaap_definition_compare():
+    saved = _snapshot(_context())
+
+    def result(entry=ENTRY, issuer=FICT, snapshot=saved, inventory=None, today=NOW.date()):
+        return review._comparison(entry, issuer, snapshot, inventory, today)
+
+    assert "Reported USD 130 · Difference +10 (+8.33%)" in result(replace(ENTRY, usd="120", basis="Revenues"))
+    for target, delta in (("-1", "+14"), ("0", "+13")):
+        text = result(replace(ENTRY, usd=target))
+        assert f"Difference {delta}" in text and "%" not in text
+    for text in (result(replace(ENTRY, start="2025-07-02")), result(replace(ENTRY, basis="ProfitLoss")),
+                 result(replace(ENTRY, basis="SalesRevenueNet")), result(issuer=OTHER),
+                 result(snapshot=dict(saved, snapshot_sha256="0" * 64)), result(inventory={}),
+                 result(today=date(2026, 4, 1)), result(snapshot=None)):
+        assert "Reported USD" not in text
+
+
+@pytest.mark.parametrize("sales, profit, revenue_effect, margin_effect", [
+    ("100", "20", "6.00", "-13.00"),
+    ("140", "10", "-0.71", "3.71"),
+    ("120", "-10", "-0.83", "23.83"),
+    ("130", "0", "0.00", "13.00"),
+    ("120", "13", "1.08", "-1.08"),
+])
+def test_income_gap_reconciles_signed_effects_from_the_two_exact_estimates(sales, profit, revenue_effect, margin_effect):
+    entries = (replace(ENTRY, basis="Revenues", usd=sales), replace(ENTRY, usd=profit))
+    matched = review.expectation_review(FICT, entries, _snapshot(_context()), None,
+                                        now=NOW, baseline=None, incomplete=False)
+    bridge = matched.income_bridge()
+    assert bridge.revenue_effect == Decimal(revenue_effect)
+    assert bridge.margin_effect == Decimal(margin_effect)
+    assert bridge.revenue_effect + bridge.margin_effect == Decimal("13") - Decimal(profit)
+    assert bridge.reported_margin == 10
+
+
+def test_income_gap_needs_both_matches_and_positive_sales_but_preserves_individual_differences():
+    saved = _snapshot(_context())
+    sales = replace(ENTRY, basis="Revenues", usd="100")
+    for candidate in (replace(sales, usd="0"), replace(sales, usd="-1"), replace(sales, basis="SalesRevenueNet"),
+                      replace(sales, start="2025-07-02"), replace(sales, sec_cik=OTHER.sec_cik),
+                      replace(sales, start="2025-04-01", end="2025-06-30", saved_at="2025-03-31T16:00:00Z")):
+        result = review.expectation_review(FICT, (ENTRY, candidate), saved, None,
+                                           now=NOW, baseline=None, incomplete=False)
+        assert result.income_bridge() is None
+        assert any("Difference +3" in line for line in result.lines)
+
+
+def test_income_gap_keeps_the_income_definition_and_withholds_nonpositive_reported_revenue():
+    sales = review.MatchedEstimate(replace(ENTRY, basis="SalesRevenueNet", usd="100"), Decimal(110))
+    profit = review.MatchedEstimate(replace(ENTRY, basis="ProfitLoss", usd="20"), Decimal(18))
+    result = review.ExpectationReview(ENTRY.end, figures=(profit, sales))
+    bridge = result.income_bridge()
+    assert "noncontrolling interests" in bridge.income.label
+    assert bridge.revenue_effect == 2 and bridge.margin_effect == -4
+    for value in (0, -1):
+        assert replace(result, figures=(profit, replace(sales, reported=Decimal(value)))).income_bridge() is None
+    assert replace(result, figures=(profit, profit)).income_bridge() is None
+
+
+def test_prompt_uses_exact_acceptance_and_never_substitutes_an_older_match():
+    saved = _snapshot(_context())
+    instant = datetime(2025, 11, 1, 12, tzinfo=timezone.utc)
+    future = replace(ENTRY, start="2027-01-01", end="2027-03-31")
+    latest = replace(ENTRY, start="2026-01-01", end="2026-03-31")
+    other = replace(latest, sec_cik=OTHER.sec_cik)
+
+    def check(*entries, baseline=None, incomplete=False, now=NOW, inventory=None):
+        return review.expectation_review(FICT, entries, saved, inventory, now=now, baseline=baseline,
+                                         incomplete=incomplete)
+
+    assert check(ENTRY, baseline=instant) is None
+    assert check(future, other) is None
+    assert check(ENTRY, future, other, baseline=instant.replace(hour=11)).lines
+    assert not check(ENTRY, latest).lines and "2026-03-31" in check(ENTRY, latest).gap
+    assert not check(ENTRY, incomplete=True).lines
+    assert not check(ENTRY, now=NOW.replace(hour=0)).lines
+    mismatched = replace(ENTRY, basis="SalesRevenueNet")
+    partial = check(ENTRY, mismatched)
+    assert len(partial.lines) == 1 and "definition" in partial.gap
+
+    def change(facts, filings):
+        filings.append(_filing(ENTRY.end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    amended = check(ENTRY, inventory=_context(change)["filing_inventory"])
+    assert not amended.lines and "amendment" in amended.gap
+
+
+def test_later_quarter_preserves_exact_older_comparison_but_amendment_blocks_affected_period():
+    saved = _snapshot(_context())
+    earlier = replace(ENTRY, start="2025-04-01", end="2025-06-30", saved_at="2025-02-15T20:00:00+00:00")
+
+    def amend(facts, filings):
+        filings.append(_filing(earlier.end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    amended = _context(amend)["filing_inventory"]
+    assert "Reported USD 0 · Difference -10" in review._comparison(earlier, FICT, saved, None, NOW.date())
+    assert "amendment" in review._comparison(earlier, FICT, saved, amended, NOW.date())
+    assert "Reported USD 13" in review._comparison(ENTRY, FICT, saved, amended, NOW.date())
+
+
+@pytest.mark.parametrize("key", ("COMMERCIAL_RESEARCH_MODE", "STOCK_RESEARCH_WORKSPACE_ID"))
+def test_private_profile_gate_blocks_even_a_direct_read_or_save(monkeypatch, key):
+    monkeypatch.setenv(key, "true")
+    review.render_expectations(None, (FICT,), {}, today=NOW.date(), inventories={}, profile_key="local",
+                               project_root=None)
+    with pytest.raises(ValueError):
+        review.expectations(None)
+    with pytest.raises(ValueError):
+        _record(None)

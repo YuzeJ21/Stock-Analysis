@@ -23,7 +23,7 @@ from test_sec_quarterly_history import _quarter_payload
 def sources(tmp_path, monkeypatch):
     _track(tmp_path)
     _track(tmp_path, OTHER)
-    state = dict(calls=[], now=CLOSE_CHECK_TIME, fails={}, directory={
+    state = dict(calls=[], now=CLOSE_CHECK_TIME, fails={}, issuers=(FICT, OTHER), directory={
         str(i): dict(ticker=item.ticker, cik_str=int(item.sec_cik), title=item.title)
         for i, item in enumerate((FICT, OTHER))
     })
@@ -40,7 +40,7 @@ def sources(tmp_path, monkeypatch):
         if url.endswith("company_tickers.json"):
             body = state["directory"]
         else:
-            issuer = next(i for i in (FICT, OTHER) if i.sec_cik in url)
+            issuer = next(i for i in state["issuers"] if i.sec_cik in url)
             if issuer.ticker in state["fails"]:
                 raise HTTPError(url, state["fails"][issuer.ticker], "secret error", None, None)
             raw = state["facts"] if "companyfacts" in url else state["profile"]
@@ -52,7 +52,8 @@ def sources(tmp_path, monkeypatch):
         state["calls"].append(url)
         if state.get("price_failure"):
             raise HTTPError(url, state["price_failure"], "secret error", None, None)
-        return _price_response(symbol=state.get("symbol", "OTHER" if "OTHER" in url else "FICT"))(url)
+        ticker = next(i.ticker for i in state["issuers"] if f"/{i.ticker}?" in url)
+        return _price_response(symbol=state.get("symbol", ticker))(url)
 
     monkeypatch.setattr(online_sec_receipt, "_fetch_raw", sec)
     monkeypatch.setattr(online_company_prices, "_raw_fetch", quote)

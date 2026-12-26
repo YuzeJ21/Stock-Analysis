@@ -48,11 +48,12 @@ def _link(query, text):
     return f'<a target="_self" href="?{escape(urlencode(query))}">{escape(text)}</a>'
 
 
-def _check_state(checked):
+def _check_state(checked, quote):
     if not checked:
         return "not yet checked"
     sources = {checked["filing_status"], checked["price_status"]}
-    if "unavailable" in sources:
+    if ("unavailable" in sources or checked.get("filing_comparison_incomplete")
+            or (checked.get("close_date") and checked["price_status"] == "checked" and not quote.source)):
         return "with source issues"
     if "not_attempted" in sources:
         return "deferred"
@@ -92,7 +93,8 @@ def watchlist_html(rows, updates, checks, *, today):
             continue
         key = issuer.ticker, issuer.sec_cik
         checked = checks.get(key)
-        coverage[_check_state(checked)] += 1
+        quote = price_review(issuer, checked, today)
+        coverage[_check_state(checked, quote)] += 1
         has_baseline = has_filing_baseline(issuer, evidence)
         missing += int(not has_baseline)
         update = FilingUpdates()
@@ -103,7 +105,6 @@ def watchlist_html(rows, updates, checks, *, today):
                 earlier += 1
             else:
                 update = updates.get(key, update)
-        quote = price_review(issuer, checked, today)
         has_prices |= bool(quote.source)
         filed += int(bool(update.periodic or update.current_reports))
         due += int(bool(follow.journal_due and follow.journal_due <= today.isoformat()))
@@ -126,7 +127,7 @@ def watchlist_html(rows, updates, checks, *, today):
         annotations = escape(" · ".join(quote.periods))
         moves = "".join(
             f'<div class="sr-figure sr-change" title="{annotations}"><small class="sr-mobile-label">{n}*</small>'
-            f'{escape(value)}</div>' for n, value in zip(("1 day", "1 week", "1 month"), quote.changes)
+            f'{escape(value)}</div>' for n, value in zip(("1 session", "5 sessions", "21 sessions"), quote.changes)
         )
         lines.append(f'<div class="sr-line"><div class="sr-company"><b>{action}</b><small>{escape(title)}</small></div>'
                      f'<div class="sr-figure sr-close">{amount}<small>{escape(quote.date_label)}</small></div>'
@@ -148,14 +149,14 @@ def watchlist_html(rows, updates, checks, *, today):
     if coverage["not yet checked"] or coverage["deferred"] or coverage["with source issues"]:
         hints.append("Open Latest filings and prices to check your list. No automatic requests.")
     if has_prices:
-        hints.append("* Yahoo USD price changes over 1, 5 and 21 observed closes. Adjustment basis unverified. "
-                     "Dashes indicate a missing or historical comparison.")
+        hints.append("* Yahoo USD price changes require consecutive US trading closes. Adjustment basis unverified. "
+                     "A dash means the comparison is missing, historical or crosses a split.")
     hint = f'<small class="sr-hint">{" ".join(hints)}</small>' if hints else ""
     return (_STYLE + '<section class="sr-brief" aria-label="My watchlist">'
             f'<header><strong>My watchlist</strong><span>{" · ".join(counts)}</span></header>'
             '<div class="sr-line sr-labels"><span>Company</span><span class="sr-figure">Close · USD</span>'
-            '<span class="sr-figure">1 day*</span><span class="sr-figure">1 week*</span>'
-            '<span class="sr-figure">1 month*</span><span class="sr-status">Research</span></div>'
+            '<span class="sr-figure">1 session*</span><span class="sr-figure">5 sessions*</span>'
+            '<span class="sr-figure">21 sessions*</span><span class="sr-status">Research</span></div>'
             + "".join(lines) + hint + '</section>')
 
 

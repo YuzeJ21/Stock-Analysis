@@ -14,7 +14,7 @@ from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holdings_profile import positions_enabled
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_company_prices import completed_regular_session, fetch_benchmark_prices, price_source_url
-from src.personal_refresh_store import _file_revision
+from src.personal_refresh_store import CLOSE_HISTORY_LIMIT, _file_revision
 from src.personal_research_list import _json, _list_directory, _publish_private_file
 from src.sec_association_receipt import _json_object
 from src.source_request_status import source_request_message
@@ -26,7 +26,6 @@ _VENUES = {
 }
 BENCHMARK_TICKERS = tuple(_VENUES)
 _ET = ZoneInfo("America/New_York")
-_LIMIT = 35
 _MAX_BYTES = 16384
 _ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError, RecursionError)
 RESTORE_HISTORY = "Could not verify the saved Yahoo history. Restore a verified copy before comparing."
@@ -114,7 +113,7 @@ def _read(fd, ticker, source, today):
     if len(raw) > _MAX_BYTES or record.pop("sha256", None) != sha256(_json(record)).hexdigest():
         raise ValueError("Invalid benchmark digest")
     _validate(record, ticker, source, today)
-    if len(record["closes"]) > _LIMIT:
+    if len(record["closes"]) > CLOSE_HISTORY_LIMIT:
         raise ValueError("Oversized benchmark history")
     return record
 
@@ -137,7 +136,7 @@ def verify_benchmark_histories(*, profile_key, project_root):
 def _save(record, project_root, today):
     ticker, source = record["ticker"], record["source"]
     _validate(record, ticker, source, today)
-    record["closes"] = record["closes"][-_LIMIT:]
+    record["closes"] = record["closes"][-CLOSE_HISTORY_LIMIT:]
     with _list_directory(project_root, create=True) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         name = _filename(ticker, source)
@@ -241,10 +240,11 @@ def refresh_benchmarks(*, profile_key, project_root, today, fetcher=None, ticker
     return failures
 
 
-def _selected(profile_key, project_root, today):
+def _selected(profile_key, project_root, today, *, replay_end=None):
     ready, limits = {}, {}
-    if not positions_enabled(profile_key):
+    if not positions_enabled(profile_key) or (replay_end is not None and replay_end > today):
         return ready, limits
+    cutoff = replay_end.isoformat() if replay_end else None
     with _list_directory(project_root) as fd:
         if fd is None:
             return ready, limits
@@ -259,14 +259,18 @@ def _selected(profile_key, project_root, today):
             if split:
                 limits[ticker] = f"Yahoo disclosed a split on {split}. Only closes from that date onward qualify."
             try:
-                external = _read(fd, ticker, "external", today)
+                external = _read(fd, ticker, "external", today=None if cutoff else today)
             except _ERRORS:
                 external = None
             for record in (yahoo, external):
                 if not record:
                     continue
-                closes = [bar for bar in record["closes"] if not split or bar[0] >= split]
-                if len(closes) < 2 or not 0 <= (today - _iso_date(closes[-1][0])).days <= CURRENT_MAX_AGE_DAYS:
+                # Apply all known split restrictions even if the fund was refreshed after the stock window.
+                closes = [bar for bar in record["closes"] if (not split or bar[0] >= split)
+                          and (not cutoff or bar[0] <= cutoff)]
+                if len(closes) < 2 or (cutoff and closes[-1][0] != cutoff):
+                    continue
+                if not cutoff and not 0 <= (today - _iso_date(closes[-1][0])).days <= CURRENT_MAX_AGE_DAYS:
                     continue
                 # Prefer Yahoo for equal closing dates. Never splice two sources together.
                 if ticker not in ready or closes[-1][0] > ready[ticker]["closes"][-1][0]:
@@ -283,16 +287,17 @@ def load_benchmarks(*, profile_key, project_root, today):
     return benchmark_review(profile_key=profile_key, project_root=project_root, today=today)[0]
 
 
-def benchmark_review(*, profile_key, project_root, today):
+def benchmark_review(*, profile_key, project_root, today, replay_end=None):
     """Keep the source of each history attached to the same read used for calculations."""
     try:
-        records, limits = _selected(profile_key, project_root, today)
+        records, limits = _selected(profile_key, project_root, today, replay_end=replay_end)
     except _ERRORS:
         return {}, ()
     sources = []
     for ticker, row in records.items():
         label = "Yahoo" if row["source"] == "yahoo" else "Stock Analysis external import"
-        sources.append(f"{ticker} · {label} · {row['closes'][0][0]} to {row['closes'][-1][0]} · {row['source_url']}")
+        observed = f" · observed {row['observed_at']}" if replay_end else ""
+        sources.append(f"{ticker} · {label} · {row['closes'][0][0]} to {row['closes'][-1][0]}{observed} · {row['source_url']}")
     sources.extend(f"{ticker} · {note}" for ticker, note in limits.items())
     return _series(records), tuple(sources)
 

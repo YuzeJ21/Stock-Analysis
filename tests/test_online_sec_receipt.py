@@ -31,10 +31,24 @@ def test_invalid_or_redirected_source_is_withheld(raw, final_url):
     assert 'payload' not in result
 
 
+def test_printable_accented_contact_reaches_only_the_supplied_fetcher():
+    from src.online_sec_receipt import fetch_sec_json_receipt
+
+    calls = []
+
+    def fetch(url, agent):
+        calls.append(agent)
+        return b'{"cik":1234}', {}, url
+
+    contact = "Équipe contact@example.invalid"
+    result = fetch_sec_json_receipt(URL, user_agent=contact, fetcher=fetch, observed_at=OBSERVED)
+    assert result["status"] == "ready" and calls == [contact] and contact not in repr(result)
+
+
 def test_unapproved_url_missing_agent_and_response_size_fail_before_use(monkeypatch):
     from src import online_sec_receipt as source
     def no_fetch(*_): pytest.fail('unexpected network request')
-    for url,agent in [('https://example.invalid/private','Research'),(URL,''),(URL,'x\r\nY:z')]:
+    for url,agent in [('https://example.invalid/private','Research'),(URL,''),(URL,'x\r\nY:z'),(URL,'研究')]:
         assert source.fetch_sec_json_receipt(url,user_agent=agent,fetcher=no_fetch)['status']=='unavailable'
     monkeypatch.setattr(source,'MAX_SEC_RESPONSE_BYTES',128)
     result=source.fetch_sec_json_receipt(URL,user_agent='Research',fetcher=lambda *a:(b'x'*129,{},URL))
