@@ -194,6 +194,8 @@ def test_track_record_separates_wider_ranges_from_better_midpoints_and_counts_mi
     assert any("1 of 2 revised" in w.value for w in app.caption)
     assert any("Both ranges 0 · First only 0 · Latest only 2 · Neither 0" in w.value for w in app.caption)
     assert sum("Above the original ceiling" in w.value for w in app.caption) == 2
+    assert any("2026-03-31" in w.value and "The new width alone" in w.value for w in app.caption)
+    assert any("2025-12-31" in w.value and "The new midpoint alone" in w.value for w in app.caption)
     # Each range includes one reading at its exact boundary, but in different quarters.
     readings[-1] = replace(readings[-1], amount="6")
     readings[-2] = replace(readings[-2], amount="12")

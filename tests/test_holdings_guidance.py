@@ -211,6 +211,18 @@ def test_range_outcome_keeps_inclusive_endpoints_and_ignores_withdrawals(amount,
     assert not guidance._range_outcome(replace(entry, low_usd="", high_usd=""), row, Decimal(amount))
 
 
+def test_personal_coverage_uses_the_range_midpoint_even_when_the_point_is_at_an_endpoint():
+    from test_holdings_expectations import ENTRY
+
+    entry = replace(ENTRY, basis="Revenues", usd="10", low_usd="10", high_usd="30")
+    guide = replace(_guide(), low="10", high="20")
+    for point in ("10", "19", "30"):
+        item = replace(entry, usd=point)
+        assert "Either alone" in guidance._range_outcome(item, guide, Decimal("25"))
+        assert "Both needed" in guidance._range_outcome(item, guide, Decimal("25.01"))
+        assert "change from guidance" not in guidance._range_outcome(item, guide, Decimal("20"))
+
+
 def test_outside_guidance_uses_nearest_boundary_and_preserves_exact_half_cents():
     row = _guide()
     test = guidance._boundary_test
@@ -283,6 +295,29 @@ def test_reissued_guidance_starts_a_new_comparison_only_after_it_is_on_file(tmp_
     assert any("recorded on or after quarter end" in c.value for c in app.caption)
 
 
+@pytest.mark.parametrize("low,high,value,explanation", [
+    ("0", "30", "30", "The new width alone"),
+    ("20", "30", "30", "The new midpoint alone"),
+    ("10", "30", "25", "Either change alone"),
+    ("10", "30", "30", "Both changes were needed"),
+    ("14", "16", "20", "The new width alone"),
+    ("13", "15", "20", "Either change alone"),
+    ("10", "10", "10", ""),
+    ("10", "20.01", "20.01", "Both changes were needed"),
+    ("11", "19", "15", ""),
+    ("11", "20", "21", ""),
+])
+def test_guidance_coverage_isolates_width_and_midpoint_at_the_exact_bounds(low, high, value, explanation):
+    first = replace(_guide(), low="10", high="20")
+    latest = replace(first, low=low, high=high)
+    result = guidance.coverage_change(first, latest, Decimal(value))
+    if explanation:
+        assert result.startswith(explanation)
+        assert ("inside" if Decimal(value) > 20 else "outside") in result
+    else:
+        assert not result
+
+
 def test_guidance_midpoint_does_not_confuse_range_expansion_with_precision():
     first = replace(_guide(), saved_at="2025-07-16T00:00:00Z")
     last = replace(first, published="2025-08-01", saved_at="2025-08-02T00:00:00Z", low="100", high="135")
@@ -293,9 +328,11 @@ def test_guidance_midpoint_does_not_confuse_range_expansion_with_precision():
     assert "Range gap $5.00 to $0.00" in detail()
     assert "Midpoint absolute error $12.50 to $12.50" in detail()
     assert "without a closer midpoint" in detail()
+    assert "The new width alone" in detail()
     assert "without a closer midpoint" in detail(low="95")
     assert "without a closer midpoint" not in detail(low="125", high="134.99")
     assert "Midpoint absolute error $12.50 to $0.005" in detail(low="125", high="134.99")
+    assert "The new midpoint alone" in detail(low="125", high="134.99")
     assert "Midpoint absolute error $12.50 to $0.00" in detail(low="130", high="130")
     assert "Same bounds" in detail(low="110.00", high="125.0")
     assert "Same bounds" not in detail(low="111", high="126")

@@ -207,8 +207,8 @@ def test_draft_range_recalls_original_widths_and_rechecks_coverage_without_curre
 
     assert not preview("", "")
     rows = preview()
-    assert rows == [[ENTRY.end, "$2.00", "$4.00", "$130.00", "Only guidance", "Wider"],
-                    [SECOND.end, "$5.00", "$2.00", "$120.00", "Only my range", "Wider"]]
+    assert rows == [[ENTRY.end, "$2.00", "$4.00", "$130.00", "Only guidance", "Wider", "My width alone"],
+                    [SECOND.end, "$5.00", "$2.00", "$120.00", "Only my range", "Wider", "Both needed"]]
     assert not _summary(app, "Similar estimates outside guidance")
     current = replace(guide, start=FUTURE.start, end=FUTURE.end, low="130", high="140",
                       published="2026-10-20", saved_at="2026-10-29T12:00:00Z")

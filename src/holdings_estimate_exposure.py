@@ -118,9 +118,10 @@ def _guidance_at_lock(st, comparisons, root, now):
 
 def _later_guidance(st, revenue):
     """Measure revisions against reported revenue. Never rescore a personal estimate against later guidance."""
-    from src.holdings_guidance import _distance, _interruption_sources, _midpoint_error, _same_bounds
+    from src.holdings_guidance import _distance, _interruption_sources, _midpoint_error, _same_bounds, coverage_change
 
     rows, sources, held, wider = [], [], [], []
+    changes = []
     interruptions = []
     for (ticker, _), (figure, _, prior, later) in revenue.items():
         if not later or not prior:
@@ -149,6 +150,8 @@ def _later_guidance(st, revenue):
         error, final = _midpoint_error(prior, actual), _midpoint_error(latest, actual)
         if change > 0 and revised < gap and final >= error:
             wider.append(ticker)
+        if explanation := coverage_change(prior, latest, actual):
+            changes.append(f"{ticker} · {latest.end} · {explanation}")
         rows.append((ticker, latest.end, latest.interval, view.exact_usd(change, signed=True),
                      *(view.exact_usd(value) for value in (gap, revised, error, final))))
     if not rows and not held:
@@ -164,6 +167,11 @@ def _later_guidance(st, revenue):
                        "before quarter end qualifies. Your original comparison stays fixed.")
             if wider:
                 st.caption(f"{', '.join(wider)} · The range widened and the gap shrank without a closer midpoint.")
+            if changes:
+                st.caption("To check what changed coverage, replace only the midpoint or only the width "
+                           "of the range on file at lock. These are hypothetical ranges.")
+                for detail in changes:
+                    st.caption(detail)
         for message in held:
             st.caption(message)
         for row in interruptions:
@@ -233,17 +241,19 @@ def _range_coverage(st, revenue, values):
         coverage = range_coverage(figure.entry, guide, figure.reported)
         if coverage is None:
             continue
-        mine, guidance, label, width = coverage
-        rows.append((key[0], figure.entry.end, view.exact_usd(mine), view.exact_usd(guidance), label, width))
+        mine, guidance, label, width, change = coverage
+        rows.append((key[0], figure.entry.end, view.exact_usd(mine), view.exact_usd(guidance), label, width, change))
         if width != "—":
             groups.setdefault((label, width), []).append(key)
     if not rows:
         return
     with st.expander("When only one range covered revenue, was it wider?"):
-        columns = ("Holding", "Quarter end", "My width", "Guidance width", "Covered revenue", "Covering range")
+        columns = ("Holding", "Quarter end", "My width", "Guidance width", "Covered revenue", "Covering range",
+                   "What flips coverage?")
         st.html(view._wrap(view._table("Revenue range coverage at forecast lock", columns, rows)))
-        st.caption("The last column compares the only range that included reported revenue with the other range. "
-                   "Both endpoints count. A point target has zero width. A wider range can be easier to hit.")
+        st.caption("When only one range covered the result, the last column shows what would change coverage "
+                   "starting from guidance. It tests your range midpoint and width separately. "
+                   "Both endpoints count. Your point estimate can differ from your midpoint.")
         for (label, width), keys in groups.items():
             weight = f" · {scenario_weight(stock_exposure(values, keys)[1])} of all stock value" if values else ""
             st.caption(f"{label} · {width} · " + ", ".join(k[0] for k in keys) + weight)

@@ -301,6 +301,17 @@ def _overlap(entry, row):
     return f"Overlap {view.exact_usd(lower)} to {view.exact_usd(upper)}"
 
 
+def _coverage_inputs(original, new_low, new_high, value):
+    """Change each input independently. Return which substitutions reproduce the new coverage."""
+    low, high = Decimal(original.low), Decimal(original.high)
+    new_low, new_high = Decimal(new_low), Decimal(new_high)
+    inside = new_low <= value <= new_high
+    # Work with twice the midpoint error so a half-cent boundary stays exact.
+    midpoint_only = (abs(2 * value - new_low - new_high) <= high - low) == inside
+    width_only = (abs(2 * value - low - high) <= new_high - new_low) == inside
+    return midpoint_only, width_only
+
+
 def range_coverage(entry, prior, reported):
     """Use inclusive endpoints and compare widths only within one forecast and its original guidance."""
     if not prior or prior.withdrawn or not entry.low_usd:
@@ -310,21 +321,25 @@ def range_coverage(entry, prior, reported):
     included = (entry.range_distance(reported) == 0, _distance(prior, reported) == 0)
     label = {(True, True): "Both ranges", (True, False): "Only my range",
              (False, True): "Only guidance", (False, False): "Neither range"}[included]
-    width = "—"
+    width = change = "—"
     if included[0] != included[1]:
         difference = mine - guidance if included[0] else guidance - mine
         width = "Wider" if difference > 0 else "Narrower" if difference < 0 else "Same width"
-    return mine, guidance, label, width
+        inputs = _coverage_inputs(prior, entry.low_usd, entry.high_usd, reported)
+        change = {(True, True): "Either alone", (False, False): "Both needed",
+                  (True, False): "My midpoint alone", (False, True): "My width alone"}[inputs]
+    return mine, guidance, label, width, change
 
 
 def _range_outcome(entry, prior, reported):
     coverage = range_coverage(entry, prior, reported)
     if coverage is None:
         return ""
-    mine, guidance, label, _ = coverage
+    mine, guidance, label, _, change = coverage
     overlap = _overlap(entry, prior)
+    detail = f"\nWhich change from guidance flips coverage? {change}." if change != "—" else ""
     return (f"Ranges at lock · {overlap}\nMy width {view.exact_usd(mine)} · Guidance width "
-            f"{view.exact_usd(guidance)}\n{label} included reported revenue of {view.exact_usd(reported)}.")
+            f"{view.exact_usd(guidance)}\n{label} included reported revenue of {view.exact_usd(reported)}.{detail}")
 
 
 def _preview_receipt(entry, rows, ends=()):
@@ -376,9 +391,9 @@ def _draft_examples(st, draft, latest, rows, history):
             table.append((entry.end, view.exact_usd(target), view.exact_usd(bound), view.exact_usd(actual),
                           _departure_outcome(prior, target, actual), result))
         if coverage:
-            mine, guidance, label, width = coverage
+            mine, guidance, label, width, change = coverage
             ranges.append((entry.end, view.exact_usd(mine), view.exact_usd(guidance), view.exact_usd(actual),
-                           label, width))
+                           label, width, change))
         sources.append((entry, prior, report.period))
     if not sources:
         return
@@ -390,9 +405,10 @@ def _draft_examples(st, draft, latest, rows, history):
         st.caption(f"From your last four estimates made {timing} the quarter for this revenue definition. "
                    "Each comparison uses the guidance on file at lock. A small sample cannot establish skill.")
         if ranges:
-            columns = ("Quarter end", "My width", "Guidance width", "Reported", "Covered revenue", "Covering range")
+            columns = ("Quarter end", "My width", "Guidance width", "Reported", "Covered revenue", "Covering range",
+                       "What flips coverage?")
             st.html(view._wrap(view._table("Earlier revenue ranges at lock", columns, ranges)))
-            st.caption("When only one range included the result, compare its width with the other range. "
+            st.caption("Starting from guidance, test your range midpoint and width separately. "
                        "Which business uncertainty explains the width of your new draft?")
         if table:
             st.caption(f"Earlier point estimates {side} guidance compared with the nearest boundary.")
@@ -540,6 +556,23 @@ def _distance(row, value):
     return max(Decimal(row.low) - value, value - Decimal(row.high), Decimal(0))
 
 
+def coverage_change(first, last, value):
+    """For comparable active ranges, change one input at a time from the original bounds."""
+    if first.withdrawn or last.withdrawn or value is None:
+        return ""
+    inside = _distance(last, value) == 0
+    if (_distance(first, value) == 0) == inside:
+        return ""
+    midpoint_only, width_only = _coverage_inputs(first, last.low, last.high, value)
+    side = "inside" if inside else "outside"
+    if midpoint_only and width_only:
+        return f"Either change alone would put the result {side} the range."
+    if not (midpoint_only or width_only):
+        return f"Both changes were needed to move the result {side} the range."
+    factor = "midpoint" if midpoint_only else "width"
+    return f"The new {factor} alone would put the result {side} the range."
+
+
 @dataclass
 class RangeOutcomes:
     """Count a fixed result against both sets of bounds for each eligible quarter."""
@@ -560,7 +593,8 @@ class RangeOutcomes:
         else:
             outside, version, inside = (first, "original", "latest") if start else (last, "revised", "first")
             side = f"Below the {version} floor" if value < Decimal(outside.low) else f"Above the {version} ceiling"
-            self.changes.append(f"{first.end} · {side}, inside the {inside} range.")
+            self.changes.append(f"{first.end} · {side}, inside the {inside} range. "
+                                + coverage_change(first, last, value))
         return start, finish
 
     def render_changes(self, st):
@@ -596,6 +630,8 @@ def _revision_detail(versions, value):
               "The midpoint is a calculated reference.")
     if final_gap < gap and final_error >= error:
         result += " The gap narrowed without a closer midpoint."
+    if coverage := coverage_change(first, last, value):
+        result += " " + coverage
     return result
 
 

@@ -279,19 +279,20 @@ def test_grouped_revenue_separates_my_miss_from_guidance_known_at_lock(tmp_path,
     assert any(c.value == "Below both · MOCK" for c in app.caption)
     assert not any("Below my estimate" in c.value for c in app.caption)
     assert _rows(app, widths) == [
-        ["FICT", "2025-09-30", "$14.00", "$10.00", "Both ranges", "—"],
-        ["MOCK", "2025-09-28", "$3.00", "$7.00", "Neither range", "—"]]
+        ["FICT", "2025-09-30", "$14.00", "$10.00", "Both ranges", "—", "—"],
+        ["MOCK", "2025-09-28", "$3.00", "$7.00", "Neither range", "—", "—"]]
     # The actuals are 130 and 147. Only the personal range covers the first and only guidance covers the second.
     records[0] = replace(records[0], low="119", high="129")
     records[1] = replace(records[1], low="147", high="147")
     _render(app)
-    assert [r[-2:] for r in _rows(app, widths)] == [["Only my range", "Wider"], ["Only guidance", "Narrower"]]
+    assert [r[-3:] for r in _rows(app, widths)] == [
+        ["Only my range", "Wider", "My width alone"], ["Only guidance", "Narrower", "My midpoint alone"]]
     assert any("Only my range · Wider · FICT" == c.value for c in app.caption)
     assert any("Only guidance · Narrower · MOCK" == c.value for c in app.caption)
     records[0] = replace(records[0], low="115")
     app.checkbox(key="hp-post-business-first").uncheck()
     _render(app)
-    assert _rows(app, widths)[0][-1] == "Same width"
+    assert _rows(app, widths)[0][-2:] == ["Same width", "My midpoint alone"]
     assert any("Only my range · Same width · FICT · 8.58%" in c.value for c in app.caption)
     records[0] = replace(records[0], saved_at=entries[1].saved_at)
     records.sort(key=lambda row: row.saved_at)
@@ -347,6 +348,8 @@ def test_later_guidance_separates_wider_ranges_from_better_midpoints_and_keeps_l
         ["FICT", "2025-09-30", "$100.00 to $130.00", "+$20.00", "$10.00", "$0.00", "$15.00", "$15.00"],
         ["MOCK", "2025-09-28", "$146.00 to $150.00", "−$2.00", "$1.00", "$0.00", "$4.00", "$1.00"]]
     assert any("FICT" in c.value and "without a closer midpoint" in c.value for c in app.caption)
+    assert any("FICT" in c.value and "The new width alone" in c.value for c in app.caption)
+    assert any("MOCK" in c.value and "The new midpoint alone" in c.value for c in app.caption)
     assert any("SAMP" in c.value and "withdrawal" in c.value for c in app.caption)
     assert [b.proto.url for b in app.get("link_button") if b.label.startswith(
         ("Withdrawal · SAMP", "Reissue · SAMP"))] == [history[5].source, history[6].source]
@@ -365,6 +368,7 @@ def test_later_guidance_separates_wider_ranges_from_better_midpoints_and_keeps_l
     holdings_guidance._validate(history)
     _render(app)
     assert not _rows(app, label) and _rows(app, original) == saved
+    assert not any("The new width alone" in c.value or "The new midpoint alone" in c.value for c in app.caption)
     assert _rows(app, timeline) == [
         ["FICT", "2025-09-30", "2025-06-30", "2025-06-30", "2025-07-08", "Same day · order unknown",
          "$100.00 to $130.00"]]
