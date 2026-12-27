@@ -37,6 +37,8 @@ def _render(result, *, confirmed=True):
 
 
 def test_down_days_use_each_funds_own_dates_and_previous_basket_weights():
+    from src.holdings_risk import _gap_contributions
+
     spy = list(zip(DAYS, [100, 100, 90, 81, 100] + [100] * 17))
     qqq = list(zip(DAYS, [100, 90, 90] + [90] * 19))
     result = analyze_holdings((A, B, C, D), _checks(), today=TODAY, positions_as_of=DAYS[0],
@@ -48,9 +50,41 @@ def test_down_days_use_each_funds_own_dates_and_previous_basket_weights():
     assert first.stocks == pytest.approx(-20) and second.stocks == pytest.approx(-5)
     assert first.contributions == pytest.approx({"AAA": -25, "BBB": 5, "CCC": 0, "DDD": 0})
     assert second.contributions == pytest.approx({"AAA": -6.25, "BBB": 1.25, "CCC": 0, "DDD": 0})
+    assert _gap_contributions(window, first) == pytest.approx({"AAA": -20, "BBB": 7.5, "CCC": 1.5, "DDD": 1})
+    assert _gap_contributions(window, second) == pytest.approx({"AAA": -3.125, "BBB": 5, "CCC": 1.875, "DDD": 1.25})
+    for day in (first, second):
+        assert sum(_gap_contributions(window, day).values()) == pytest.approx(day.gap)
     opposite, = _down_sessions(window, "QQQ")
     assert opposite.day == DAYS[1] and opposite.stocks == pytest.approx(100 / 3)
     assert sum(opposite.contributions.values()) == pytest.approx(opposite.stocks)
+
+
+def test_benchmark_trend_uses_disjoint_sessions_and_reconciles_changes_in_contributions():
+    from src.holdings_risk import DownSession, _benchmark_trend
+
+    window = {"dates": DAYS, "holding_paths": {"AAA": {}, "BBB": {}}}
+    days = (DownSession(DAYS[1], -20, -35, {"AAA": -34, "BBB": -1}),
+            DownSession(DAYS[2], -1, -4, {"AAA": -6, "BBB": 2}),
+            DownSession(DAYS[11], -3, 2, {"AAA": 1, "BBB": 1}),
+            DownSession(DAYS[12], -5, -2, {"AAA": -1, "BBB": -1}))
+
+    def rows(events):
+        return {name: values for name, *values in _benchmark_trend(window, events)}
+
+    report = rows(days)
+    assert report["Fund fell"][:2] == ["2 of 10", "1 of 10"]
+    assert report["Stocks also fell"] == ["1 of 2", "1 of 1", "—"]
+    assert report["Avg fund"] == ["−2.00%", "−5.00%", "−3.00 pp"]
+    assert report["Avg stocks"] == ["−1.00%", "−2.00%", "−1.00 pp"]
+    assert report["Avg gap"] == ["+1.00 pp", "+3.00 pp", "+2.00 pp"]
+    assert report["AAA contribution"] == ["−2.50 pp", "−1.00 pp", "+1.50 pp"]
+    assert report["BBB contribution"] == ["+1.50 pp", "−1.00 pp", "−2.50 pp"]
+    assert rows(days[:3])["Avg gap"] == ["+1.00 pp", "—", "—"]
+    assert rows(days[3:])["AAA contribution"] == ["—", "−1.00 pp", "—"]
+    assert rows(days[:1])["Avg stocks"] == ["—", "—", "—"]
+    matched = DownSession(DAYS[2], (90 / 100 - 1) * 100, -10, {"AAA": -10, "BBB": 0})
+    small = DownSession(DAYS[12], -10, -9.999, {"AAA": -10, "BBB": .001})
+    assert rows((matched, small))["Avg gap"] == ["0.00 pp", "up <0.005 pp", "up <0.005 pp"]
 
 
 def test_flat_benchmark_is_distinct_from_missing_intermediate_close_or_unverified_path():

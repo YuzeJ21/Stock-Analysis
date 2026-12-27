@@ -58,6 +58,58 @@ def test_private_backup_reopens_both_versions_without_printing_holdings(tmp_path
     assert (count, checksum) == recovery.fingerprint_local_profile(copy)
 
 
+@pytest.mark.parametrize("guidance", [False, True])
+def test_recovery_reopens_private_operating_measures_before_accepting_a_copy(tmp_path, monkeypatch, capsys, guidance):
+    from src import holdings_business_store as store
+    from test_holdings_business_store import NOW, READING, _outlook
+
+    tracked = _build(tmp_path)
+    monkeypatch.setattr(store, "_now", lambda: NOW)
+    save = store.save_measure_guidance if guidance else store.save_reading
+    record = _outlook() if guidance else READING
+    save(tmp_path, record, profile_revision=_load(tmp_path, tracked).revision, revision=None)
+    path = _path(tmp_path).with_name(store._GUIDANCE_FILE if guidance else store._FILE)
+    assert recovery.main(_args(tmp_path, recovery.fingerprint_local_profile(tmp_path)[1])) == 0
+    capsys.readouterr()
+    path.write_bytes(path.read_bytes().replace(record.excerpt.encode(), b"changed wording"))
+    # The copy itself has a fresh fingerprint, but the optional history is internally inconsistent.
+    fingerprint = recovery.fingerprint_local_profile(tmp_path)
+    assert recovery.main(_args(tmp_path, fingerprint[1])) == 1
+    out, err = capsys.readouterr()
+    assert not out and "operating measures" in err
+    assert all(value not in err for value in (str(tmp_path), record.ticker, record.metric, record.excerpt))
+    assert recovery.fingerprint_local_profile(tmp_path) == fingerprint
+
+
+def test_recovery_cannot_drop_the_operating_target_of_a_locked_assumption(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+    from datetime import timedelta
+    from src import holdings_business_store as store, holdings_expectations as forecasts
+    from src.holdings_measure_guidance import measure_reference
+    from test_holdings_business_store import _outlook
+    from test_holdings_event_estimates import LOCKED, TARGET
+    from test_holdings_measure_links import _choices, _draft, _submit
+
+    tracked = _build(tmp_path)
+    saved = LOCKED - timedelta(minutes=5)
+    monkeypatch.setattr(store, "_now", lambda: saved)
+    monkeypatch.setattr(forecasts, "_now", lambda: LOCKED)
+    guide = replace(_outlook(), start=TARGET.start, end=TARGET.end, saved_at=saved.isoformat())
+    store.save_measure_guidance(tmp_path, guide, profile_revision=_load(tmp_path, tracked).revision, revision=None)
+    app = _draft(tmp_path)
+    app.text_input[1].set_value("Funding offsets churn.")
+    _choices(app).select((measure_reference(guide), "range"))
+    _submit(app, preview=True)
+    _submit(app)
+    assert app.success and recovery.main(_args(tmp_path, recovery.fingerprint_local_profile(tmp_path)[1])) == 0
+    capsys.readouterr()
+    _path(tmp_path).with_name(store._GUIDANCE_FILE).unlink()
+    assert recovery.main(_args(tmp_path, recovery.fingerprint_local_profile(tmp_path)[1])) == 1
+    out, err = capsys.readouterr()
+    assert not out and "Position recovery could not be verified" in err
+    assert all(s not in err for s in (guide.ticker, guide.metric, guide.source, str(tmp_path)))
+
+
 @pytest.mark.parametrize("problem", ["unreadable", "wrong_issuer"])
 def test_restore_rejects_invalid_monitor_evidence_even_with_matching_fingerprint(tmp_path, capsys, problem):
     tracked = _build(tmp_path)

@@ -1,6 +1,8 @@
 """Assemble the daily agenda from the exact readings already shown in Portfolio review."""
 from src import holdings_review as view
+from src.company_sec_online_preview import _utc_timestamp
 from src.holdings_concentration import stock_exposure, stock_values
+from src.holdings_estimate_exposure import filing_key
 from src.holdings_events import _market_day
 from src.holdings_events_ui import _window
 from src.holdings_scenarios import _hold
@@ -29,15 +31,94 @@ def _open_detail(state, panel):
     state["hp-" + panel] = True
 
 
+def _assumption_choice(st, assumptions):
+    key = "hp-daily-assumptions"
+    if len(assumptions) == 1 and key not in st.session_state:
+        return assumptions[0]
+    # Save times are unique in a verified history. A row number can move as leads clear.
+    by_save = {item.saved_at: item for item in assumptions}
+    previous = st.session_state.get(key)
+    if previous is not None and previous not in by_save:
+        st.session_state[key] = None
+        st.caption("That assumption is no longer flagged. Choose another one to review.")
+
+    def describe(stamp):
+        item = by_save[stamp]
+        when = _utc_timestamp(stamp).replace(tzinfo=None).isoformat(sep=" ")
+        cues = [f"{ticker} {reason}" for reason, issuers in (
+            ("missing match", item.missing), ("disclosure changed", item.changed),
+            ("wording match", item.wording), ("KPI rule met", [hit.identity for hit in item.thresholds])
+        ) for ticker, _ in issuers]
+        return f"{', '.join(cues)} · {item.question} · {', '.join(item.names)} · Saved {when} UTC"
+
+    stamp = st.selectbox("Assumptions to revisit", tuple(by_save), index=None, key=key,
+                         format_func=describe, placeholder="Choose a saved assumption")
+    return by_save.get(stamp)
+
+
+def _shared_trigger(key, review, assumptions):
+    # A shared rule can be positive or repeat the financial result. Only name peers for this exact filing.
+    peers = dict.fromkeys(name for group in assumptions
+                          if review and any(hit.identity == key and hit.accepted == review.accepted_at
+                                            and hit.source == review.source_url for hit in group.thresholds)
+                          for name in group.names if name != key[0])
+    hint = "Shared assumption · Later filing met my KPI threshold"
+    return hint + (f" · {review.end} link with " + ", ".join(peers) if peers else "")
+
+
+def _quarter_priority(review, target, higher_growth_close=None):
+    """Prioritize a research task once per kind of check, regardless of the number of figures or links."""
+    triggers, misses, upside, declines = [], [], [], []
+    for figure in review.figures if review else ():
+        ranged = bool(figure.entry.low_usd)
+        gap = figure.entry.range_distance(figure.reported) if ranged else figure.difference
+        hit = figure.entry.test_result(figure.reported)
+        if hit:
+            label = f"{figure.label} {figure.entry.review_when.lower()} threshold"
+            if ranged:
+                position = "below" if gap < 0 else "above" if gap > 0 else "within"
+                label += f" ({position} range)"
+            triggers.append(label)
+        if gap < 0:
+            basis = "range" if ranged else "estimate"
+            note = " · Review condition unmet" if ranged and hit is False else ""
+            misses.append(f"{figure.label} {view.exact_usd(-gap)} below {basis}{note}")
+        elif ranged and gap > 0 and hit is False:
+            upside.append(f"{figure.label} above range · Review condition unmet")
+    if target.revenue_declined:
+        declines.append(f"Revenue {view.pct(target.revenue_yoy)} YoY")
+    if target.margin_declined:
+        declines.append(f"Operating margin {view.pct(target.margin_change, unit=' pp')} YoY")
+    checks = bool(misses) + bool(declines) + bool(higher_growth_close) + target.operating_miss
+    details = []
+    if triggers:
+        details.append("Locked review condition met · " + ", ".join(triggers))
+    if checks > 1:
+        details.append("Checks coincide")
+    pending = any(state != "Confirmed" for _, state in target.assessments)
+    if checks or triggers or pending:
+        details.extend((f"Quarter ended {target.end}", *misses, *upside, *declines))
+    if target.operating_miss:
+        details.append("Missed my operating test · private reading")
+        details.extend(f"{name} within my range" for name in target.inside_despite_miss)
+    if higher_growth_close:
+        details.append(f"Higher annual EPS growth required at both exit P/Es · {higher_growth_close} close")
+    if details:
+        for state, label in (("Open", "Assessment open"), ("Check test", "Check operating test"),
+                             ("Check Notes", "Check Notes"), ("Confirmed", "Assessment confirmed")):
+            names = [name for name, status in target.assessments if status == state]
+            if names:
+                details.append(label + " · " + ", ".join(names))
+    return (bool(triggers), checks), details
+
+
 def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now, result_targets,
-                 assumptions=(), thesis_targets=None):
+                 assumptions=(), thesis_targets=None, rising=None, can_compare=False):
     if result["historical"] or result.get("history_unverified") or not _private_evidence_available():
         return
     positions = {(r["ticker"], r["sec_cik"]): r for r in result["positions"]}
     reasons = {key: [] for key in positions}
     thesis_targets = {k: token for k, token in (thesis_targets or {}).items() if k in reasons}
-    for key in thesis_targets:
-        reasons[key].append("Later note matches my thesis test")
     risk, gaps, links = [], [], {}
     today = calendar[0] if calendar else _market_day(now)
     if calendar is None:
@@ -63,9 +144,21 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         elif len(active) < len(states):
             gaps.append(f"Upcoming dates on file for {len(active)} of {len(states)} holdings")
 
+    for key, target in thesis_targets.items():
+        reasons[key].append(target.label)
+    forecasts = {}
+    for issuer, item, _ in reports or ():
+        key = issuer.ticker, issuer.sec_cik
+        if item.estimates and key in result_targets and item.estimates.end == result_targets[key].end:
+            forecasts[key] = item.estimates
+    linked_triggers = set()
     if assumptions is None:
         gaps.append("Shared assumption history unavailable")
     elif assumptions:
+        linked_triggers = {hit.identity for target in assumptions for hit in target.thresholds}
+        for key in linked_triggers:
+            if key in reasons:
+                reasons[key].append(_shared_trigger(key, forecasts.get(key), assumptions))
         for key in {key for target in assumptions for key in target.missing}:
             if key in reasons:
                 reasons[key].append("Shared assumption · Missing disclosure match")
@@ -93,18 +186,31 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         if any(a.triggered is not False for a in alerts):
             links["alerts"] = "Inspect alerts"
 
+    priorities = {}
+    # Reuse only visible, filtered comparisons from this rerun. Never read private plans from the agenda.
+    compare = can_compare and confirmed and bool(result_targets) and not st.session_state.get("hp-post-business-first")
+    rising = rising if compare and rising else {}
+    growth_used = False
     for issuer, item, reading in reports or ():
         key = issuer.ticker, issuer.sec_cik
         if key not in reasons:
             continue
-        reasons[key].extend(item.reasons)
-        if key in result_targets and item.estimates and any(
-                f.entry.test_result(f.reported) for f in item.estimates.figures):
-            reasons[key].append("Locked review condition met")
+        for reason in item.reasons:
+            if key in linked_triggers and reason == "KPI threshold met":
+                continue
+            if reason == "Results vs my estimates" and item.estimates and key not in forecasts:
+                reason += f" · {item.estimates.end}"
+            reasons[key].append(reason)
+        if key in result_targets:
+            review = forecasts.get(key)
+            close = rising.get(filing_key(key, review or result_targets[key]))
+            growth_used |= close is not None
+            priorities[key], details = _quarter_priority(review, result_targets[key], close)
+            reasons[key][:0] = details
         if reading and reading[0] is None:
             gaps.append(f"{issuer.ticker} KPI unavailable")
         if item.estimates and item.estimates.gap:
-            gaps.append(f"{issuer.ticker} estimate check incomplete")
+            gaps.append(f"{issuer.ticker} estimate check incomplete · {item.estimates.end}")
         if item.reasons or (reading and reading[0] is None) or (item.estimates and item.estimates.gap):
             links["intelligence"] = "Inspect research"
 
@@ -140,6 +246,7 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         gaps.append("Last session unavailable · Need two consecutive US trading closes per stock")
 
     flagged = [key for key, items in reasons.items() if items]
+    flagged.sort(key=lambda key: priorities.get(key, (False, 0)), reverse=True)
     values = stock_values(result["positions"]) if not _hold(result) else {}
     heading = f"{len(flagged)} of {len(positions)} holdings to review"
     if flagged and values:
@@ -150,6 +257,13 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
     if risk:
         lines.append('<div class="hp-notice"><strong>Portfolio risk</strong> · '
                      + "<br>".join(view._e(detail) for detail in risk) + "</div>")
+    if any(locked or checks for locked, checks in priorities.values()):
+        lines.append("<small>Quarterly review order · Locked conditions first, then overlapping checks. "
+                     "Shortfalls use your range when saved, otherwise your estimate. Revenue and operating margin "
+                     "declines count together as one year-over-year check. Missing comparisons stay unranked.</small>")
+    if growth_used:
+        lines.append("<small>Growth requirements compare the saved plan before SEC acceptance with a later close. "
+                     "Only visible Post-earnings comparisons count. The quarter may not explain the change.</small>")
     for key in flagged:
         detail = " · ".join(dict.fromkeys(reasons[key]))
         lines.append(f'<div><strong>{view._e(key[0])}</strong> · {view._e(detail)}</div>')
@@ -160,27 +274,27 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         lines.append("<small>" + view._e("   |   ".join(gaps)) + "</small>")
     lines.append("</section>")
     st.html(view._wrap("".join(lines)))
-    if assumptions:
-        index = 0
-        if len(assumptions) > 1:
-            def describe(n):
-                item = assumptions[n]
-                return f"#{n + 1} · {item.question} · {', '.join(item.names)} · Saved {item.saved_at[:10]}"
-
-            index = st.selectbox("Assumptions to revisit", range(len(assumptions)), format_func=describe,
-                                 key="hp-daily-assumptions")
-        selected = assumptions[index]
+    if assumptions and (selected := _assumption_choice(st, assumptions)):
         st.button(f"Review shared assumption · {', '.join(selected.names)}", key="hp-daily-hypothesis",
                   on_click=st.session_state.update, args=({"hp-section": "Financials", "hp-hypothesis-focus": selected},))
     if links or result_targets or thesis_targets:
         with st.container(horizontal=True):
+            if compare and not st.session_state.get("hp-forecast-growth"):
+                st.button("Compare saved valuations", key="hp-daily-growth", on_click=st.session_state.update,
+                          help="Open Post-earnings and include verified increases in required growth in this queue.",
+                          args=({"hp-post-earnings": True, "hp-post-period": "Direct quarters",
+                                 "hp-forecast-exposure": True, "hp-forecast-growth": True},))
             for key, receipt in thesis_targets.items():
                 st.button(f"Check {key[0]} thesis test", key="hp-daily-thesis-" + key[1],
                           on_click=st.session_state.update,
                           args=({"hp-section": "Thesis", "hp-thesis-focus": (key, receipt)},))
-            for key, target in result_targets.items():
-                st.button(f"Review {key[0]} results · {target[0]}", key="hp-daily-results-" + key[1],
-                          help="Open the filed quarter with your original estimates and reasoning.",
+            for key in flagged:
+                if key not in result_targets:
+                    continue
+                target = result_targets[key]
+                st.button(f"Review {key[0]} results · {target.end}", key="hp-daily-results-" + key[1],
+                          help=("Open the filed quarter with your original estimates and reasoning." if key in forecasts
+                                else "Review the year-over-year change in the filed quarter."),
                           on_click=st.session_state.__setitem__, args=("hp-result-focus", (key, target)))
             for panel, name in links.items():
                 st.button(name, key="hp-daily-" + panel, on_click=_open_detail, args=(st.session_state, panel))

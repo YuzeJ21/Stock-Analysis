@@ -408,6 +408,17 @@ def _normalize_dcf_assumptions(assumptions: DCFAssumptions) -> tuple[DCFAssumpti
     return normalized, warnings
 
 
+def discount_projected_fcfs(
+    flows: list[float], *, wacc: float, terminal_growth: float
+) -> tuple[list[float], float, float]:
+    """Price an existing annual cash flow path without normalizing its growth a second time."""
+    if not flows or not wacc > max(terminal_growth, 0):
+        raise ValueError("A cash flow path and a positive WACC above terminal growth are required.")
+    discounted = [flow / ((1 + wacc) ** year) for year, flow in enumerate(flows, 1)]
+    terminal = flows[-1] * (1 + terminal_growth) / (wacc - terminal_growth)
+    return discounted, terminal, terminal / ((1 + wacc) ** len(flows))
+
+
 def calculate_dcf(valuation_input: ValuationInput, assumptions: DCFAssumptions) -> DCFResult:
     normalized_assumptions, normalization_warnings = _normalize_dcf_assumptions(assumptions)
     validation_warnings = validate_dcf_assumptions(normalized_assumptions)
@@ -430,7 +441,6 @@ def calculate_dcf(valuation_input: ValuationInput, assumptions: DCFAssumptions) 
         )
 
     projected_fcfs: list[float] = []
-    discounted_fcfs: list[float] = []
     current_fcf: float | None = None
 
     if valuation_input.free_cash_flow is not None:
@@ -460,11 +470,10 @@ def calculate_dcf(valuation_input: ValuationInput, assumptions: DCFAssumptions) 
     for growth in normalized_assumptions.applied_growth_by_year:
         current_fcf = current_fcf * (1 + growth)
         projected_fcfs.append(current_fcf)
-        discounted_fcfs.append(current_fcf / ((1 + normalized_assumptions.wacc) ** len(projected_fcfs)))
 
-    terminal_fcf = projected_fcfs[-1] * (1 + normalized_assumptions.terminal_growth)
-    terminal_value = terminal_fcf / (normalized_assumptions.wacc - normalized_assumptions.terminal_growth)
-    discounted_terminal_value = terminal_value / ((1 + normalized_assumptions.wacc) ** normalized_assumptions.forecast_years)
+    discounted_fcfs, terminal_value, discounted_terminal_value = discount_projected_fcfs(
+        projected_fcfs, wacc=normalized_assumptions.wacc, terminal_growth=normalized_assumptions.terminal_growth
+    )
     discounted_explicit_total = sum(discounted_fcfs)
     enterprise_value = discounted_explicit_total + discounted_terminal_value
 

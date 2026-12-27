@@ -76,7 +76,7 @@ def pe_reading(issuer, saves, check, inventory, today, *, incomplete, lower, upp
     _, issue = checked_session_prices(issuer, check, (check or {}).get("close_date"), cutoff)
     if issue:
         return None, issue, None
-    subject, issue = _eligible(issuer, saves, check, inventory, today, incomplete)
+    subject, issue = _eligible(issuer, saves, check, inventory, today, incomplete, alert_only=True)
     if issue:
         return None, issue, None
     stamp = _utc_timestamp(subject["price_observed_at"])
@@ -95,7 +95,7 @@ def pe_reading(issuer, saves, check, inventory, today, *, incomplete, lower, upp
         price = Decimal(str(subject["price"]))
         multiple = price / eps
         direction = side(multiple)
-        # The valuation panel allows small floating-point differences. A threshold can separate them.
+        # A small floating-point difference can still cross a threshold.
         quotes = (check["close"], saves[0]["context"]["price_context"]["close"])
         if any(side(Decimal(str(p)) / eps) != direction for p in quotes):
             return None, "Saved closes disagree at the P/E level. Refresh both prices.", None

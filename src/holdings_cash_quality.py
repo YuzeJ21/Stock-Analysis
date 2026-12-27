@@ -47,6 +47,62 @@ def cash_bridge(prior, current):
         return CashBridge(margins(prior), margins(current))
 
 
+def cash_changes(period):
+    bridge = period.cash_bridge
+    if not bridge or not period.prior_source:
+        return None
+    before, after = bridge.prior, bridge.current
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return CashMargins(after.operations - before.operations, after.spending - before.spending,
+                           after.remaining - before.remaining)
+
+
+def _divergence(period):
+    """Report opposing directions at displayed precision, with a separate check for a repeat."""
+    change = cash_changes(period)
+    if not change or period.prior_operating_margin_pct is None or period.operating_margin_pct is None:
+        return None
+    margin = round(period.operating_margin_pct - period.prior_operating_margin_pct, 2)
+    cash = round(change.remaining, 2)
+    if not (margin > 0 > cash or margin < 0 < cash):
+        return None
+    older = period.cash_bridge.earlier
+    if not older:
+        return margin, None
+    previous_margin = round(period.prior_operating_margin_pct - older.operating_margin, 2)
+    previous_cash = round(period.cash_bridge.prior.remaining - older.margins.remaining, 2)
+    return margin, previous_margin * margin > 0 and previous_cash * cash > 0
+
+
+def render_linked_cash(st, filings, scope):
+    rows, signals = [], []
+    for ticker, period in filings:
+        change = cash_changes(period)
+        if not change:
+            continue
+        rows.append((ticker, period.end, view.pct(change.operations, unit=" pp"),
+                     view.pct(change.spending, unit=" pp"), view.pct(change.remaining, unit=" pp")))
+        if result := _divergence(period):
+            margin, repeat = result
+            direction = "margin rose while cash after PP&E fell" if margin > 0 else "margin fell while cash after PP&E rose"
+            signals.append((ticker, direction, period.cash_bridge.earlier if repeat else None))
+    if not rows:
+        return
+    columns = ("Holding", "Period end", "Operating cash", "PP&E spending", "Cash after PP&E")
+    st.html(view._wrap(view._table("Cash changes after the saved assumption", columns, rows)))
+    st.caption("For filings accepted after the link, each change compares a share of sales with the prior year. "
+               "Subtract the change in PP&E spending from the change in operating cash, before rounding. "
+               "Only companies with comparable direct figures appear here.")
+    for ticker, direction, earlier in signals:
+        duration = " in both year-over-year comparisons" if earlier else " in the latest year-over-year comparison"
+        st.caption(f"{ticker} · Operating {direction} as a share of sales{duration}. "
+                   "Check investment timing and working capital against your original test.")
+        if earlier:
+            st.link_button(f"{ticker} · Earlier figures · {earlier.end}", earlier.source,
+                           key=scope + "-earlier-cash-" + ticker)
+
+
 def render_cash_bridge(st, ticker, period):
     comparison = period.cash_bridge
     if not comparison:
@@ -73,24 +129,20 @@ def render_cash_bridge(st, ticker, period):
                "Each figure is divided by the same period’s revenue. Changes use unrounded values.")
     if older and older.source not in (period.prior_source, period.source_url):
         st.link_button(f"{ticker} · Figures for {older.end}", older.source)
-    if period.prior_operating_margin_pct is None or period.operating_margin_pct is None:
+    result = _divergence(period)
+    if not result:
         return
-    margin = round(period.operating_margin_pct - period.prior_operating_margin_pct, 2)
-    cash = round(latest.remaining - prior.remaining, 2)
-    if margin > 0 > cash:
+    margin, repeat = result
+    if margin > 0:
         st.caption("Operating margin rose while cash after PP&E fell as a share of sales. "
                    "Check working capital and investment timing before assuming the margin gain will persist.")
-    elif margin < 0 < cash:
+    else:
         st.caption("Operating margin fell while cash after PP&E rose as a share of sales. "
                    "Could the cash improvement reflect collection timing or deferred investment?")
-    else:
-        return
-    if not older:
+    if repeat is None:
         st.caption("An earlier comparison is unavailable. One change cannot establish a recurring pattern.")
         return
-    previous_margin = round(period.prior_operating_margin_pct - older.operating_margin, 2)
-    previous_cash = round(prior.remaining - older.margins.remaining, 2)
-    if previous_margin * margin > 0 and previous_cash * cash > 0:
+    if repeat:
         st.caption("The same divergence appears in both year-over-year comparisons. "
                    "Which assumption in your thesis would change if it continues?")
     else:

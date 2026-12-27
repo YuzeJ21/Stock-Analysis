@@ -35,6 +35,103 @@ def _research(issuer, context, stamp):
     return snapshot, checked
 
 
+def test_shared_assumption_compares_checked_business_results_without_prices_or_forecasts(
+        tmp_path, portfolio, monkeypatch):
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    profile = save_positions("local", tracked, profile.positions[:3], project_root=tmp_path, as_of=_DAYS[0])
+    first, second, third = [p.identity for p in profile.positions]
+    notes = {first: _summary("Capital spending grew."), second: _summary("Data center demand grew.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, (first, second, third), notes)
+    links = tuple(store.HypothesisLink(*k, "Business investment.", "Volumes fall.", evidence[k])
+                  for k in (first, second))
+    stamp = (_NOW - timedelta(minutes=30)).isoformat()
+    lower = _context()
+    prior = next(row for row in lower["business_trend"]["periods"] if row["period_end"] == "2024-12-31")
+    prior["fields"]["revenue"]["value"] = 300
+    heavier = _context()
+    periods = {p["period_end"]: p["fields"] for p in heavier["business_trend"]["periods"]}
+    periods["2025-12-31"]["capital_expenditures"]["value"] = 36
+    periods["2023-12-31"]["operating_income"]["value"] = -10
+    records = {first: _research(first, heavier, stamp), second: _research(second, lower, stamp)}
+    observed = records[first][1]["latest"]["annual"]["accepted_at"]
+    accepted = datetime.fromisoformat(observed.replace("Z", "+00:00"))
+    clock = [accepted - timedelta(days=60)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+    store.save_hypothesis(tmp_path, question, "Orders change.", links, profile_revision=profile.revision, revision=None)
+    original = store.load_hypotheses(tmp_path)
+
+    def research(warn, issuers, scope, *, history=None):
+        assert all((issuer.ticker, issuer.sec_cik) in {first, second, third} for issuer in issuers)
+        return ({k: s for k, (s, _) in records.items()}, {k: i for k, (_, i) in records.items()}, set())
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", research)
+    for key in (first, second, third):
+        checks[key].update(filing_success_at=stamp, price_status="stale")
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def render():
+        app.session_state["hp-drivers"] = True
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Results for the saved business links" in h.proto.body)
+
+    def prompt():
+        return next((c for c in app.checkbox if c.label == "Compare the latest filings for these links"), None)
+
+    def cash():
+        return "".join(h.proto.body for h in app.get("html") if "Cash changes after the saved assumption" in h.proto.body)
+
+    assert not render()
+    app.selectbox(key="hp-driver-question").select(question)
+    assert not render()
+    app.checkbox(key="hp-driver-shared").check()
+    assert not render() and not prompt().value
+    prompt().check()
+    table = render()
+    assert all(v in table for v in (first[0], second[0], "+25.00%", "−50.00%", "2025-12-31", "10-K"))
+    assert third[0] not in table and table.count("After link") == 2
+    assert any("Revenue moved in opposite directions" in c.value for c in app.caption)
+    assert all(v in cash() for v in (first[0], second[0], "+11.67 pp", "+19.00 pp", "−7.33 pp"))
+    assert any(first[0] in c.value and "margin rose" in c.value and "both" in c.value for c in app.caption)
+    assert any(first[0] in b.label and "2023-12-31" in b.label for b in app.get("link_button"))
+    assert all(any(w.proto.url == records[k][1]["latest"]["annual"]["source_url"] for w in app.get("link_button"))
+               for k in records)
+    del periods["2024-12-31"]["capital_expenditures"]
+    records[first] = _research(first, heavier, stamp)
+    assert "+25.00%" in render() and first[0] not in cash() and second[0] in cash()
+    assert not any(first[0] in c.value and "margin rose" in c.value for c in app.caption)
+    checks[second]["filing_comparison_incomplete"] = True
+    table = render()
+    assert "+25.00%" in table and "Check needed" in table and "−50.00%" not in table
+    assert not cash()
+    assert not any("Revenue moved in opposite directions" in c.value for c in app.caption)
+    checks[second]["filing_comparison_incomplete"] = False
+    notes[second] = _summary("Data center demand fell.")
+    assert not render() and not prompt()
+    assert store.load_hypotheses(tmp_path) == original
+    notes[second] = _summary("Data center demand grew.")
+    clock[0] = accepted
+    revised = (replace(links[0], role="Cost pressure <img>."), links[1])
+    store.save_hypothesis(tmp_path, question, "Orders change.", revised, profile_revision=profile.revision,
+                          revision=original[1])
+    assert not render() and not prompt().value
+    prompt().check()
+    assert render().count("At or before link") == 2
+    assert not cash()
+    assert not any("Revenue moved in opposite directions" in c.value for c in app.caption)
+    next(w for w in app.checkbox if w.label == "Compare saved reasoning").check()
+    assert render()
+    changes, = [h.proto.body for h in app.get("html") if "Changes to saved reasoning" in h.proto.body]
+    assert "Cost pressure &lt;img&gt;." in changes and "<img>" not in changes
+    assert "Business investment." in changes and second[0] not in changes
+    next(s for s in app.selectbox if s.label == "Saved version").select(1)
+    assert not render() and not prompt()
+
+
 def test_compare_unheld_company_with_current_saved_links_then_change_sheet(tmp_path, portfolio, monkeypatch):
     tracked, checks = portfolio
     start = load_position_profile("local", tracked, project_root=tmp_path)
@@ -119,13 +216,28 @@ def test_compare_unheld_company_with_current_saved_links_then_change_sheet(tmp_p
     def fundamentals():
         return "".join(h.proto.body for h in app.get("html") if "Watchlist business changes" in h.proto.body)
 
+    def spreads():
+        return "".join(h.proto.body for h in app.get("html") if "TEST minus linked holdings" in h.proto.body)
+
     assert key in loaded
     assert all(t in fundamentals() for t in ("TEST", "FICT", "MOCK", "2025-12-31", "+25.00%", "+17.50 pp"))
     assert "SAMP" not in fundamentals() and fundamentals().count("+25.00%") == 2
+    assert spreads().count("0.00 pp") == 3 and "FICT" in spreads() and "MOCK" not in spreads()
+    assert "Cash after PP&amp;E" in spreads() and fundamentals().count("+12.00 pp") == 2
+    flat = _context()
+    for p in flat["business_trend"]["periods"]:
+        if p["period_end"] in ("2025-12-31", "2024-12-31"):
+            p["fields"]["revenue"]["value"] = 150
+            p["fields"]["operating_income"]["value"] = 15
+    records[held[0]] = _research(held[0], flat, stamp)
+    assert render() and "+25.00 pp" in spreads() and "+17.50 pp" in spreads()
+    assert "+12.67 pp" in fundamentals() and "−0.67 pp" in spreads()
+    records[held[0]] = _research(held[0], _context(), stamp)
     assert any("before your latest thesis or review" in w.value for w in app.caption)
     assert any(w.proto.url.endswith("/report.htm") and "TEST" in w.proto.label for w in app.get("link_button"))
     next(s for s in app.selectbox if s.label == "Saved assumption to test").select(1)
     assert not render() and "FICT" not in fundamentals() and "TEST" in fundamentals()
+    assert not spreads()
     assert not stress()
     assert not any("Supply eases." in t.value for t in app.text)
     next(s for s in app.selectbox if s.label == "Saved assumption to test").select(0)
@@ -141,6 +253,7 @@ def test_compare_unheld_company_with_current_saved_links_then_change_sheet(tmp_p
     latest["fields"]["revenue"]["value"] += 1
     retained[held[0]] = _research(held[0], conflicting, stamp)[0]
     assert not render() and fundamentals().count("+25.00%") == 1
+    assert not spreads()
     retained[key] = _research(key, conflicting, stamp)[0]
     assert not render() and not fundamentals()
     assert any("conflicting revenue" in c.value for c in app.caption)
@@ -203,14 +316,587 @@ def test_review_candidate_without_saved_dependencies_or_operating_notes(tmp_path
     assert load_position_profile("local", tracked, project_root=tmp_path) == profile
 
 
+def test_candidate_drawdown_uses_its_own_tied_high_and_includes_interim_portfolio_losses():
+    from decimal import Decimal
+    from src.holdings_watchlist_fit import _watchlist_drawdowns
+
+    # The last $120 high starts the candidate decline. Portfolio value dips to $80 and recovers to $105.
+    prices = list(map(Decimal, [100, 120, 120, 105, 90, 120, 90] + [100] * 15))
+    values = [{A.identity: Decimal(v)} for v in [120, 110, 100, 80, 105] + [105] * 17]
+    rows, full = _watchlist_drawdowns(DAYS, prices, values, "NEW", candidate_led=True)
+    assert (full.peak, full.trough) == (DAYS[2], DAYS[4])
+    assert full.opening == 100 and full.candidate == -25 and full.changes == ((A.identity, 5),)
+    assert rows[0][1:] == (DAYS[2], DAYS[4], "+5.00%", "−25.00%", "−30.00 pp", DAYS[3], "−20.00%")
+    assert rows[1][1:] == rows[0][1:]
+    assert rows[2][1] == "No decline" and "0.00%" not in rows[2]
+    prices[11:] = list(map(Decimal, [150, 75] + [100] * 9))
+    rows, full = _watchlist_drawdowns(DAYS, prices, values, "NEW", candidate_led=True)
+    assert full.peak == DAYS[11] and full.trough == DAYS[12]
+    assert "−50.00%" in rows[2] and "−25.00%" in rows[1]
+
+
+def test_same_decline_dates_count_once_and_a_recovery_can_reverse_or_have_no_later_close():
+    from decimal import Decimal
+    from src.holdings_watchlist_fit import _recovery_rows, _watchlist_drawdowns
+
+    prices = list(map(Decimal, [200, 150, 175, 200, 180] + [180] * 17))
+    values = [{A.identity: Decimal(v)} for v in [100, 80, 100, 110, 100] + [100] * 17]
+
+    def recoveries():
+        events = [_watchlist_drawdowns(DAYS, prices, values, "NEW", candidate_led=flag)[1]
+                  for flag in (False, True)]
+        return _recovery_rows(DAYS, prices, values, "NEW", *events)
+
+    assert recoveries() == [
+        ("Both", DAYS[0], DAYS[1], "Portfolio", "−20.00%", "+25.00%", "0.00%", DAYS[2]),
+        ("Both", DAYS[0], DAYS[1], "NEW", "−25.00%", "+20.00%", "−10.00%", DAYS[3] + " · Below again"),
+    ]
+    prices[-2:] = [Decimal("200"), Decimal("90")]
+    values[-1] = {A.identity: Decimal("50")}
+    rows = recoveries()
+    assert len(rows) == 4 and all(r[2] == DAYS[-1] and r[5] == "—" and r[-1] == "No later close" for r in rows)
+    assert rows[0][:2] == ("Portfolio", DAYS[3]) and rows[2][:2] == ("NEW", DAYS[-2])
+
+
+def test_candidate_mix_uses_one_opening_weight_without_rebalancing_or_assuming_a_decline():
+    from decimal import Decimal
+
+    import pytest
+    from src.holdings_watchlist_scenario import _mix_windows
+
+    def mix(weight, candidate, held):
+        prices = list(map(Decimal, candidate))
+        values = [{A.identity: Decimal(v)} for v in held]
+        return _mix_windows(tuple(_DAYS), prices, values, weight, ticker="NEW")
+
+    # The first session doubles the candidate's price. A subsequent 50% drop loses a third
+    # of the mix, even though the candidate started at half of the initial value.
+    flat = [100] * 22
+    candidate = [100] + [200] * 11 + [100] * 10
+    replay = mix(50., candidate, flat)
+    rows, events, closing, concentration = replay.windows, replay.events, replay.closing_weight, replay.concentration
+    assert [row[:4] for row in concentration] == [
+        ("Opening", _DAYS[0], "50.00%", "Tied for 1"),
+        ("Peak weight", _DAYS[1], "66.67%", "1"),
+        ("Latest", _DAYS[-1], "50.00%", "Tied for 1")]
+    assert "AAA, NEW (tied)" in concentration[0][5]
+    assert concentration[1][6] == "—" and concentration[1][7] == "NEW + AAA · 100.00%"
+    assert closing == 50
+    assert rows[0] == ("Full 21", "50.00%", "50.00%", "0.00%", "0.00%", "No decline", "−33.33%")
+    assert rows[1][1:3] == ("66.67%", "66.67%")
+    assert rows[2][1:3] == ("66.67%", "50.00%")
+    assert events == [("Mix", _DAYS[11], _DAYS[12], "0.00%", "−33.33%", "0.00 pp", "−33.33 pp")]
+    assert not replay.recovery
+    replay = mix(50, flat, candidate)
+    rows, events, concentration = replay.windows, replay.events, replay.concentration
+    assert len(concentration) == 2 and concentration[0][0] == "Opening · peak weight"
+    assert events[0][0] == "Both" and len(events) == 1
+    assert rows[0][-2:] == ("−50.00%", "−33.33%")
+    replay = mix(50, [100, 120] + [120] * 20, [100, 80] + [80] * 20)
+    rows, events, closing = replay.windows, replay.events, replay.closing_weight
+    assert closing == 60
+    assert rows[0][-2:] == ("−20.00%", "No decline")
+    assert events[0][0] == "Stocks" and events[0][-2:] == ("−10.00 pp", "+10.00 pp")
+    assert [row[:2] for row in replay.recovery] == [
+        (_DAYS[1], "Mix at or above at trough"), (_DAYS[-1], "Stocks still below")]
+    falling = mix(50, [100, 120] + [110] * 20, [100] + [80] * 21)
+    assert falling.recovery[0][1] == "Mix at or above at trough · Now below"
+    assert not mix(50, flat, [100] * 21 + [90]).recovery
+    for weight in (0, 100, True, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            mix(weight, flat, flat)
+
+    # The unchanged candidate price can gain weight when other holdings fall.
+    held = [{A.identity: Decimal(60), B.identity: Decimal(40)} for _ in flat]
+    held[-1] = {A.identity: Decimal(10), B.identity: Decimal(15)}
+    replay = _mix_windows(tuple(_DAYS), list(map(Decimal, flat)), held, 20, ticker="NEW")
+    closing, concentration = replay.closing_weight, replay.concentration
+    assert closing == 50 and len(concentration) == 2
+    assert concentration[0][-2:] == ("AAA + BBB · 100.00%", "AAA + BBB · 80.00%")
+    assert concentration[-1] == ("Latest · peak weight", _DAYS[-1], "50.00%", "1", "BBB · 60.00%",
+                                 "NEW · 50.00%", "BBB + AAA · 100.00%", "NEW + BBB · 80.00%")
+
+
+def test_shallower_candidate_drawdown_can_last_longer_and_equal_highs_end_the_streak():
+    from decimal import Decimal
+    from src.holdings_watchlist_scenario import _mix_windows
+    from test_holdings_risk_mix import _weight_rows
+
+    title = "Closes below each basket’s running high"
+    # A new high on the same day as a recovery ends one stretch. A later tie ends the next.
+    stocks = [100, 80, 110, 109, 110] + [110] * 17
+    prices = [100, 100, 86, 87, 90] + [89] * 17
+    values = [{A.identity: Decimal(n)} for n in stocks]
+    replay = _mix_windows(tuple(_DAYS), list(map(Decimal, prices)), values, 50, ticker="NEW")
+    assert _weight_rows(replay.duration, title) == [
+        ["Stocks", "−20.00%", "2", "1", _DAYS[0], _DAYS[2], "0"],
+        ["Mix", "−10.00%", "20", "17", _DAYS[4], "Still below", "17"]]
+    assert "Mix had a smaller maximum decline" in replay.duration
+    assert replay.recovery == [
+        (_DAYS[2], "Stocks regained", "+10.00%", "−2.00%", "+5.00 pp", "−7.00 pp"),
+        (_DAYS[4], "Mix regained · Below again", "+10.00%", "0.00%", "+5.00 pp", "−5.00 pp")]
+    prices = [100, 100, 90, 91, 90] + [90] * 17
+    replay = _mix_windows(tuple(_DAYS), list(map(Decimal, prices)), values, 50, ticker="NEW")
+    assert _weight_rows(replay.duration, title)[1][2:] == ["1", "1", _DAYS[0], _DAYS[2], "0"]
+    assert "smaller maximum decline" not in replay.duration
+    assert replay.recovery == [
+        (_DAYS[2], "Stocks regained / Mix regained", "+10.00%", "0.00%", "+5.00 pp", "−5.00 pp")]
+    # Same hypothetical opening weight, but the candidate has doubled before the stock decline.
+    prices = [100, 200, 200, 205, 190] + [190] * 17
+    stocks = [100, 100, 80, 95, 100] + [100] * 17
+    replay = _mix_windows(tuple(_DAYS), list(map(Decimal, prices)), [{A.identity: Decimal(n)} for n in stocks],
+                          50, ticker="NEW")
+    assert replay.recovery == [
+        (_DAYS[3], "Mix regained · Below again", "−5.00%", "0.00%", "−1.67 pp", "+1.67 pp"),
+        (_DAYS[4], "Stocks regained", "0.00%", "−3.33%", "0.00 pp", "−3.33 pp")]
+
+
+def test_candidate_first_decline_above_limit_uses_each_high_and_two_decimal_precision():
+    from decimal import Decimal
+    from src.holdings_watchlist_scenario import _mix_windows
+    from test_holdings_risk_mix import _weight_rows
+
+    values = [{A.identity: Decimal(100)}] * 22
+    prices = list(map(Decimal, ["100", "200", "169.99", "169.98", "205"] + ["125"] * 17))
+    replay = _mix_windows(DAYS, prices, values, 50, ticker="NEW", limits={"drawdown": "10"})
+    assert "First decline above 10.00%" in replay.duration and not replay.limits
+    rows = _weight_rows(replay.duration, "Closes below each basket’s running high")
+    # Mix drops from 150 to 134.995, still 10.00% at display precision, then to 134.99.
+    assert [row[-1] for row in rows] == ["Never", DAYS[3]]
+    assert replay.crossings == {(1, 3): "Mix"}
+    no_rule = _mix_windows(DAYS, prices, values, 50, ticker="NEW")
+    assert "First decline above" not in no_rule.duration
+    assert not no_rule.crossings
+    assert no_rule.events == replay.events and no_rule.path == replay.path
+
+
+def test_candidate_limits_compare_all_closes_at_display_precision_and_preserve_missing_baselines():
+    from decimal import Decimal
+    from src.holdings_watchlist_scenario import _mix_windows
+
+    flat = [Decimal(100)] * 22
+    held = [{A.identity: Decimal(60), B.identity: Decimal(40)} for _ in flat]
+    # At 20%, AAA starts at 48% in the mix. A candidate jump then puts NEW above 55%.
+    candidate = flat.copy()
+    candidate[4] = Decimal(600)
+    limits = {"largest": "55", "top_two": "80", "drawdown": "10"}
+    def readings(values, rules):
+        return _mix_windows(DAYS, candidate, values, 20., ticker="NEW", limits=rules).limits
+
+    assert not readings(held, {}) and not readings(held, {"drawdown": "10"})
+    assert readings(held, limits) == [
+        ("Largest · 55.00%", "22", "1", "0", f"21 · {DAYS[0]}"),
+        ("Top two · 80.00%", "22", "1", "0", f"21 · {DAYS[0]}")]
+    # With unchanged dollars per name, the candidate can be the only cause of exceeding today's rule.
+    even = [{A.identity: Decimal(50), B.identity: Decimal(50)} for _ in flat]
+    assert readings(even, {"largest": "50"}) == [("Largest · 50.00%", "0", "1", f"1 · {DAYS[4]}", "0")]
+    candidate[4] = Decimal("400.001")
+    assert readings(even, {"largest": "50"})[0][1:] == ("0", "0", "0", "0")
+    assert readings([{A.identity: Decimal(100)} for _ in flat], {"top_two": "95"}) == [
+        ("Top two · 95.00%", "—", "22", "—", "—")]
+
+
+def test_watchlist_on_whole_portfolio_down_days_uses_all_confirmed_shares_and_keeps_the_candidate_out(
+        tmp_path, portfolio, monkeypatch):
+    from src.holdings_alert_rules import load_rules, save_rules
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    one, two, candidate, other = profile.positions
+    current = save_positions("local", tracked, (one, two), project_root=tmp_path, as_of=_DAYS[0])
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: ({}, []))
+
+    def prices(position, values):
+        bars = list(zip(_DAYS, values + [values[-1]] * (22 - len(values)), strict=True))
+        checks[position.identity].update(last_split=None, closes=bars, close=bars[-1][1])
+
+    # One share gained 10 while two shares each lost 6. Then both stocks contributed equally.
+    prices(one, [100, 110, 108, 110])
+    prices(two, [100, 94, 93, 92])
+    prices(candidate, [100, 105, 94.5, 80])
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def render():
+        app.session_state["hp-drivers"] = True
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Watchlist on portfolio declines" in h.proto.body)
+
+    def choose():
+        return next(s for s in app.selectbox if s.label == "Unheld company to compare")
+
+    def toggle():
+        return next(c for c in app.checkbox if c.label.startswith("Compare on portfolio down days"))
+
+    def drawdowns():
+        return "".join(h.proto.body for h in app.get("html") if "Watchlist during portfolio drawdowns" in h.proto.body)
+
+    def reverse():
+        return "".join(h.proto.body for h in app.get("html") if "Portfolio during watchlist drawdowns" in h.proto.body)
+
+    def recovery():
+        return "".join(h.proto.body for h in app.get("html") if "After the drawdown trough" in h.proto.body)
+
+    assert not render()
+    choose().select(candidate.identity)
+    assert not render() and not toggle().value
+    toggle().check()
+    table = render()
+    assert all(s in table for s in ("−0.67%", "+5.00%", "−4.00 pp", "−1.34%", "−10.00%", "−0.67 pp",
+                                    one.ticker + ", " + two.ticker, candidate.ticker))
+    assert other.ticker not in table and _DAYS[3] not in table and table.index(_DAYS[2]) < table.index(_DAYS[1])
+    assert any("fell on 1 of 2" in w.value and "21 sessions" in w.value for w in app.caption)
+    full, earlier, latest = (next(row for row in drawdowns().split("</tr>") if label in row)
+                             for label in ("Full 21", "Earlier 10", "Latest 10"))
+    assert all(v in full for v in (_DAYS[0], _DAYS[2], "−2.00%", "−5.50%", "−3.50 pp"))
+    assert any(all(v in row for v in ("Full 21", _DAYS[1], _DAYS[3], "−23.81%", "−1.34%"))
+               for row in reverse().split("</tr>"))
+    assert all(v in earlier for v in (_DAYS[1], _DAYS[2], "−1.34%", "−10.00%"))
+    assert "No decline" in latest and "0.00%" not in latest
+
+    def weight():
+        return next(w for w in app.number_input if w.label == f"Hypothetical opening weight for {candidate.ticker} (%)")
+
+    def replay(title="Fixed opening mix versus current stocks"):
+        return "".join(h.proto.body for h in app.get("html") if title in h.proto.body)
+
+    assert not replay() and weight().value is None
+    weight().set_value(20.)
+    assert render() == table
+    full = next(row for row in replay().split("</tr>") if "Full 21" in row)
+    assert all(v in full for v in ("20.00%", "16.95%", "−2.00%", "−5.60%", "−6.04%"))
+    duration = "Closes below each basket’s running high"
+    assert all(v in replay(duration) for v in ("Stocks", "Mix", "Still below", _DAYS[0], _DAYS[1]))
+    concentration = "Watchlist weight and concentration"
+    assert all(v in replay(concentration) for v in ("Peak weight", _DAYS[1], "16.95%", "83.05%"))
+    assert other.ticker not in replay(concentration)
+    rules = "Concentration above saved limits"
+    assert not replay(rules)
+    save_rules(tmp_path, current.revision, None, {"largest": "60", "top_two": "85", "drawdown": "2"}, {})
+    saved_limits = load_rules(tmp_path)
+    assert render() == table and weight().value == 20.
+    assert "First decline above 2.00%" in replay(duration)
+    assert "Never" in replay(duration) and _DAYS[2] in replay(duration)
+    assert all(v in replay(rules) for v in ("Largest · 60.00%", "Top two · 85.00%", f"22 · {_DAYS[0]}"))
+    assert load_rules(tmp_path) == saved_limits
+    events = replay("Compare drawdowns on the same dates")
+    assert any(all(v in row for v in ("Mix", _DAYS[1], _DAYS[3], "−1.34%", "−6.04%", "−1.06 pp", "−4.98 pp"))
+               for row in events.split("</tr>"))
+    assert any(all(v in row for v in ("Stocks", _DAYS[0], _DAYS[2], "−2.00%", "−2.70%"))
+               for row in events.split("</tr>"))
+    label = "Recovery from the stock portfolio’s largest decline"
+    assert all(text in replay(label) for text in (_DAYS[-1], "Stocks still below / Mix still below",
+                                                  "−2.00%", "−5.60%", "−1.60 pp", "−4.00 pp"))
+    assert load_position_profile("local", tracked, project_root=tmp_path) == current
+    # Ignore the candidate's own low outside the portfolio window. Include an interim dip before recovery.
+    prices(candidate, [100, 80, 105, 40])
+    assert render()
+    assert not replay() and not replay(concentration) and not replay(rules) and weight().value is None
+    assert not replay(duration) and not replay(label)
+    full = next(row for row in drawdowns().split("</tr>") if "Full 21" in row)
+    assert all(v in full for v in ("−2.00%", "+5.00%", "+7.00 pp", "−20.00%", _DAYS[1]))
+    assert "−60.00%" not in full
+    assert any(all(v in row for v in ("Portfolio", _DAYS[0], _DAYS[2], candidate.ticker,
+                                      "+5.00%", "−61.90%", "−60.00%", "At or above at trough · Now below"))
+               for row in recovery().split("</tr>"))
+    assert "Not regained" in recovery() and other.ticker not in recovery()
+    prices(candidate, [100, 105, 94.5, 80])
+    assert {w.proto.url for w in app.get("link_button") if w.label.endswith("· Comparison prices")} == {
+        checks[p.identity]["price_url"] for p in (one, two, candidate)}
+    checks[two.identity]["last_split"] = _DAYS[7]
+    assert not render() and any("every current holding" in w.value for w in app.caption)
+    assert not replay() and not replay(concentration)
+    assert not any(w.label.startswith("Hypothetical opening weight") for w in app.number_input)
+    assert not drawdowns() and not reverse() and not recovery()
+    prices(two, [100, 105, 106, 107])
+    assert not render() and any("no declines" in w.value for w in app.caption)
+    assert not drawdowns()
+    assert "+1.25%" in reverse() and "−23.81%" in reverse()
+    prices(candidate, [100, 100, 101])
+    assert not render() and not reverse() and not recovery()
+    assert any(candidate.ticker in w.value and "no drawdown" in w.value for w in app.caption)
+    prices(candidate, [100, 105, 94.5, 80])
+    choose().select(other.identity)
+    assert not render() and not toggle().value and not reverse() and not recovery()
+    assert load_position_profile("local", tracked, project_root=tmp_path) == current
+    assert store.load_hypotheses(tmp_path) == ((), None)
+    save_positions("local", tracked, (one,), project_root=tmp_path, as_of=_DAYS[0], confirmed=False)
+    assert not render()
+    assert not any(s.label == "Unheld company to compare" for s in app.selectbox)
+    assert not any(c.label.startswith("Compare on portfolio down days") for c in app.checkbox)
+    save_positions("local", tracked, (one,), project_root=tmp_path, as_of=_DAYS[0])
+    assert not render()
+    choose().select(candidate.identity)
+    assert not render() and not toggle().value
+    toggle().check()
+    refreshed = render()
+    assert one.ticker in refreshed and two.ticker not in refreshed and _DAYS[1] not in refreshed
+    assert any("fell on 1 of 1" in w.value for w in app.caption)
+
+
+def test_candidate_can_create_the_first_overlap_when_reviewed_assumptions_are_disjoint():
+    from decimal import Decimal
+    from src.holdings_watchlist_scenario import _link_weights, _mix_windows
+
+    values = {("AAA", "1"): Decimal(60), ("BBB", "2"): Decimal(30), ("CCC", "3"): Decimal(10)}
+    memberships = {("AAA", "1"): {1}, ("BBB", "2"): {2}}
+    prices = [Decimal(100)] * 22
+    prices[4] = prices[6] = Decimal(300)
+    path = _mix_windows(DAYS, prices, [values] * 22, 25, ticker="NEW").path
+    rows = _link_weights(path, memberships, {1, 2})
+    assert [row[:5] for row in rows] == [("#1", "60.00%", "45.00%", "70.00%", "+10.00 pp"),
+                    ("#2", "30.00%", "22.50%", "47.50%", "+17.50 pp"),
+                    ("Any selected", "90.00%", "67.50%", "92.50%", "+2.50 pp"),
+                    ("Two or more", "0.00%", "0.00%", "25.00%", "+25.00 pp")]
+    assert rows[-1][5:] == ("50.00%", DAYS[4], "50.00 pp")
+    assert rows[0][5:] == ("80.00%", DAYS[4], "50.00 pp")
+    assert _link_weights(path, memberships, {1})[-1][3:] == ("0.00%", "0.00 pp", "—", "—", "—")
+    assert not _link_weights(path, memberships, {1, 3})
+    assert not _link_weights(path, {("AAA", "4"): {1, 2}}, {1, 2})
+
+
+def test_lower_name_concentration_can_hide_more_shared_exposure_on_the_same_close():
+    from decimal import Decimal
+    from src.holdings_watchlist_scenario import _mix_windows, _shared_tradeoffs
+
+    held = {("AAA", "1"): Decimal(60), ("BBB", "2"): Decimal(30), ("CCC", "3"): Decimal(10)}
+    links = {("AAA", "1"): {1}, ("BBB", "2"): {2}}
+    prices = [Decimal(100)] * 22
+    prices[3] = prices[4] = Decimal(300)  # A 50% candidate leaves the top two at 80%.
+    prices[6] = Decimal(600)  # Now the largest holding exceeds 60%, while the top two are below 90%.
+    path = _mix_windows(DAYS, prices, [held] * 22, 25, ticker="NEW").path
+    rows = _shared_tradeoffs(path, links, {1, 2}, "NEW")
+    assert ("Two or more", "Largest", "21 of 22", DAYS[3], "60.00% → 50.00%", "0.00% → 50.00%",
+            "+50.00 pp") in rows
+    assert ("Two or more", "Top two", "22 of 22", DAYS[6], "90.00% → 86.67%", "0.00% → 66.67%",
+            "+66.67 pp") in rows
+    assert ("#1", "Largest", "21 of 22", DAYS[3], "60.00% → 50.00%", "60.00% → 80.00%", "+20.00 pp") in rows
+    assert {row[0] for row in _shared_tradeoffs(path, links, {1}, "NEW")} == {"#1", "Any selected"}
+    assert not _shared_tradeoffs(path, links, {3}, "NEW")
+    assert not _shared_tradeoffs(path, links, {1, 2}, "AAA")
+    assert not _shared_tradeoffs(path, {k: {1, 2} for k in held}, {1, 2}, "NEW")
+
+
+def test_limit_crossings_share_tied_peak_and_keep_offsets_unlinked_and_candidate_separate():
+    from decimal import Decimal
+    from src.holdings_watchlist_scenario import _crossing_rows, _mix_windows
+
+    a, b, c = A.identity, B.identity, C.identity
+    opening = {a: Decimal(60), b: Decimal(30), c: Decimal(10)}
+    tied = {a: Decimal(50), b: Decimal(35), c: Decimal(15)}
+    lost = {a: Decimal(30), b: Decimal(40), c: Decimal(15)}
+    replay = _mix_windows(DAYS, [Decimal(100)] * 2 + [Decimal(90)] * 20,
+                          [opening, tied] + [lost] * 20, 20, ticker="NEW", limits={"drawdown": "10"})
+    assert replay.crossings == {(1, 2): "Both"}
+    links = {a: {1, 2}, b: {2}}
+    rows = _crossing_rows(replay.path, replay.crossings, links, {1, 2}, "NEW")
+    assert rows == [
+        ("Both", DAYS[1], DAYS[2], "#1 + #2 · AAA", "−20.00 pp", "−16.00 pp"),
+        ("Both", DAYS[1], DAYS[2], "#2 · BBB", "+5.00 pp", "+4.00 pp"),
+        ("Both", DAYS[1], DAYS[2], "Unlinked · CCC", "0.00 pp", "0.00 pp"),
+        ("Both", DAYS[1], DAYS[2], "#1 + #2 · NEW (hypothetical)", "—", "−2.00 pp"),
+        ("Both", DAYS[1], DAYS[2], "Basket return", "−15.00%", "−14.00%")]
+    assert not _crossing_rows(replay.path, replay.crossings, links, {3}, "NEW")
+    assert not _crossing_rows(replay.path, replay.crossings, {("AAA", "4"): {1}}, {1}, "NEW")
+
+
+def test_watchlist_overlap_uses_distinct_holdings_and_calendar_windows_after_review(tmp_path, portfolio, monkeypatch):
+    from src.holdings_alert_rules import save_rules
+
+    tracked, checks = portfolio
+    sheet = load_position_profile("local", tracked, project_root=tmp_path)
+    one, shared, third, candidate = sheet.positions
+    current = save_positions("local", tracked, sheet.positions[:3], project_root=tmp_path, as_of=_DAYS[0])
+    save_rules(tmp_path, current.revision, None, {"drawdown": "3"}, {})
+    notes = {p.identity: _summary("Capital spending grew.") for p in current.positions}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes, notes)
+    clock = [_NOW - timedelta(minutes=1)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+    for index, group in enumerate(((one, shared), (shared, third))):
+        links = tuple(store.HypothesisLink(*p.identity, "Volume increases.", "Orders fall.", evidence[p.identity])
+                      for p in group)
+        store.save_hypothesis(tmp_path, question, f"Event {index}", links, profile_revision=current.revision,
+                              revision=store.load_hypotheses(tmp_path)[1])
+        clock[0] += timedelta(seconds=1)
+    original = store.load_hypotheses(tmp_path)
+    # One of the three portfolio losses is on the oldest return. Only the first two
+    # include a net loss in the overlapping group. The worst session is day two.
+    def prices(p, changes):
+        bars = [(day, changes.get(i, 100)) for i, day in enumerate(_DAYS)]
+        checks[p.identity].update(last_split=None, closes=bars, close=bars[-1][1])
+
+    prices(one, {12: 88})
+    prices(shared, {1: 97, 2: 85, 12: 103})
+    prices(third, {})
+    prices(candidate, {1: 110, 2: 99, 12: 75})
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def render():
+        app.session_state["hp-drivers"] = True
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Watchlist and overlapping losses"'
+                       in h.proto.body)
+
+    def toggle(label):
+        return next(c for c in app.checkbox if label in c.label)
+
+    def attribution():
+        return "".join(h.proto.body for h in app.get("html")
+                       if 'aria-label="Linked holdings during the two drawdowns"' in h.proto.body)
+
+    def weight():
+        return next(w for w in app.number_input if w.label.startswith("Hypothetical opening weight"))
+
+    def links():
+        return next((w for w in app.multiselect if w.label.startswith("Possible links for")), None)
+
+    def exposure():
+        return "".join(h.proto.body for h in app.get("html") if "Candidate and shared exposure" in h.proto.body)
+
+    def tradeoffs():
+        return "".join(h.proto.body for h in app.get("html") if "Lower concentration with more shared exposure"
+                       in h.proto.body)
+
+    def crossings():
+        return "".join(h.proto.body for h in app.get("html") if "Contributions at the first drawdown limit crossing"
+                       in h.proto.body)
+
+    assert not render()
+    next(w for w in app.selectbox if w.label == "Unheld company to compare").select(candidate.identity)
+    assert not render()
+    toggle("Compare on portfolio down days").check()
+    toggle("Compare overlap across").check()
+    assert not render()
+    next(w for w in app.multiselect if w.label == "Assumptions to compare").set_value([0, 1])
+    assert not render() and not attribution()
+    weight().set_value(25.)
+    assert not render() and not links() and not exposure() and not crossings()
+    toggle("I reviewed the selected links").check()
+    table = render()
+    assert links().value == [] and not exposure() and not crossings()
+    links().set_value([1])
+    assert render() == table and "Two or more" in exposure()
+    assert tradeoffs() and "Two or more" not in tradeoffs()
+    # Two shares of the overlapping holding contribute 206 of 744 at its peak without the candidate link.
+    assert any(all(v in row for v in ("Two or more", "33.33%", "25.00%", "−8.33 pp", "27.69%", _DAYS[12]))
+               for row in exposure().split("</tr>"))
+    links().set_value([1, 2])
+    assert render() == table
+    assert "Two or more" in tradeoffs() and "Any selected" not in tradeoffs()
+    attribution_rows = crossings().split("</tr>")
+    assert any(all(v in row for v in ("Stocks", _DAYS[0], _DAYS[2], f"#1 + #2 · {shared.ticker}", "−5.00 pp",
+                                      "−3.75 pp")) for row in attribution_rows)
+    assert any(all(v in row for v in ("Mix", _DAYS[1], _DAYS[2], f"#1 + #2 · {candidate.ticker} (hypothetical)",
+                                      "−2.70 pp")) for row in attribution_rows)
+    assert any(all(v in row for v in ("Two or more", "33.33%", "25.00%", "50.00%", "+16.67 pp",
+                                      "50.86%", _DAYS[1], "27.03 pp"))
+               for row in exposure().split("</tr>"))
+    assert any("Any selected" in row and _DAYS[0] in row and "100.00%" in row
+               for row in exposure().split("</tr>"))
+    weight().set_value(10.)
+    assert render() == table and links().value == [] and not exposure()
+    assert not tradeoffs() and not crossings()
+    both = attribution()
+    assert all(x in both for x in (_DAYS[0], _DAYS[2], _DAYS[1], _DAYS[12], "−31.82%", "−1.00%"))
+    assert both.count(shared.ticker) == 1
+    assert any(f"#1 + #2 · {shared.ticker}" in row and "−5.00 pp" in row and "+2.02 pp" in row
+               for row in both.split("</tr>"))
+    assert any(one.ticker in row and "−2.02 pp" in row for row in both.split("</tr>"))
+    assert any("Stock portfolio" in row and "−5.00%" in row and "0.00%" in row for row in both.split("</tr>"))
+    assert all(v in both for v in ("Portfolio · latest", f"{candidate.ticker} · latest", _DAYS[-1], "−9.09%"))
+    assert any(f"#1 + #2 · {shared.ticker}" in row and "+1.01 pp" in row for row in both.split("</tr>"))
+    full, earlier, latest = (next(s for s in table.split("</tr>") if label in s)
+                             for label in ("Full 21", "Earlier 10", "Latest 10"))
+    assert all(s in full for s in ("2 of 3", "1 of 2", "0.00%", "−2.52 pp", "−25.00%"))
+    assert all(s in earlier for s in ("1 of 1", "−10.00%", "−4.04 pp"))
+    assert "0 of 1" in latest and "−25.00%" in latest and latest.count(">—</td>") >= 3
+    def drawdown_caption():
+        return next((c.value for c in app.caption if "Largest portfolio drawdown" in c.value), "")
+
+    assert all(t in drawdown_caption() for t in (_DAYS[0], _DAYS[2], shared.ticker, "−5.00 pp", candidate.ticker,
+                                                 "−1.00%"))
+    assert any(shared.ticker in c.value and "multiple assumptions" in c.value for c in app.caption)
+    details = next(h.proto.body for h in app.get("html") if "Overlapping losses by session" in h.proto.body)
+    assert all(s in details for s in (_DAYS[1], _DAYS[2], _DAYS[12], "−1.00 pp", "+1.00 pp", "+10.00%"))
+    assert _DAYS[13] not in details
+    # A gain of ten elsewhere restores the portfolio, while the shared position remains down ten.
+    prices(one, {12: 88, 21: 110})
+    prices(shared, {1: 97, 2: 85, 12: 103, 21: 95})
+    assert not render() and not attribution()  # latest values changed, so review must be renewed
+    toggle("I reviewed the selected links").check()
+    assert render()
+    assert any(f"#1 + #2 · {shared.ticker}" in row and "−1.67 pp" in row and "−0.67 pp" in row
+               for row in attribution().split("</tr>"))
+    assert any("Portfolio regained" in c.value and shared.ticker in c.value and "−1.67 pp" in c.value
+               for c in app.caption)
+    prices(candidate, {})
+    assert render() and "No decline" in attribution() and "−1.67 pp" in attribution()
+    prices(candidate, {1: 99, 2: 90})
+    assert render() and "Both · latest" in attribution() and "Portfolio · latest" not in attribution()
+    prices(candidate, {21: 75})
+    assert render() and f"{candidate.ticker} · trough" in attribution()
+    assert f"{candidate.ticker} · latest" not in attribution() and "Portfolio · latest" in attribution()
+    prices(candidate, {1: 110, 2: 99, 12: 75})
+    prices(one, {12: 88})
+    prices(shared, {1: 97, 2: 85, 12: 103})
+    render()
+    toggle("I reviewed the selected links").check()
+    assert render() == table and not any("Portfolio regained" in c.value for c in app.caption)
+    checks[candidate.identity]["last_split"] = _DAYS[4]
+    assert not render() and any("Overlap across assumptions" in h.proto.body for h in app.get("html"))
+    assert not drawdown_caption() and not attribution()
+    checks[candidate.identity]["last_split"] = None
+    assert render() == table
+    del checks[third.identity]["closes"][6]
+    assert not render() and not attribution()
+    prices(third, {})
+    assert render() == table
+    prices(one, {})
+    prices(shared, {})
+    assert not render() and "−31.82%" in attribution() and "No decline" in attribution()
+    prices(candidate, {21: 200})
+    assert not render() and not links() and not exposure()
+    weight().set_value(25.)
+    assert not render()
+    links().set_value([1, 2])
+    assert not render() and any(all(v in row for v in ("Two or more", "20.00%", "60.00%", "+26.67 pp"))
+                                for row in exposure().split("</tr>"))
+    prices(candidate, {1: 110, 2: 99, 12: 75})
+    assert not render() and not links() and not exposure()
+    assert any(f"#1 + #2 · {shared.ticker}" in row and "0.00 pp" in row and "—" in row
+               for row in attribution().split("</tr>"))
+    weight().set_value(25.)
+    assert not render()
+    links().set_value([1, 2])
+    assert not render() and exposure()
+    notes[one.identity] = _summary("Capital spending fell.")
+    assert not render() and not any("Overlapping losses by session" in h.proto.body for h in app.get("html"))
+    assert not links() and not exposure()
+    assert not drawdown_caption() and not attribution()
+    assert load_position_profile("local", tracked, project_root=tmp_path) == current
+    assert store.load_hypotheses(tmp_path) == original
+
+
 def test_disputed_prior_sales_and_current_margins_are_withheld_independently():
-    from src.holdings_watchlist_fit import latest_statement
+    from src.holdings_watchlist_fit import _business_spread, latest_statement
     from test_holdings_fundamentals import FICT, KEY
 
     stamp = _NOW.isoformat()
     context = _context()
     saved, checked = _research(KEY, context, stamp)
     check = dict(filing_status="checked", filing_success_at=stamp)
+    current = latest_statement(FICT, saved, checked, check, "Checked", _NOW)[0][0]
+    assert current.prior_start == "2024-01-01"
+    for mismatch in (dict(start="2025-01-02"), dict(prior_start="2024-01-02"), dict(prior_end="2024-12-30"),
+                     dict(form="10-Q"), dict(prior_source=None)):
+        assert _business_spread(current, replace(current, **mismatch)) is None
+    faster = replace(current, revenue_yoy_pct=26.006)
+    assert _business_spread(current, faster) == ("−1.01 pp", "0.00 pp", "0.00 pp")
 
     def compare(end, field):
         changed = deepcopy(context)
@@ -222,9 +908,11 @@ def test_disputed_prior_sales_and_current_margins_are_withheld_independently():
 
     period = compare("2024-12-31", "revenue")
     assert period.revenue == 150 and period.revenue_yoy_pct is None and period.prior_source is None
+    assert _business_spread(current, period) is None
     assert period.operating_margin_pct and period.prior_operating_margin_pct is None
     period = compare("2025-12-31", "operating_income")
     assert period.revenue_yoy_pct == 25 and period.operating_margin_pct is None
+    assert _business_spread(current, period) == ("0.00 pp", "—", "0.00 pp")
     assert period.prior_operating_margin_pct is None
     period = compare("2024-12-31", "operating_income")
     assert period.revenue_yoy_pct == 25 and period.operating_margin_pct and period.prior_operating_margin_pct is None
@@ -233,6 +921,8 @@ def test_disputed_prior_sales_and_current_margins_are_withheld_independently():
         for end in ("2024-12-31", "2025-12-31"):
             period = compare(end, field)
             assert period.cash_bridge is None and period.revenue_yoy_pct == 25
+            assert _business_spread(current, period) == ("0.00 pp", "0.00 pp", "—")
+            assert _business_spread(period, current) == ("0.00 pp", "0.00 pp", "—")
     for field in ("revenue", "cash_from_operations", "capital_expenditures", "operating_income"):
         period = compare("2023-12-31", field)
         assert period.cash_bridge and not period.cash_bridge.earlier
@@ -324,6 +1014,42 @@ def test_watchlist_down_days_separate_the_two_windows_and_never_count_flat_close
     assert _window_row("Full", sessions((candidate, one, [100] * 22)))[1:3] == ("0 of 21", "—")
 
 
+def test_watchlist_never_offers_a_held_issuer_under_a_second_symbol_or_reused_ticker():
+    from types import SimpleNamespace
+    from src.holdings_watchlist_fit import render_candidate
+
+    sheet = SimpleNamespace(positions=(A, B), revision="confirmed")
+    alias = replace(A, ticker="ZZZ")
+    reused = replace(B, sec_cik=C.sec_cik)
+    watchlist = {p.identity: (p, None, None) for p in (A, B, alias, reused)}
+    assert render_candidate(None, watchlist, sheet, (), None, {}, None) is None
+
+
+def test_unheld_split_can_precede_the_whole_price_window_without_redating_the_holdings_sheet():
+    from src.holdings_watchlist_fit import _paths
+
+    now = datetime.combine(TODAY, time(22), timezone.utc)
+    bars = list(zip(DAYS, [100, 110] * 11, strict=True))
+    checks = {p.identity: dict(_check(p, bars), last_split=None) for p in (A, B, C)}
+    sheet_date = (datetime.fromisoformat(DAYS[0]) - timedelta(days=7)).date().isoformat()
+    before = deepcopy(checks)
+    checks[A.identity]["last_split"] = DAYS[0]
+    assert _paths(A, (B, C), checks, sheet_date, now)
+    assert not _paths(B, (A, C), checks, sheet_date, now)
+    assert not _paths(A, (B, C), checks, None, now)
+    checks[A.identity]["split_review_date"] = DAYS[0]
+    assert not _paths(A, (B, C), checks, sheet_date, now)
+    del checks[A.identity]["split_review_date"]
+    checks[A.identity]["last_split"] = DAYS[1]
+    assert not _paths(A, (B, C), checks, sheet_date, now)
+    checks[A.identity]["last_split"] = None
+    assert checks == before
+    del checks[A.identity]["last_split"]
+    assert not _paths(A, (B, C), checks, sheet_date, now)
+    del checks[A.identity]
+    assert not _paths(A, (B, C), checks, sheet_date, now)
+
+
 def test_candidate_price_comparison_withholds_gaps_splits_and_different_dates():
     from src.holdings_watchlist_fit import _paths
 
@@ -331,6 +1057,8 @@ def test_candidate_price_comparison_withholds_gaps_splits_and_different_dates():
     bars = list(zip(DAYS, [100, 110] * 11))
     checks = {p.identity: dict(_check(p, bars), last_split=None) for p in (A, B, C)}
     assert _paths(A, (B, C), checks, DAYS[0], now)
+    alias = replace(A, sec_cik=B.sec_cik)
+    assert not _paths(alias, (B, C), {**checks, alias.identity: checks[A.identity]}, DAYS[0], now)
     for change in (dict(closes=bars[:5] + bars[6:]), dict(last_split=DAYS[4]), dict(price_status="stale"),
                    dict(close_date=DAYS[-2], closes=bars[:-1], close=100), dict(price_url=checks[B.identity]["price_url"])):
         bad = dict(checks)

@@ -5,7 +5,7 @@ from math import isclose
 from statistics import median
 
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
-from src.holdings_fundamentals import filing_versions_retained
+from src.holdings_fundamentals import conflicting_facts, disputed_annual_eps, filing_versions_retained
 from src.holdings_sensitivity import render_dcf_sensitivity, render_earnings_sensitivity
 from src.holdings_sessions import observed_close
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
@@ -22,6 +22,8 @@ from src.verified_workbench_evidence import _private_evidence_available, _verifi
 
 
 _CASES = ("Bear", "Base", "Bull")
+EPS_CONFLICT = "Saved statements and P/E disagree on annual diluted EPS. Check the original 10-K."
+REVENUE_CONFLICT = "Saved versions contain conflicting annual revenue. Check the period, definition and filing."
 _INVALID = (KeyError, AttributeError, TypeError, ValueError, IndexError, OverflowError)
 
 
@@ -98,7 +100,7 @@ def _peer(context, inventory):
     return None
 
 
-def valuation_row(issuer, snapshot, *, profile_key, today, inventory=None):
+def valuation_row(issuer, snapshot, *, profile_key, today, inventory=None, history=()):
     """Fail independently for a missing annual basis, peer set or saved calculation."""
     result = dict(annual=None, peer=None, inputs=None, observed=None, annual_reason="Refresh financials.",
                   peer_reason="Capture industry references in Workbench.")
@@ -136,13 +138,25 @@ def valuation_row(issuer, snapshot, *, profile_key, today, inventory=None):
         if (context.get("scenario_base") or {}).get("status") == "excluded":
             result["annual_reason"] = "Financial issuers require a separate model."
         elif annual := _annual(context, observed):
-            result.update(annual=annual, inputs=saved_scenario_inputs(context), annual_reason="")
+            retained = {id(s): s for s in history if s is not snapshot}
+            conflicts = conflicting_facts(retained.values(), saved, (annual,), cutoff, independent_copies=True)
+            if (annual.end, "revenue") in conflicts:
+                result["annual_reason"] = REVENUE_CONFLICT
+            else:
+                result.update(annual=annual, inputs=saved_scenario_inputs(context), annual_reason="")
     except _INVALID:
         pass
     try:
         peer = context.get("peer_read_through") or {}
         if peer.get("status") == "research_comparison":
             comparison = _peer(context, saved)
+            if comparison:
+                conflicts = disputed_annual_eps(snapshot, history, saved, cutoff)
+                if conflicts:
+                    result["eps_conflicts"] = conflicts
+                    subject = comparison["subject"]
+                    if (subject["period_end"], subject["accession"]) in conflicts:
+                        return dict(result, peer_reason=EPS_CONFLICT)
             result.update(peer=comparison, peer_reason="" if comparison else "Recheck the filing, close and reference set.")
         elif peer.get("status") == "withheld":
             result.update(peer_reason=_reason(peer.get("reason")))
@@ -166,6 +180,15 @@ def _cases(st, key, context):
         if None not in (discount, terminal) and terminal >= discount:
             st.warning("Terminal growth must be below the discount rate.")
             return
+        currency = context["scenario_base"]["currency"]
+        target = st.number_input(f"Assumed enterprise value (full {currency}, optional)", value=None,
+                                 min_value=0., key=key + ":reverse",
+                                 help="Use a positive enterprise value in whole currency units. "
+                                      "Share price and equity market value are different measures.")
+        if target is not None and not _positive(target):
+            st.warning("Reverse DCF needs a positive enterprise value within the model limits. "
+                       "You can still compare the forward cases.")
+            target = None
     else:
         st.caption("Owner assumptions only. Use one annual period and the same share class for all cases. "
                    "Positive diluted EPS in USD × assumed P/E gives a hypothetical amount per share.")
@@ -179,7 +202,7 @@ def _cases(st, key, context):
                 continue
             params = dict(revenue_growth=growth/100, fcf_margin=margin/100, wacc=discount/100,
                           terminal_growth=terminal/100, forecast_years=years)
-            calc = run_online_scenario(context, params)
+            calc = run_online_scenario(context, params, assumed_enterprise_value=target)
             if calc["status"] != "calculated":
                 st.warning(f"{name} case withheld. Review the annual filing and assumptions.")
                 continue
@@ -202,7 +225,7 @@ def _cases(st, key, context):
         st.markdown(_table("Your hypothetical cases", "Case", labels, results), unsafe_allow_html=True)
         if dcf:
             st.caption("Growth can taper under the model. K, M, B and T denote thousands, millions, billions and trillions.")
-            render_dcf_sensitivity(st, context, cases)
+            render_dcf_sensitivity(st, context, cases, key=key)
         else:
             render_earnings_sensitivity(st, cases)
     st.caption("Complete each case to compare it here. These inputs stay in the active view and do not set price targets.")
@@ -218,7 +241,7 @@ def render_holdings_valuation(st, issuers, snapshots, *, today, profile_key="loc
         identity = issuer.ticker, issuer.sec_cik
         snapshot = snapshots.get(identity)
         row = valuation_row(issuer, snapshot, profile_key=profile_key, today=today,
-                            inventory=(inventories or {}).get(identity))
+                            inventory=(inventories or {}).get(identity), history=(history or {}).get(identity, ()))
         rows[issuer.ticker] = issuer, snapshot, row
         peer, annual = row["peer"], row["annual"]
         table.append({"Company": issuer.ticker, "Observed": str(row["observed"] or "—"),

@@ -10,7 +10,7 @@ import pandas as pd
 
 from src.config import AppConfig
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
-from src.holdings_profile import Position
+from src.holdings_profile import Position, ambiguous_position_ids
 from src.holdings_sessions import observed_close, trailing_sessions
 from src.monitor_brief import valid_close_time, verified_quote_url
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
@@ -227,6 +227,9 @@ def opening_paths(sheet, result, period, checks, *, today):
         return None, "The latest quantities are newer than the closing prices."
     if result["unknown_splits"]:
         return None, "Refresh prices to check split dates for the latest holdings."
+    latest = {(row["ticker"], row["sec_cik"]) for row in result["positions"]}
+    if ambiguous_position_ids(latest | {p.identity for p in sheet.positions}):
+        return None, "Check the ticker and SEC issuer across both position dates."
     if result["historical"]:
         today = historical_close_day(sheet.positions, checks, today=today, positions_as_of=sheet.as_of)
         if not today or today.isoformat() != horizon["end"]:

@@ -8,7 +8,7 @@ import pandas as pd
 from src import holdings_review as view
 from src.company_sec_online_preview import _iso_date
 from src.holdings_analytics import _prices, checked_session_prices, historical_close_day
-from src.holdings_profile import Position
+from src.holdings_profile import Position, ambiguous_position_ids
 from src.holdings_sessions import matches_dates, trailing_sessions
 from src.review_metrics import beta_vs_benchmark
 
@@ -126,9 +126,9 @@ def beta_trends(result, checks, benchmarks, dates, fits, *, opening, confirmed, 
         return {}, ["The earlier holdings lack matching historical price checks."]
     older = trailing_sessions(end, 85)[:64]
     values, issues = {}, []
+    disputed = ambiguous_position_ids(p.identity for p in (*positions, *latest))
     for p in positions:
-        if any(p.identity != q.identity and (p.ticker.replace(".", "-") == q.ticker.replace(".", "-")
-                                             or p.sec_cik == q.sec_cik) for q in latest):
+        if p.identity in disputed:
             return {}, [f"{p.ticker} · Check the ticker and SEC issuer across both position dates."]
         prices, reason = checked_session_prices(p, checks.get(p.identity), as_of, now,
                                                 historical_day=end if historical else None)

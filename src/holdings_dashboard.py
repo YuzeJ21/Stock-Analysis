@@ -90,7 +90,8 @@ def _recorded_change(st, profile, result, checks, now):
                                       ("Holding", "Shares", "Price effect", "Share effect", "Value change"), detail)))
 
 
-def render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable, *, coverage, profile, window, now):
+def render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable, *, coverage, profile, window, now,
+                     history=None):
     if result["historical"] or result.get("history_unverified") or not _private_evidence_available():
         return
     confirmed = profile.confirmed
@@ -133,7 +134,7 @@ def render_dashboard(st, result, rows, checks, snapshots, inventories, unavailab
         else:
             statements = "Held"
         valuation = valuation_row(issuer, snapshot, today=today, profile_key="local",
-                                  inventory=inventories.get(key))
+                                  inventory=inventories.get(key), history=(history or {}).get(key, ()))
         peer = valuation["peer"]
         multiple = f"{peer['subject']['multiple']:.1f}× · {peer['subject']['price_date']}" if peer else "—"
         table.append((issuer.ticker, view.pct(weights.get(issuer.ticker), signed=False),

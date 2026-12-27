@@ -38,3 +38,6 @@ testpaths = ["tests"]
 
 [tool.setuptools]
 packages = ["src", "src.providers"]
+
+[tool.setuptools.package-data]
+src = ["ReviewPassage.swift"]

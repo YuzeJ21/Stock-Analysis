@@ -35,6 +35,91 @@ def owner(tmp_path, monkeypatch):
     return tracked, profile, row, options, _path(tmp_path).with_name(store._FILE)
 
 
+def test_kpi_review_checks_the_rule_time_and_version_and_never_clears_a_wording_review(
+        tmp_path, owner, monkeypatch):
+    from src import holdings_kpi_review as kpis
+
+    tracked, profile, row, options, path = owner
+    ids = tuple(p.identity for p in profile.positions)
+    kpis._save(tmp_path, ids, {A.identity: "revenue"}, None, rules={A.identity: ("Year above", "100")})
+    rule_revision = kpis.preferences(tmp_path)[2]
+    hit = kpis.CheckedThreshold(A.identity, NOW - timedelta(days=2), "Revenue above 100",
+                                "https://example.org/source", None, "a" * 64, "b" * 64, "c" * 64, NOW, rule_revision)
+    digest = store.kpi_digest(row, hit)
+    args = dict(evidence_sha256=digest, profile_revision=profile.revision, monitor_revision=None,
+                history_revision=options["history_revision"], revision=None)
+    snapshots = [{"snapshot_sha256": hit.snapshot_digest}]
+    monkeypatch.setattr(store, "list_research_contexts", lambda **kw: snapshots)
+    kpi_path = path.with_name(store._KPI_FILE)
+    for changed in (replace(hit, checked_at=NOW - timedelta(days=1, seconds=1)),
+                    replace(hit, checked_at=NOW + timedelta(seconds=1)),
+                    replace(hit, accepted=NOW.replace(month=5, day=1)),
+                    replace(hit, basis_digest="d" * 64), replace(hit, identity=B.identity)):
+        with pytest.raises(ValueError):
+            store.save_kpi_review(tmp_path, row, changed, NOTE, **args)
+    assert not kpi_path.exists()
+    with pytest.raises(ValueError):
+        store.save_kpi_review(tmp_path, row, hit, NOTE, **dict(args, monitor_revision=(9,)))
+    for stale in ([], [{"snapshot_sha256": "f" * 64}], [*snapshots, {"snapshot_sha256": "e" * 64}]):
+        with monkeypatch.context() as changed:
+            changed.setattr(store, "list_research_contexts", lambda **kw: stale)
+            with pytest.raises(ValueError):
+                store.save_kpi_review(tmp_path, row, hit, NOTE, **args)
+    assert not kpi_path.exists()
+    result = store.save_kpi_review(tmp_path, row, hit, NOTE, **args)
+    records, revision = store.load_test_reviews(tmp_path, kpi=True)
+    assert records == (result,) and result.reading == hit.detail and result.interpretation == NOTE
+    assert kpi_path.stat().st_mode & 0o777 == 0o600 and not path.exists()
+    assert store.load_test_reviews(tmp_path) == ((), None)
+    store.save_test_review(tmp_path, row, A.identity, "Possible seasonal change.", **options)
+    original = kpi_path.read_bytes()
+    monkeypatch.setattr(store, "_now", lambda: NOW + timedelta(minutes=1))
+    with pytest.raises(ValueError):
+        store.save_kpi_review(tmp_path, row, hit, NOTE, **dict(args, revision=revision))
+    corrected = replace(hit, basis_digest="f" * 64)
+    args.update(evidence_sha256=store.kpi_digest(row, corrected))
+    with pytest.raises(ValueError):
+        store.save_kpi_review(tmp_path, row, corrected, NOTE, **args)
+    kpis._save(tmp_path, ids, {A.identity: "revenue"}, rule_revision, rules={A.identity: ("Year above", "90")})
+    with pytest.raises(ValueError):
+        store.save_kpi_review(tmp_path, row, corrected, NOTE, **dict(args, revision=revision))
+    assert kpi_path.read_bytes() == original and _load(tmp_path, tracked) == profile
+
+
+def test_review_clears_only_the_matching_kpi_in_one_hypothesis_and_preserves_later_wording(
+        tmp_path, owner, monkeypatch):
+    from src import holdings_kpi_review as kpis
+    from src.holdings_hypothesis_ui import changed_hypotheses
+
+    _, profile, row, options, _ = owner
+    ids = tuple(p.identity for p in profile.positions)
+    kpis._save(tmp_path, ids, {key: "revenue" for key in ids}, None,
+               rules={key: ("Year above", "100") for key in ids})
+    monkeypatch.setattr(hypotheses, "_now", lambda: NOW - timedelta(days=5))
+    sibling = _append(tmp_path, profile, links=row.links, revision=options["history_revision"], event="New story")
+    evidence = {link.identity: link.evidence_sha256 for link in row.links}
+    hit = kpis.CheckedThreshold(A.identity, NOW - timedelta(days=2), "Revenue above 100",
+                                "https://example.org/source", None, "a" * 64, "b" * 64, "c" * 64, NOW,
+                                kpis.preferences(tmp_path)[2])
+    other = replace(hit, identity=B.identity)
+    monkeypatch.setattr(store, "list_research_contexts", lambda **kw: [{"snapshot_sha256": hit.snapshot_digest}])
+    store.save_kpi_review(tmp_path, row, hit, NOTE, evidence_sha256=store.kpi_digest(row, hit),
+                          profile_revision=profile.revision, history_revision=hypotheses.load_hypotheses(tmp_path)[1],
+                          revision=None, monitor_revision=None)
+
+    def prompts(first):
+        targets = changed_hypotheses(tmp_path, profile, lambda q: evidence, options["summaries"], NOW,
+                                     thresholds={A.identity: first, B.identity: other})
+        return {item.saved_at: item for item in targets}
+
+    refreshed = replace(hit, inventory_digest="d" * 64, snapshot_digest="e" * 64)
+    current = prompts(refreshed)
+    assert current[sibling.saved_at].thresholds == (refreshed, other)
+    assert current[row.saved_at].thresholds == (other,) and A.identity in current[row.saved_at].wording
+    changed = replace(hit, basis_digest="f" * 64)
+    assert prompts(changed)[row.saved_at].thresholds == (changed, other)
+
+
 def test_review_scope_is_the_exact_version_and_set_of_matching_passages_for_one_issuer(owner):
     _, _, row, options, _ = owner
     summaries = options["summaries"]

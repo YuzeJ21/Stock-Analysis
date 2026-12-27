@@ -20,6 +20,87 @@ def _tables(app):
     return [item.value for item in app.markdown if '<table class="scenario-grid">' in item.value]
 
 
+def test_one_enterprise_value_tests_each_completed_path_without_changing_the_forward_cases():
+    from test_online_research_tools import CIK
+
+    context = _source()
+    app = _open(_snapshot(context))
+    _enter(app, {"Discount rate": 10., "Terminal growth": 2., "Forecast years": 5,
+                 "Bear growth": -50., "Bear FCFF margin": -10.,
+                 "Base growth": 10., "Base FCFF margin": 0., "Bull growth": 40.})
+    original = _tables(app)
+    assumed = run_online_scenario(context, parameters())["enterprise_value"]
+    field = "Assumed enterprise value"
+
+    def reverse():
+        assert not app.exception
+        return next((table for table in _tables(app) if "FCFF margins required at" in table), "")
+
+    assert not reverse()
+    _enter(app, {field: assumed})
+    assert all(v in reverse() for v in ("USD", _amount(assumed), "Base", "20%", "+20.00 pp", "Above 45% limit"))
+    assert "Bull" not in reverse() and [t for t in _tables(app) if t != reverse()] == original
+    _enter(app, {"Bull FCFF margin": 35.})
+    check = run_online_scenario(context, parameters() | dict(revenue_growth=.40, fcf_margin=.35),
+                                assumed_enterprise_value=assumed)
+    assert _rate(check["reverse_dcf"]["required_fcff_margin"]) in reverse() and "Bull" in reverse()
+    _enter(app, {"Base FCFF margin": 20.})
+    assert "0.00 pp" in reverse() and "+20.00 pp" not in reverse()
+    _enter(app, {"Base FCFF margin": 20.001})
+    assert "−0.001 pp" in reverse()
+    _enter(app, {field: 0.})
+    assert not reverse() and app.warning and any("Your hypothetical cases" in table for table in _tables(app))
+    _enter(app, {field: assumed})
+    app.session_state["snapshots"] = {("FICT", CIK): _snapshot(dict(context, source_revision="f" * 64))}
+    app.run()
+    assert not reverse() and all(w.value is None for w in app.number_input)
+
+
+def test_two_dcf_breakdowns_reconcile_and_switching_order_negates_every_effect():
+    from src.holdings_sensitivity import _case_effects
+
+    def case(value, terminal=0):
+        return dict(status="calculated", enterprise_value=value, discounted_terminal_value=terminal,
+                    discounted_fcfs=[value - terminal])
+
+    first, second = case(100, 80), case(180, 138)
+    assert _case_effects(first, second, case(150), case(120)) == (55, 25, 22, 58, 80)
+    assert _case_effects(second, first, case(120), case(150)) == (-55, -25, -22, -58, -80)
+    assert _case_effects(first, second, dict(status="withheld"), case(120)) == (None, None, 22, 58, 80)
+    assert _case_effects(first, case(100, 75), case(110), case(90)) == (10, -10, 5, -5, 0)
+    assert _case_effects(case(-50, -30), case(0), case(-50), case(0)) == (0, 50, 20, 30, 50)
+
+
+def test_explain_dcf_cases_uses_the_applied_growth_paths_and_holds_incomplete_inputs():
+    context = _source()
+    app = _open(_snapshot(context))
+    _enter(app, {"Discount rate": 10., "Terminal growth": 2., "Forecast years": 3, "Bear growth": 5.,
+                 "Bear FCFF margin": 10., "Base growth": 30., "Bull growth": 40., "Bull FCFF margin": 20.})
+
+    def explanation():
+        assert not app.exception
+        return "".join(table for table in _tables(app) if "Why enterprise values differ" in table)
+
+    def case(growth, margin):
+        return run_online_scenario(context, parameters() | dict(
+            revenue_growth=growth, fcf_margin=margin, forecast_years=3))
+
+    assert not explanation()
+    next(c for c in app.checkbox if "Explain what separates" in c.label).check().run()
+    a, b, g, m = case(.05, .10), case(.40, .20), case(.40, .10), case(.05, .20)
+    delta = b["enterprise_value"] - a["enterprise_value"]
+    by_growth = (g["enterprise_value"] - a["enterprise_value"] + b["enterprise_value"] - m["enterprise_value"]) / 2
+    terminal = b["discounted_terminal_value"] - a["discounted_terminal_value"]
+    assert "Bear → Bull" in explanation() and "Base" not in explanation()
+    assert all(_amount(v) in explanation() for v in (delta, by_growth, delta - by_growth, terminal, delta - terminal))
+    _enter(app, {"Base FCFF margin": 15.})
+    assert explanation().count(" → ") == 3
+    _enter(app, {"Bull growth": 5., "Bear FCFF margin": 20.})
+    assert "Bear → Bull" in explanation() and "<td>0.00</td>" in explanation()
+    _enter(app, {"Discount rate": 5., "Terminal growth": 5.})
+    assert not explanation()
+
+
 def test_crosses_only_completed_case_inputs_and_replays_tapered_growth():
     context = _source()
     app = _open(_snapshot(context))
@@ -67,6 +148,7 @@ def test_financial_issuer_gets_manual_eps_grid_without_dcf_or_position_data():
     context["scenario_base"].update(status="excluded", reason="financial_sector_operating_company_dcf_excluded")
     app = _open(_snapshot(context))
     assert not app.radio
+    assert not any(w.label.startswith("Assumed enterprise value") for w in app.number_input)
     _enter(app, {"Bear EPS": 1.25, "Bear P/E": 10., "Base EPS": 1.25, "Base P/E": 10.,
                  "Bull EPS": 2., "Bull P/E": 20.})
     _, grid = _tables(app)

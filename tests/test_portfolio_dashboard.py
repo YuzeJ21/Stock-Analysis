@@ -206,15 +206,25 @@ def test_benchmark_down_days_keep_funds_separate_and_require_the_full_stock_wind
     assert any("Provisional estimates" in c.value and "fund fell" in c.value for c in app.caption)
     summary = next(n.proto.body for n in app.get("html") if "Benchmark down days" in n.proto.body)
     assert "2 of 21" in summary and "0 of 2" in summary and "−10.00%" in summary and "+10.72 pp" in summary
+    def trend(symbol):
+        return "".join(h.proto.body for h in app.get("html") if f"Trend on {symbol} down days" in h.proto.body)
+
+    assert all(x in trend("SPY") for x in ("0 of 10", "2 of 10", "+10.72 pp", "TEST contribution",
+                                           _DAYS[1], _DAYS[11], _DAYS[-1]))
+    attribution = next(n.proto.body for n in app.get("html") if "Contributions to the gap vs SPY" in n.proto.body)
+    assert all(x in attribution for x in ("FICT", "SAMP", "TEST", "MOCK", "+10.72 pp", "—", _DAYS[-1]))
     assert any("SPY · Stock Analysis external import" in c.value for c in app.caption)
     app.selectbox(key="hp-down-fund").select("QQQ").run()
     assert not app.exception and "Stocks on QQQ down days" in _html(app)
     detail = next(n.proto.body for n in app.get("html") if "Stocks on QQQ down days" in n.proto.body)
     assert _DAYS[1] in detail and _DAYS[-1] not in detail and "−5.00%" in detail
     assert all(f"{name} · pp" in detail for name in ("FICT", "MOCK", "SAMP", "TEST"))
+    assert not trend("SPY") and trend("QQQ").count("0 of 10") == 2 and "−5.00%" not in trend("QQQ")
+    assert "Contributions to the gap vs" not in _html(app)
     next(iter(checks.values()))["closes"].pop(-4)
     app.run()
     assert not app.exception and "Benchmark down days" not in _html(app)
+    assert not trend("SPY") and not trend("QQQ")
 
 
 def test_four_price_moves_use_the_same_sheet_and_clear_on_a_stale_close(tmp_path, portfolio):

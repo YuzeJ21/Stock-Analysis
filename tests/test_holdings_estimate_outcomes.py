@@ -23,6 +23,10 @@ pytest_plugins = ("test_holdings_review_ui",)
 
 @pytest.fixture
 def linked(tmp_path, portfolio, review, monkeypatch):
+    return _store_linked(tmp_path, portfolio, review, monkeypatch)
+
+
+def _store_linked(tmp_path, portfolio, review, monkeypatch, *, older=False, revenue=None, **income):
     tracked, checks = portfolio
     paths = notes_paths(CompanyNotesScope("local", *KEY), project_root=tmp_path)
     original = replace(entry("local"), recorded_at="2025-06-01T00:00:00Z", effective_at="2025-06-01T00:00:00Z",
@@ -31,10 +35,15 @@ def linked(tmp_path, portfolio, review, monkeypatch):
     ref, _ = estimates._current_thesis(tmp_path, KEY, BEFORE)
     ids = tuple((i.ticker, i.sec_cik) for i in tracked)
     with monkeypatch.context() as clock:
+        if older:
+            clock.setattr(estimates, "_now", lambda: BEFORE - timedelta(days=10))
+            estimates._save(tmp_path, ids, None, KEY, "2025-04-01", "2025-06-30", "NetIncomeLoss", "8",
+                            reason="Early renewals cover fixed costs.", thesis_ref=ref)
         clock.setattr(estimates, "_now", lambda: BEFORE)
         for basis, target in (("NetIncomeLoss", "10"), ("Revenues", "140")):
             estimates._save(tmp_path, ids, estimates.expectations(tmp_path)[1], KEY, ENTRY.start, ENTRY.end,
-                            basis, target, reason="Customers renew.", thesis_ref=ref)
+                            basis, target, reason="Customers renew.", thesis_ref=ref,
+                            **(income if basis == ENTRY.basis else revenue or {}))
     append_journal_entry(paths.journal, replace(original, entry_id="later", supersedes_entry_id=original.entry_id,
                                                recorded_at="2025-10-01T15:00:00Z", summary="A newer thesis."))
     old = review[1][KEY]
@@ -48,10 +57,10 @@ def _control(group, label):
     return next(w for w in group if w.label == label)
 
 
-def _preview(app, measure):
+def _preview(app, measure, judgment="Mixed"):
     _control(app.checkbox, f"Assess my {measure} assumption").check()
     _render(app)
-    _control(app.radio, "How did the evidence affect this assumption?").set_value("Mixed")
+    _control(app.radio, "How did the evidence affect this assumption?").set_value(judgment)
     _control(app.text_input, "Reviewer").set_value("Fixture owner")
     _control(app.text_area, "What did you learn from this result?").set_value("The renewal rate held up.")
     _control(app.text_area, "What will you test next time?").set_value("Separate pricing from retention.")
@@ -64,6 +73,632 @@ def _confirm(app):
     _control(app.checkbox, "I reviewed this assessment and its filing").check()
     _control(app.button, "Save assessment in Notes").click()
     _render(app)
+
+
+def test_split_assessments_require_the_same_checked_quarter_and_original_thesis_revision():
+    from types import SimpleNamespace
+    from src.holdings_estimate_outcomes import _split_assessments
+
+    sales = replace(ENTRY, basis="Revenues", reason="Renewals grew.", thesis_ref="a" * 64)
+    income = replace(ENTRY, reason="Renewals covered higher costs.", thesis_ref=sales.thesis_ref)
+
+    def compare(other=income, *, state="Confirmed", judgment="not_supported", accession="original"):
+        records = {sales: ("Confirmed", SimpleNamespace(outcome_state="supported")),
+                   other: (state, SimpleNamespace(outcome_state=judgment))}
+        matched = {sales: (None, {"accession": "original"}, None), other: (None, {"accession": accession}, None)}
+        return _split_assessments(records, matched)
+
+    assert compare() == [("FICT · 2025-09-30", "Revenue", "Net income")]
+    assert not compare(replace(income, ticker="MOCK", sec_cik="0000006789"))
+    assert not compare(replace(income, start="2025-07-02"))
+    assert not compare(replace(income, thesis_ref="b" * 64))
+    assert not compare(replace(income, thesis_ref=""))
+    assert not compare(accession="revised")
+    assert not compare(state="Check Notes")
+    assert not compare(judgment="mixed") and not compare(judgment="inconclusive")
+
+
+def test_all_closed_forecasts_separate_range_accuracy_from_my_thesis_judgment(
+        tmp_path, portfolio, review, monkeypatch):
+    from src.holdings_profile import save_positions
+    from src.online_research_context_store import _snapshot
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    ids = tuple((i.ticker, i.sec_cik) for i in tracked)
+    monkeypatch.setattr(estimates, "_now", lambda: BEFORE - timedelta(days=30))
+    estimates._save(tmp_path, ids, None, KEY, "2025-04-01", "2025-06-30", "NetIncomeLoss", "-2")
+    paths = _store_linked(tmp_path, portfolio, review, monkeypatch, low_usd="9", high_usd="13",
+                          revenue=dict(low_usd="139", high_usd="141"))
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    estimates._save(tmp_path, ids, estimates.expectations(tmp_path)[1], KEY, "2027-01-01", "2027-03-31",
+                    "Revenues", "160")
+    original = estimates.expectations(tmp_path)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income", "Not supported")
+    _confirm(app)
+    _preview(app, "Revenue", "Supported")
+    _confirm(app)
+    outcome = paths.outcomes.read_bytes()
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+
+    def table():
+        assert not app.exception
+        return "".join(w.proto.body for w in app.get("html") if "Forecast results and thesis reviews" in w.proto.body)
+
+    assert not table()
+    assert any("2 of 3 closed forecasts reviewed" in c.value and "1 without a thesis link" in c.value
+               for c in app.caption)
+    app.checkbox(key="hp-estimate-review-detail").check().run()
+    body = table()
+    assert "2027-03-31" not in body and "2025-06-30" in body
+    assert all(text in body for text in ("No thesis link", "+$2.00", "Below", "Revenue"))
+    assert any(all(t in row for t in ("Net income", "+$3.00", "Inside", "Not supported", "Confirmed"))
+               for row in body.split("</tr>"))
+    assert any("1 of 1" in c.value and "inside" in c.value and "Not supported" in c.value for c in app.caption)
+    assert any("1 of 1" in c.value and "outside" in c.value and "Supported" in c.value for c in app.caption)
+    label = "Revisit both assessments · FICT · 2025-09-30"
+    assert any("Supported · Revenue" in c.value and "Not supported · Net income" in c.value for c in app.caption)
+    _control(app.button, label).click().run()
+    assert not app.exception and _control(app.selectbox, "Saved expectations").value == "FICT · 2025-09-30"
+    assert all(any(f"My assessment · {state}" in t.value for t in app.text)
+               for state in ("Supported", "Not supported"))
+    assert paths.outcomes.read_bytes() == outcome
+    _control(app.selectbox, "Saved expectations").select("All held quarters").run()
+    app.checkbox(key="hp-estimate-review-detail").check().run()
+    assert _control(app.button, label)
+
+    def corrected(facts, filings):
+        _after_close(facts, filings)
+        facts["NetIncomeLoss"]["units"]["USD"][2]["val"] = 14
+
+    review[0][KEY] = _snapshot(_context(corrected))
+    app.run()
+    assert "Check Notes" in table() and "+$4.00" in table() and "Above" in table()
+    assert not any(b.label == label for b in app.button)
+    assert not any("Supported · Revenue" in c.value for c in app.caption)
+    assert "Not supported" not in table() and not any("1 of 1" in c.value and "inside" in c.value for c in app.caption)
+    checks[KEY]["filing_comparison_incomplete"] = True
+    app.run()
+    assert "Check 10-Q" in table() and "No thesis link" in table()
+    assert "+$4.00" not in table() and "Confirmed" not in table()
+    assert paths.outcomes.read_bytes() == outcome and estimates.expectations(tmp_path) == original
+
+
+def test_grouped_results_count_contrasting_judgments_once_and_drop_corrected_evidence(
+        tmp_path, portfolio, review, monkeypatch):
+    from src.holdings_profile import save_positions
+    from src.online_research_context_store import _snapshot
+    from test_holdings_estimate_exposure import _rows
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    paths = _store_linked(tmp_path, portfolio, review, monkeypatch, low_usd="9", high_usd="13",
+                          revenue=dict(low_usd="139", high_usd="141"))
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    original = estimates.expectations(tmp_path)
+    app = _open(tmp_path)
+    _render(app)
+    app.checkbox(key="hp-forecast-exposure").check()
+
+    def contrasts():
+        _render(app)
+        return _rows(app, "Forecast results and contrasting assessments")
+
+    assert not contrasts()
+    _preview(app, "Net income", "Not supported")
+    assert not contrasts()
+    _confirm(app)
+    assert len(contrasts()) == 1
+    _preview(app, "Revenue", "Supported")
+    _confirm(app)
+    saved = paths.outcomes.read_bytes()
+    assert [r[2:5] for r in contrasts()] == [
+        ["Net income", "Above estimate", "Not supported"], ["Revenue", "Below estimate", "Supported"]]
+    assert any("2 figures across 1 holding · 8.58% of all stock value" in c.value for c in app.caption)
+    app.checkbox(key="hp-forecast-ranges").check()
+    assert [r[3] for r in contrasts()] == ["Within range", "Below range"]
+    select = "Read the assumption and next test"
+    _control(app.selectbox, select).select_index(0)
+    assert contrasts()
+    assert any("Customers renew." in t.value and "Separate pricing from retention." in t.value for t in app.text)
+    assert any(b.label.startswith("Assessment filing") and "000000123425000003" in b.proto.url
+               for b in app.get("link_button"))
+    app.checkbox(key="hp-post-business-first").check()
+    assert contrasts() and not any("8.58%" in c.value for c in app.caption)
+
+    def correction(facts, filings):
+        _after_close(facts, filings)
+        facts["NetIncomeLoss"]["units"]["USD"][2]["val"] = 14
+
+    review[0][KEY] = _snapshot(_context(correction))
+    remaining, = contrasts()
+    assert remaining[2] == "Revenue" and _control(app.selectbox, select).value is None
+    assert not any(b.label.startswith("Assessment filing") for b in app.get("link_button"))
+    checks[KEY]["filing_comparison_incomplete"] = True
+    assert not contrasts() and not any(w.label == select for w in app.selectbox)
+    assert paths.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == original
+
+
+def test_finish_an_overlooked_quarter_from_history_without_replacing_the_latest_assessment(
+        tmp_path, portfolio, review, monkeypatch):
+    from src.holdings_profile import save_positions
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    paths = _store_linked(tmp_path, portfolio, review, monkeypatch, older=True)
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    original = estimates.expectations(tmp_path)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    _confirm(app)
+    latest, = load_outcomes(paths.outcomes)
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+    assert not app.exception
+
+    def progress():
+        return next(c.value for c in app.caption if "closed forecasts with a thesis" in c.value)
+
+    assert "1 reviewed · 2 open · 0 held" in progress()
+    _control(app.button, "Review oldest open forecast · FICT · 2025-06-30").click().run()
+    assert not app.exception and _control(app.selectbox, "Saved expectations").value == "FICT · 2025-06-30"
+    assert any("Early renewals" in t.value for t in app.text)
+    assert not any("Customers renew." in t.value for t in app.text)
+    _control(app.checkbox, "Assess my Net income assumption").check().run()
+    assert any("Previous 10-Q · 2025-03-31" in c.value and "before lock" in c.value for c in app.caption)
+    _control(app.radio, "How did the evidence affect this assumption?").set_value("Not supported")
+    _control(app.text_input, "Reviewer").set_value("Synthetic owner")
+    _control(app.text_area, "What did you learn from this result?").set_value("Income was zero.")
+    _control(app.text_area, "What will you test next time?").set_value("Check variable costs.")
+    _control(app.button, "Preview assessment").click().run()
+    assert not app.exception and load_outcomes(paths.outcomes) == (latest,)
+    _control(app.checkbox, "I reviewed this assessment and its filing").check()
+    _control(app.button, "Save assessment in Notes").click().run()
+    assert not app.exception
+    first, older = load_outcomes(paths.outcomes)
+    assert first == latest and older.observation_end.startswith("2025-08-01")
+    assert "000000123425000002/report.htm" in older.source_ref and "Reported USD 0." in older.summary
+    _control(app.selectbox, "Saved expectations").select("All held quarters").run()
+    assert "2 reviewed · 1 open · 0 held" in progress()
+    _control(app.button, "Review oldest open forecast · FICT · 2025-09-30").click().run()
+    assert any("The renewal rate held up." in t.value for t in app.text)
+    assert not any(c.label == "Assess my Net income assumption" for c in app.checkbox)
+    assert any(c.label == "Assess my Revenue assumption" for c in app.checkbox)
+    checks[KEY]["filing_comparison_incomplete"] = True
+    app.run()
+    assert not any(c.label.startswith("Assess my") for c in app.checkbox)
+    _control(app.selectbox, "Saved expectations").select("All held quarters").run()
+    assert "0 reviewed · 0 open · 3 held" in progress()
+    assert not any(b.label.startswith("Review oldest open forecast") for b in app.button)
+    assert estimates.expectations(tmp_path) == original and load_outcomes(paths.outcomes) == (first, older)
+
+
+@pytest.fixture
+def deposit_test(tmp_path, portfolio, review, monkeypatch, request):
+    from src import holdings_business_store as store, holdings_measure_guidance as measures
+    from src.holdings_profile import save_positions
+    from test_holdings_business_store import READING, _outlook
+
+    tracked = portfolio[0]
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    profile = save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    clock = [BEFORE - timedelta(days=2)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+    guide = replace(_outlook(), start=ENTRY.start, end=ENTRY.end, published="2025-06-26",
+                    saved_at=clock[0].isoformat(), source="https://example.org/target")
+    store.save_measure_guidance(tmp_path, guide, profile_revision=profile.revision, revision=None)
+    ref = measures.measure_reference(guide)
+    bounds = getattr(request, "param", {})
+    test = replace(ENTRY, reason="Customers renew.", measure_rule="floor", measure_ref=ref, **bounds)
+    receipt = estimates._GuidancePreview(None, measures._preview(test, (guide,))[1], estimates._test_signature(test))
+    paths = _store_linked(tmp_path, portfolio, review, monkeypatch, measure_ref=ref, measure_rule="floor",
+                          guidance_receipt=receipt, **bounds)
+    clock[0] = _NOW - timedelta(days=1)
+
+    def record(**fields):
+        clock[0] += timedelta(seconds=1)
+        row = replace(READING, start=ENTRY.start, end=ENTRY.end, published="2025-11-03", amount="4",
+                      saved_at=clock[0].isoformat(), excerpt="Reported four million. <owner>")
+        return store.save_reading(tmp_path, replace(row, **fields), profile_revision=profile.revision,
+                                  revision=store.load_readings(tmp_path)[1])
+
+    return paths, record
+
+
+def test_quarter_history_keeps_missing_operating_results_and_stale_filings_out_of_the_open_count(
+        tmp_path, portfolio, deposit_test, review, monkeypatch):
+    paths, record = deposit_test
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    app = _open(tmp_path)
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+
+    def shows(text):
+        assert not app.exception
+        return any(text in c.value for c in app.caption)
+
+    assert shows("0 reviewed · 1 open · 1 held")
+    app.checkbox(key="hp-estimate-review-detail").check().run()
+    assert any("Check test" in w.proto.body and "Open" in w.proto.body for w in app.get("html"))
+    record()
+    app.run()
+    assert shows("0 reviewed · 2 open · 0 held")
+    assert not any("Check test" in w.proto.body for w in app.get("html"))
+    _control(app.selectbox, "Saved expectations").select("FICT · 2025-09-30").run()
+    assert not app.exception and any("My operating test" in t.value and "Condition met" in t.value for t in app.text)
+    assert any(c.label == "Assess my Net income assumption" for c in app.checkbox)
+    packet = review[1][KEY]
+    old = (_NOW - timedelta(hours=25)).isoformat()
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(packet).replace(packet["observed_at"], old)))
+    portfolio[1][KEY]["filing_success_at"] = old
+    app.run()
+    assert shows("Check the current filing status")
+    assert not any(c.label.startswith("Assess my") for c in app.checkbox)
+    assert not any("Condition met" in t.value for t in app.text)
+    assert not paths.outcomes.exists()
+
+
+@pytest.mark.parametrize("deposit_test,amount,summary", [
+    (dict(low_usd="9", high_usd="13"), "-21", "Condition missed · 1 of 1 financial results inside your range"),
+    (dict(low_usd="9", high_usd="12"), "-20", "Condition met · 1 of 1 financial results outside your range"),
+], indirect=["deposit_test"])
+def test_history_separates_operating_mismatches_from_the_owners_judgment(
+        tmp_path, deposit_test, amount, summary, portfolio, monkeypatch):
+    paths, record = deposit_test
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    record(amount=amount)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income", "Mixed")
+    _confirm(app)
+    original = paths.outcomes.read_bytes()
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+    app.checkbox(key="hp-estimate-review-detail").check().run()
+
+    def table():
+        assert not app.exception
+        return next(h.proto.body for h in app.get("html") if "Forecast results and thesis reviews" in h.proto.body)
+
+    assert any(summary in c.value for c in app.caption)
+    assert any(all(text in row for text in ("Net income", "Net deposits", "at least −20", "Confirmed", "Mixed"))
+               for row in table().split("</tr>"))
+    record(amount=amount, excerpt="Different wording, same reading.")
+    app.run()
+    assert "Check Notes" in table() and "Mixed" not in table()
+    assert any(summary in c.value for c in app.caption)
+    _control(app.button, "Inspect mismatch · FICT · 2025-09-30").click().run()
+    assert not app.exception and _control(app.selectbox, "Saved expectations").value == "FICT · 2025-09-30"
+    assert any("Different wording" in t.value for t in app.text)
+    record(amount=amount, unit="USD")
+    _control(app.selectbox, "Saved expectations").select("All held quarters").run()
+    app.checkbox(key="hp-estimate-review-detail").check().run()
+    assert "Basis changed" in table() and not any(summary in c.value for c in app.caption)
+    assert not any(b.label.startswith("Inspect mismatch") for b in app.button)
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    app.run()
+    assert "Check 10-Q" in table() and "Net deposits" not in table()
+    assert paths.outcomes.read_bytes() == original
+
+
+def test_daily_operating_miss_rechecks_the_exact_reading_before_opening_results(
+        tmp_path, deposit_test, portfolio, monkeypatch):
+    from src import holdings_operating_test
+    from test_holdings_daily import _daily
+
+    paths, record = deposit_test
+    reads = []
+    original = holdings_operating_test.operating_evidence
+
+    def read(*args, **kwargs):
+        reads.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(holdings_operating_test, "operating_evidence", read)
+    cue = "Missed my operating test"
+    target = "hp-daily-results-" + KEY[1]
+    app = _open(tmp_path)
+    assert cue not in _daily(app)
+    record(amount="-21")
+    app.run()
+    assert not app.exception and _daily(app).count(cue) == 1 and "Checks coincide" in _daily(app)
+    assert "private reading" in _daily(app) and "Net deposits" not in _daily(app)
+    assert "Net income within my range" not in _daily(app)
+    app.button(key=target).click()
+    record(amount="-21", excerpt="A corrected source with the same amount.")
+    app.run()
+    assert any("Results changed" in w.value for w in app.warning)
+    assert not app.session_state["hp-post-earnings"] and cue in _daily(app)
+    reads.clear()
+    app.button(key=target).click().run()
+    assert not app.exception and app.checkbox(key="hp-post-business-first").value
+    assert len(reads) == 1 and any("Condition missed" in w.value for w in app.text)
+    record(amount="-20")
+    app.run()
+    assert cue not in _daily(app)
+    record(amount="-23", unit="USD")
+    app.run()
+    assert cue not in _daily(app)
+    record(amount="-24")
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    reads.clear()
+    app.run()
+    assert not app.exception and not reads and cue not in _daily(app)
+    assert not paths.outcomes.exists()
+
+
+def test_daily_follows_each_thesis_assessment_without_disclosing_notes_or_opening_stale_results(
+        tmp_path, portfolio, linked, monkeypatch):
+    from src import holdings_estimate_outcomes as outcomes
+    from src.holdings_profile import save_positions
+    from test_holdings_daily import _daily
+
+    app = _open(tmp_path)
+    assert "Assessment open" not in _daily(app)
+    tracked, _ = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    app.run()
+    both = _daily(app)
+    assert both.count("<strong>FICT</strong>") == 1
+    assert "Assessment open · Net income, Revenue" in both or "Assessment open · Revenue, Net income" in both
+    app.button(key="hp-daily-results-" + KEY[1]).click().run()
+    assert not app.exception and app.session_state["hp-post-issuer"] == KEY
+    _preview(app, "Net income")
+    assert _daily(app) == both and not linked.outcomes.exists()
+    _confirm(app)
+    daily = _daily(app)
+    assert "Assessment open · Revenue" in daily and "Assessment confirmed · Net income" in daily
+    assert all(s not in daily for s in ("Customers renew.", "Separate pricing from retention.", "Renewals protect profit."))
+    saved = linked.outcomes.read_bytes()
+
+    def unavailable(*args, **kwargs):
+        raise OSError
+
+    app.button(key="hp-daily-results-" + KEY[1]).click()
+    monkeypatch.setattr(outcomes, "load_company_notes", unavailable)
+    app.run()
+    assert not app.exception and any("Results changed" in w.value for w in app.warning)
+    assert not app.session_state["hp-post-earnings"] and "Check Notes" in _daily(app)
+    assert "Assessment open" not in _daily(app) and linked.outcomes.read_bytes() == saved
+
+
+def test_post_earnings_checks_the_personal_floor_and_invalidates_corrected_lessons(
+        tmp_path, deposit_test, portfolio, review):
+    from src.holdings_estimate_outcomes import _previous_lesson
+    from test_holdings_daily import _daily
+    from test_holdings_estimate_accuracy import _summary
+
+    paths, record = deposit_test
+    app = _open(tmp_path)
+
+    def table():
+        _render(app)
+        return next(h.proto.body for h in app.get("html") if 'aria-label="Results vs my estimates"' in h.proto.body)
+
+    def prior():
+        return _previous_lesson(FICT, estimates.expectations(tmp_path)[0], review[0][KEY], review[1][KEY],
+                                root=tmp_path, cutoff=_NOW, start=date(2027, 1, 1), basis=ENTRY.basis)
+
+    assert "Awaiting reading" in table()
+    assert "Check operating test · Net income" in _daily(app) and "Assessment open · Revenue" in _daily(app)
+    assert not any(c.label == "Assess my Net income assumption" for c in app.checkbox)
+    assert any(c.label == "Assess my Revenue assumption" for c in app.checkbox)
+    actual = record()
+    assert "Condition met" in table()  # Outside management's range, but above my minimum.
+    assert any("at least −20 million USD" in t.value and "4 million USD" in t.value for t in app.text)
+    assert {actual.source, "https://example.org/target"} <= {w.proto.url for w in app.get("link_button")}
+    assert not paths.outcomes.exists()
+    _preview(app, "Net income")
+    _confirm(app)
+    assert "Confirmed" in table() and prior()
+    saved = paths.outcomes.read_bytes()
+    assert "Condition met" in prior()[1].summary
+    record(metric="Another metric")
+    assert "Confirmed" in table() and prior()
+    title = "Operating corrections against my original test"
+    assert not _summary(app, title)
+    updated = record(source="https://example.org/correction")
+    assert "Check Notes" in table() and not prior()
+    assert any("Same amount, updated evidence" in c.value for c in app.caption)
+    assert _summary(app, title) == [
+        ["Superseded", actual.saved_at, actual.published, "4 million USD", "Met"],
+        ["Latest", updated.saved_at, updated.published, "4 million USD", "Met"]]
+    assert {actual.source, updated.source} <= {w.proto.url for w in app.get("link_button")}
+    assert "Check Notes · Net income" in _daily(app) and "Assessment confirmed" not in _daily(app)
+    assert not any(c.label == "Assess my Net income assumption" for c in app.checkbox)
+    record(amount="-21", source="https://example.org/lower", excerpt="Revised to minus 21.")
+    assert "Condition missed" in table()
+    assert any("Latest correction · Met → Missed" in c.value for c in app.caption)
+    assert _summary(app, title)[-1][-2:] == ["−21 million USD", "Missed"]
+    record(definition="A new definition.", amount="99")
+    assert "Basis changed" in table() and "Condition met" not in table()
+    assert [r[-1] for r in _summary(app, title)] == ["Met", "Met", "Missed", "Basis changed"]
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    _render(app)
+    assert not _summary(app, title)
+    assert not any("My operating test" in t.value for t in app.text)
+    assert "Assessment open" not in _daily(app) and "Check operating test" not in _daily(app)
+    assert paths.outcomes.read_bytes() == saved
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_estimate_writer_rechecks_the_operating_evidence_behind_a_lesson_under_its_own_lock(
+        tmp_path, portfolio, deposit_test, review, monkeypatch, corrected):
+    from src.holdings_estimate_outcomes import lesson_reference
+
+    paths, record = deposit_test
+    record()
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    _confirm(app)
+    lesson, = load_outcomes(paths.outcomes)
+    rows, revision = estimates.expectations(tmp_path)
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW + timedelta(seconds=1))
+    ids = tuple((i.ticker, i.sec_cik) for i in portfolio[0])
+
+    def save():
+        estimates._save(tmp_path, ids, revision, KEY, "2027-01-01", "2027-03-31", ENTRY.basis, "15",
+                        lesson_ref=lesson_reference(lesson), lesson_change="Revisit deposit growth.",
+                        snapshot=review[0][KEY], inventory=review[1][KEY])
+
+    if corrected:
+        record(amount="5", excerpt="One million higher.")
+        with pytest.raises(ValueError):
+            save()
+        assert estimates.expectations(tmp_path) == (rows, revision)
+    else:
+        save()
+        assert estimates.expectations(tmp_path)[0][-1].lesson_ref == lesson_reference(lesson)
+
+
+def test_new_source_during_confirmation_cannot_approve_a_stale_operating_result(
+        tmp_path, deposit_test, monkeypatch):
+    from src import holdings_estimate_outcomes as outcomes
+
+    paths, record = deposit_test
+    record()
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    original = outcomes._confirm
+
+    def correct(*args, **kwargs):
+        record(source="https://example.org/revised")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(outcomes, "_confirm", correct)
+    _confirm(app)
+    assert not paths.outcomes.exists()
+    assert any("operating" in w.value.lower() for w in app.warning)
+
+
+def test_draft_recalls_the_other_side_of_the_same_thesis_without_replacing_the_selected_lesson(
+        tmp_path, portfolio, linked, review, monkeypatch):
+    from src.holdings_estimate_outcomes import lesson_reference
+    from src.online_research_context_store import _snapshot
+
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income", "Not supported")
+    _confirm(app)
+    _preview(app, "Revenue", "Supported")
+    _confirm(app)
+    saved = linked.outcomes.read_bytes()
+    original = estimates.expectations(tmp_path)
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+    _control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    _control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31)).run()
+
+    def other():
+        assert not app.exception
+        return "".join(t.value for t in app.text if t.value.startswith("Same thesis and quarter"))
+
+    assert "Revenue · Supported" in other() and "Next test" in other()
+    assert any("Last comparable lesson · FICT · Net income" in w.value for w in app.markdown)
+    _control(app.selectbox, "US GAAP figure").select("Revenues").run()
+    assert "Net income · Not supported" in other()
+    assert any("Last comparable lesson · FICT · Revenue" in w.value for w in app.markdown)
+    assert not _control(app.text_input, "My expectation in full USD").value
+
+    def correct(facts, filings):
+        _after_close(facts, filings)
+        facts["NetIncomeLoss"]["units"]["USD"][2]["val"] = 14
+
+    before = review[0][KEY]
+    amount = "My expectation in full USD"
+    change = "How did the earlier lesson change my reasoning? (optional)"
+    _control(app.text_input, amount).set_value("149")
+    _control(app.text_input, change).set_value("Recheck revenue and profit separately.")
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW + timedelta(seconds=1))
+    review[0][KEY] = _snapshot(_context(correct))
+    _control(app.button, "Save my expectation").click().run()
+    assert not other()
+    assert any("Last comparable lesson · FICT · Revenue" in w.value for w in app.markdown)
+    assert linked.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == original
+    assert any("Nothing was saved" in w.value for w in app.warning)
+    assert _control(app.text_input, amount).value == "149"
+    assert _control(app.text_input, change).value == "Recheck revenue and profit separately."
+    review[0][KEY] = before
+    _control(app.button, "Save my expectation").click().run()
+    assert "Net income · Not supported" in other() and estimates.expectations(tmp_path) == original
+    assert any("Nothing was saved" in w.value for w in app.warning)
+    save = estimates._save
+
+    def corrected_before_lock(*args, **kwargs):
+        kwargs["snapshot"] = _snapshot(_context(correct))
+        return save(*args, **kwargs)
+
+    with monkeypatch.context() as stale:
+        stale.setattr(estimates, "_save", corrected_before_lock)
+        _control(app.button, "Save my expectation").click().run()
+    assert not app.exception and estimates.expectations(tmp_path) == original
+    assert any("earlier results or draft inputs changed" in w.value for w in app.warning)
+    _control(app.button, "Save my expectation").click().run()
+    assert not app.exception and app.success
+    locked = estimates.expectations(tmp_path)[0][-1]
+    revenue = next(row for row in load_outcomes(linked.outcomes) if row.outcome_state == "supported")
+    assert locked.lesson_ref == lesson_reference(revenue) and locked.usd == "149"
+    assert linked.outcomes.read_bytes() == saved
+
+
+def test_revision_preview_challenges_both_references_and_rechecks_the_recalled_amount(
+        tmp_path, portfolio, linked, monkeypatch):
+    from src import holdings_guidance as guidance
+    from src.holdings_profile import load_position_profile
+
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW + timedelta(seconds=1))
+    monkeypatch.setattr(guidance, "_now", lambda: _NOW - timedelta(minutes=1))
+    profile = load_position_profile("local", portfolio[0], project_root=tmp_path)
+    guide = guidance.Guidance(*KEY, "2027-01-01", "2027-03-31", "Revenues", "2026-12-10", "130", "140", False,
+                              "Next quarter guidance.", "https://example.org/range", _NOW.isoformat())
+    guidance._save(tmp_path, profile.revision, None, guide)
+    original = estimates.expectations(tmp_path)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Revenue", "Supported")
+    _confirm(app)
+    saved = linked.outcomes.read_bytes()
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+    _control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    _control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31)).run()
+    _control(app.selectbox, "US GAAP figure").select("Revenues").run()
+    _control(app.text_input, "How did the earlier lesson change my reasoning? (optional)").set_value("Check orders.")
+    initial = "My estimate before this change in full USD (optional)"
+
+    def preview(earlier, draft):
+        _control(app.text_input, initial).set_value(earlier)
+        _control(app.text_input, "My expectation in full USD").set_value(draft)
+        _control(app.button, "Preview before locking").click().run()
+        assert not app.exception and estimates.expectations(tmp_path) == original
+        return "\n".join(t.value for t in app.text)
+
+    assert "closer than both only below $139.995" in preview("145", "139.99")
+    assert "always ties the crossed boundary" in preview("145", "140")
+    assert "closer than both" not in preview("120", "150")
+    assert "closer than both only above $140.005" in preview("135", "140.01")
+    _control(app.text_input, initial).set_value("128")
+    _control(app.button, "Save my expectation").click().run()
+    assert not app.exception and estimates.expectations(tmp_path) == original
+    assert any("Preview before locking again" in w.value for w in app.warning)
+    assert "closer than both only above $130.005" in preview("128", "130.01")
+    _control(app.text_input, initial).set_value("128.00")
+    _control(app.button, "Save my expectation").click().run()
+    assert not app.exception and app.success
+    locked = estimates.expectations(tmp_path)[0][-1]
+    assert locked.before_lesson_usd == "128.00" and locked.usd == "130.01"
+    assert linked.outcomes.read_bytes() == saved
 
 
 def test_next_estimate_recalls_only_the_confirmed_comparable_lesson(tmp_path, portfolio, linked, review, monkeypatch):
@@ -97,6 +732,13 @@ def test_next_estimate_recalls_only_the_confirmed_comparable_lesson(tmp_path, po
     assert "Separate pricing from retention." in lesson() and "Customers renew." in lesson()
     assert "Mixed" in lesson() and "USD +3" in lesson()
     assert "A newer thesis." not in lesson()
+    # The lesson covers 92 days. A 78-day draft is comparable, a 77-day draft is not.
+    prepare(start, date(2027, 3, 19))
+    assert "Separate pricing from retention." in lesson()
+    prepare(start, date(2027, 3, 18))
+    assert not lesson() and not any("how I used" in w.label for w in app.expander)
+    prepare(start, end)
+    assert lesson()
     assert not _control(app.text_input, "What has to be true for this estimate? (optional)").value
     _control(app.text_input, "My expectation in full USD").set_value("31")
     _control(app.selectbox, "US GAAP figure").select("Revenues")
@@ -111,6 +753,11 @@ def test_next_estimate_recalls_only_the_confirmed_comparable_lesson(tmp_path, po
     assert not _previous_lesson(FICT, records[0], review[0][KEY], None, **draft)
     assert not _previous_lesson(FICT, records[0], review[0][KEY], review[1][KEY],
                                 **dict(draft, cutoff=_NOW - timedelta(minutes=1)))
+    stamp = portfolio[1][KEY]["filing_success_at"]
+    portfolio[1][KEY]["filing_success_at"] = (_NOW - timedelta(minutes=4)).isoformat()
+    prepare(start, end)
+    assert not lesson()
+    portfolio[1][KEY]["filing_success_at"] = stamp
     portfolio[1][KEY]["filing_comparison_incomplete"] = True
     prepare(start, end)
     assert not lesson()
@@ -149,14 +796,26 @@ def test_lesson_at_lock_requires_explicit_input_and_exact_review_before_the_save
     first_id = _assessment_id(estimates.MatchedEstimate(records[0], Decimal(13)), anchor)
     start, end = date(2027, 1, 1), date(2027, 3, 31)
 
-    def save(**overrides):
+    def save(*, quarter_end=end, **overrides):
         values = dict(lesson_ref=ref, lesson_change="Split pricing and renewals.", before_lesson_usd="12",
                       snapshot=review[0][KEY], inventory=review[1][KEY])
-        estimates._save(tmp_path, ids, revision, KEY, str(start), str(end), ENTRY.basis, "15", **(values | overrides))
+        estimates._save(tmp_path, ids, revision, KEY, str(start), str(quarter_end), ENTRY.basis, "15",
+                        **(values | overrides))
 
     with pytest.raises(ValueError):
         save()
     clock[0] += timedelta(seconds=1)
+    with pytest.raises(ValueError):
+        save(quarter_end=date(2027, 3, 18))
+    clock[0] = _NOW + timedelta(hours=23, seconds=1)
+    with pytest.raises(ValueError):
+        save()
+    clock[0] = _NOW + timedelta(seconds=1)
+    # Historical versions retain their exact lesson, even if today's draft rules would exclude it.
+    former = replace(ENTRY, start=str(start), end="2027-03-18", saved_at=clock[0].isoformat(),
+                     lesson_ref=ref, lesson_change="Separate pricing and renewals.", before_lesson_usd="12")
+    assert estimates._lesson_at_lock(former, FICT, records, review[0][KEY], review[1][KEY], clock[0],
+                                     tmp_path)[1] == lesson
     for damage in (dict(lesson_ref="a" * 64), dict(lesson_change=""), dict(lesson_ref=""),
                    dict(inventory=None), dict(snapshot=None), dict(before_lesson_usd="NaN")):
         with pytest.raises(ValueError):
@@ -187,6 +846,7 @@ def test_lesson_at_lock_requires_explicit_input_and_exact_review_before_the_save
     edit()
     assert estimates.expectations(tmp_path) == (records, revision)
     assert any("USD 12" in t.value and "USD 15" in t.value for t in app.text)
+    assert any("above $13.50" in c.value and "equal" in c.value for c in app.caption)
     # A stale submit cannot silently discard a requested link or transfer it to a replacement.
     portfolio[1][KEY]["filing_comparison_incomplete"] = True
     _control(app.button, "Save my expectation").click()
@@ -235,8 +895,11 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
         tmp_path, portfolio, review, monkeypatch):
     from src.holding_disclosures import original_period_filing
     from src.holdings_estimate_outcomes import _assessment_id
+    from src.holdings_profile import save_positions
     from src.research_outcome_review import SCHEMA_VERSION, ResearchOutcome, append_reviewed_outcome
 
+    profile = load_position_profile("local", portfolio[0], project_root=tmp_path)
+    save_positions("local", portfolio[0], profile.positions, as_of=profile.as_of, project_root=tmp_path)
     paths = notes_paths(CompanyNotesScope("local", *KEY), project_root=tmp_path)
     decision = replace(entry("local"), recorded_at="2024-06-01T00:00:00Z", effective_at="2024-06-01T00:00:00Z")
     append_journal_entry(paths.journal, decision)
@@ -267,9 +930,10 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
         figure = estimates.MatchedEstimate(row, prior.figures[row.basis])
         record = ResearchOutcome(SCHEMA_VERSION, _assessment_id(figure, anchor), "local", row.ticker,
                                  decision.thesis_id, decision.entry_id, when.isoformat(), row.saved_at,
-                                 anchor["accepted_at"], "Fixture owner", "mixed", "Earlier assessment.", "SEC 10-Q",
+                                 anchor["accepted_at"], "Fixture owner", "not_supported" if income else "supported",
+                                 "Earlier assessment.", "SEC 10-Q",
                                  f"{anchor['source_url']} · {row.basis} · {row.end}", anchor["accepted_at"],
-                                 "Check gross retention." if income else "Later hindsight about pricing.")
+                                 "Check gross retention." if income else "Review pricing separately.")
         append_reviewed_outcome(paths.outcomes, record, confirm_reviewed=True)
     saved = paths.outcomes.read_bytes()
     app = _open(tmp_path)
@@ -286,7 +950,7 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
     assert table.count("+$3.00") == 2
     assert any("inside a wider range" in c.value for c in app.caption)
     assert any("Check gross retention." in t.value for t in app.text)
-    assert not any("Later hindsight" in t.value for t in app.text)
+    assert not any("Review pricing separately" in t.value for t in app.text)
     assert any("Both estimates were below" in c.value for c in app.caption)
     assert any("Use of this lesson was not recorded" in c.value for c in app.caption)
     assert any("000000123424000003/report.htm" in b.proto.url and "Lesson source" in b.label
@@ -309,12 +973,48 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
     revised = same_quarter()
     assert all(s in revised for s in ("$18.00", "$10.00", "$13.00", "$5.00", "$3.00", "2025-09-30"))
     assert any("reduced absolute error by $2.00" in c.value for c in app.caption)
+    assert any("crossed the reported result" in c.value and "below $14.00" in c.value for c in app.caption)
     assert any("I separated paid renewals" in t.value for t in app.text)
+    # The two reviews were recorded two seconds apart. Only the selected forecast's lock applies.
+    linked_estimate = updated[2]
+    assert not any("Review pricing separately" in t.value for t in app.text)
+    updated[2] = replace(linked_estimate, saved_at=(BEFORE + timedelta(seconds=1)).isoformat())
+    assert same_quarter() and not any("Review pricing separately" in t.value for t in app.text)
+    updated[2] = replace(linked_estimate, saved_at=(BEFORE + timedelta(seconds=2)).isoformat())
+    assert same_quarter()
+    contrasting, = [t.value for t in app.text if "Review pricing separately" in t.value]
+    assert "Before lock" in contrasting and "Revenue · Supported" in contrasting
+    assert any("Net income · Not supported" in t.value and "Check gross retention" in t.value for t in app.text)
+    updated[2] = linked_estimate
+    # Keep the same-quarter revision available even when the previous quarter was much shorter.
+    from src import holdings_earnings_challenge as challenge_ui
+    original_lesson = challenge_ui._previous_lesson
+
+    def shorter_lesson(*args, **kwargs):
+        previous = original_lesson(*args, **kwargs)
+        if previous:
+            old, assessment, url = previous
+            return replace(old, entry=replace(old.entry, start=start)), assessment, url
+
+    with monkeypatch.context() as durations:
+        durations.setattr(challenge_ui, "_previous_lesson", shorter_lesson)
+        start = "2024-07-15"
+        assert challenge() and any("Both estimates were below" in c.value for c in app.caption)
+        start = "2024-07-16"
+        assert not challenge()
+        assert any("more than 14 days" in c.value for c in app.caption)
+        assert not any("Both estimates were below" in c.value or "inside a wider range" in c.value
+                       for c in app.caption)
+        assert any("Check gross retention." in t.value for t in app.text)
+        assert any("Lesson source" in b.label for b in app.get("link_button"))
+        assert any("Same-quarter forecast revision" in h.proto.body for h in app.get("html"))
     updated[2] = replace(updated[2], before_lesson_usd="12.50")
     assert "$12.50" in same_quarter()
     assert any("increased absolute error by $2.50" in c.value for c in app.caption)
+    assert any("moved away" in c.value and "below $11.25" in c.value for c in app.caption)
     updated[2] = replace(updated[2], before_lesson_usd="16")
     assert same_quarter() and any("absolute error was unchanged" in c.value for c in app.caption)
+    assert any("crossed the reported result" in c.value and "below $13.00" in c.value for c in app.caption)
     updated[2] = replace(updated[2], before_lesson_usd="")
     assert not same_quarter() and any("no earlier amount" in c.value for c in app.caption)
     updated[2] = replace(updated[2], before_lesson_usd="18", lesson_ref="a" * 64)
@@ -322,6 +1022,7 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
     assert any("Cannot verify the lesson" in c.value for c in app.caption)
     assert not any("Check gross retention" in t.value for t in app.text)
     updated[2] = replace(updated[2], lesson_ref=lesson_reference(reviewed))
+    assert not any("crossed the reported result" in c.value for c in app.caption)
 
     from test_holdings_estimate_accuracy import _summary
     from test_holdings_expectations import _open as open_history
@@ -334,21 +1035,86 @@ def test_challenge_rechecks_prior_lesson_with_current_filings_but_excludes_hinds
             panel.session_state["inventories"] = review[1]
             panel.checkbox(key="hp-estimate-revisions").check().run()
             assert not panel.exception
-            return _summary(panel, "Forecast revisions after lessons")
+            return (_summary(panel, "Forecast revisions after lessons"),
+                    _summary(panel, "Did the earlier forecast miss repeat?"))
 
-    assert history() == [["FICT", "Net income", "Before", "1 of 1", "0", "0", "$5.00", "$3.00", "+$2.00", "1 / 0 / 0"]]
+    amounts, repeats = history()
+    assert amounts == [["FICT", "Net income", "Before", "1 of 1", "0", "0", "$5.00", "$3.00", "+$2.00", "1 / 0 / 0"]]
+    assert repeats == [["FICT", "Net income", "Before", "Too low", "1", "0", "1", "1"]]
+
+    def portfolio_view():
+        return "".join(h.proto.body for h in app.get("html") if "Forecast revisions across holdings" in h.proto.body)
+
+    app.checkbox(key="hp-forecast-exposure").check()
+    _render(app)
+    app.checkbox(key="hp-forecast-lessons").check()
+    _render(app)
+    assert all(v in portfolio_view() for v in ("2024-09-30", "2025-09-30", "FICT", "+$2.00"))
+    assert "Locked only" in portfolio_view()
+    next(s for s in app.selectbox if s.label == "Revisit a lesson and revision").select_index(0)
+    _render(app)
+    assert any("Check gross retention." in t.value and "I separated paid renewals" in t.value for t in app.text)
+    assert any("Earlier lesson" in b.label and "000000123424000003/report.htm" in b.proto.url
+               for b in app.get("link_button"))
 
     def amended(facts, filings):
         _after_close(facts, filings)
         filings.append(_filing(prior_end, "2026-05-01", "0000001234-26-000038", "10-Q/A"))
 
     refresh(_context(amended)["filing_inventory"])
-    assert history() == [["FICT", "Net income", "Before", "0 of 1", "0", "1", *(["—"] * 4)]]
+    amounts, repeats = history()
+    assert amounts == [["FICT", "Net income", "Before", "0 of 1", "0", "1", *(["—"] * 4)]]
+    assert not repeats
     assert not challenge()
+    assert not portfolio_view() and any("1 unverified" in c.value for c in app.caption)
     assert not any("Same-quarter forecast revision" in h.proto.body for h in app.get("html"))
     assert not any("inside a wider range" in c.value for c in app.caption)
     assert not any("Check gross retention." in t.value for t in app.text)
     assert paths.outcomes.read_bytes() == saved and estimates.expectations(tmp_path) == locked
+
+
+def test_assessment_distinguishes_prior_filing_time_from_my_interpretation(tmp_path, linked, review):
+    original = estimates.expectations(tmp_path)
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    label = "How do you explain the gap? (optional)"
+    assert _control(app.selectbox, label).value is None
+    assert any("Previous 10-Q · 2025-06-30" in c.value and "after lock" in c.value for c in app.caption)
+    previous = next(row for row in review[1][KEY]["periods"]["quarterly"] if row["period_end"] == "2025-06-30")
+    assert _control(app.get("link_button"), "Check previous 10-Q · 2025-06-30").proto.url == previous["source_url"]
+    _control(app.selectbox, label).select("New information after lock")
+    _confirm(app)
+    assert not linked.outcomes.exists()
+    assert any("assessment changed" in c.value for c in app.caption)
+    assert any("already public" in c.value for c in app.caption)
+    _control(app.button, "Preview assessment").click()
+    _render(app)
+    assert not _control(app.checkbox, "I reviewed this assessment and its filing").value
+    _confirm(app)
+    saved, = load_outcomes(linked.outcomes)
+    assert "My interpretation · New information after lock." in saved.summary
+    assert saved.outcome_state == "mixed" and saved.learning == "Separate pricing from retention."
+    assert estimates.expectations(tmp_path) == original
+    _render(app)
+    assert any("My interpretation · New information after lock." in t.value for t in app.text)
+
+
+def test_prior_filing_timing_needs_an_adjacent_original_and_strictly_earlier_acceptance():
+    from src.holdings_estimate_outcomes import _previous_filing
+    inventory = _context()["filing_inventory"]
+    prior = next(row for row in inventory["periods"]["quarterly"] if row["period_end"] == "2025-06-30")
+    assert _previous_filing(ENTRY, inventory) == (prior, "after lock")
+    same = replace(ENTRY, saved_at=prior["accepted_at"])
+    assert _previous_filing(same, inventory) == (prior, "same time as lock")
+    assert _previous_filing(replace(ENTRY, saved_at="2025-09-28T12:00:00Z"), inventory) == (prior, "before lock")
+    assert not _previous_filing(replace(ENTRY, start="2025-07-02"), inventory)
+    assert not _previous_filing(replace(ENTRY, sec_cik="0000005678"), inventory)
+
+    def amended(facts, filings):
+        filings.append(_filing("2025-06-30", "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    assert not _previous_filing(ENTRY, _context(amended)["filing_inventory"])
 
 
 def test_separate_confirmed_assessments_share_a_filing_and_keep_the_original_thesis(tmp_path, portfolio, linked):

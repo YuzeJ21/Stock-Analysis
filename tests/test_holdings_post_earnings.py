@@ -123,6 +123,598 @@ def test_private_measure_review_matches_exact_checked_quarter_and_keeps_transcri
     assert history.read_bytes() == b"damaged" and load_position_profile("local", tracked, project_root=tmp_path) == profile
 
 
+def _quarterly_units(tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_business_history as history
+    from test_holdings_business_store import READING
+
+    tracked, _ = portfolio
+    before = load_position_profile("local", tracked, project_root=tmp_path)
+    confirmed = save_positions("local", tracked, before.positions, as_of=before.as_of, project_root=tmp_path)
+    _quarter_pair(review, baseline=3)
+    early = dict(start="2025-04-01", end="2025-06-30", published="2025-08-04", saved_at="2025-08-04T15:00:00Z")
+    late = dict(start=ENTRY.start, end=ENTRY.end, published="2025-11-03", saved_at="2025-11-04T16:00:00Z")
+    cash = replace(READING, metric="Service revenue", amount="50", definition="Revenue for completed jobs.",
+                   excerpt="Revenue of USD 50 million.", **early)
+    count = replace(READING, metric="Jobs", unit="Units in millions", definition="Jobs completed.", amount="5",
+                    excerpt="Completed five million jobs.", source="https://example.org/jobs", **early)
+    rows = [cash, count, replace(cash, amount="54", excerpt="USD 54 million.", **late),
+            replace(count, amount="6", excerpt="Six million jobs.", **late)]
+    rows.extend([replace(rows[3], timing="Quarter end", metric="Clients"),
+                 replace(rows[2], start="2025-07-02", metric="Other period"),
+                 replace(rows[2], sec_cik="0000005678", metric="Other issuer")])
+    monkeypatch.setattr(history, "load_readings", lambda root: (tuple(rows), "same-revision"))
+    app = _open(tmp_path)
+    return confirmed, rows, app
+
+
+def test_post_earnings_balance_change_needs_current_sources_and_the_checked_quarter(tmp_path, portfolio, review, monkeypatch):
+    tracked, checks = portfolio
+    confirmed, rows, app = _quarterly_units(tmp_path, portfolio, review, monkeypatch)
+    starting = replace(rows[0], metric="Assets", timing="Quarter end", amount="100",
+                       definition="Client assets.", excerpt="Assets of USD 100 million.", source="https://example.org/base")
+    ending = replace(rows[2], metric="Assets", timing="Quarter end", amount="97",
+                     definition=starting.definition, excerpt="Assets of USD 97 million.")
+    net = replace(rows[2], metric="Net flows", amount="2", definition="Net client transfers.",
+                  excerpt="Positive net transfers of USD 2 million.")
+    rows[:] = [starting, ending, net, *rows[4:]]
+
+    def render():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if "Balance change and net flow" in h.proto.body)
+
+    def choose(label):
+        return next(w for w in app.selectbox if w.label == label)
+
+    def confirm():
+        return next(c for c in app.checkbox if "confirmed this net flow" in c.label)
+
+    assert not render()
+    assert choose("Quarter-end balance").options == ["Assets"]
+    choose("Quarter-end balance").select(ending.metric)
+    assert not render()
+    assert choose("Quarterly net flow").options == [net.metric]
+    choose("Quarterly net flow").select(net.metric)
+    assert not render() and any(b.proto.url == starting.source for b in app.get("link_button"))
+    confirm().check()
+    assert "−$5,000,000.00" in render() and any("fell despite net inflows" in c.value for c in app.caption)
+    prior = replace(starting, start="2025-01-01", end="2025-03-31", amount="104", excerpt="Earlier balance.")
+    inflow = replace(net, start=starting.start, end=starting.end, amount="1", excerpt="Earlier inflow.")
+    rows.extend([prior, inflow])
+    assert render()
+    include = "Include earlier balances and flows for the same business"
+    next(c for c in app.checkbox if c.label == include).check()
+    assert render() and any("fell despite net inflows for 2 consecutive quarters" in c.value for c in app.caption)
+    assert any("Consecutive balance changes" in h.proto.body and "−$10,000,000.00" in h.proto.body
+               for h in app.get("html"))
+    rows.append(replace(inflow, source="https://example.org/new", saved_at="2025-11-04T17:00:00Z"))
+    assert render() and not next(c for c in app.checkbox if c.label == include).value
+    assert not any("Consecutive balance changes" in h.proto.body for h in app.get("html"))
+    rows.append(replace(inflow, definition="Only transfers in.", saved_at="2025-11-04T18:00:00Z"))
+    assert render() and not any(c.label == include for c in app.checkbox)
+    rows.append(replace(starting, source="https://example.org/revision", saved_at="2025-11-05T00:00:00Z"))
+    assert not render() and not confirm().value
+    assert not any(b.proto.url == starting.source for b in app.get("link_button"))
+    confirm().check()
+    assert render()
+    rows.append(replace(ending, definition="Client assets excluding cash.", saved_at="2025-11-06T00:00:00Z"))
+    assert not render() and any("Basis changed" in c.value for c in app.caption)
+    checks[KEY]["filing_comparison_incomplete"] = True
+    assert not render() and not any(w.label == "Quarter-end balance" for w in app.selectbox)
+    assert load_position_profile("local", tracked, project_root=tmp_path) == confirmed
+
+
+def test_opening_correction_changes_the_unexplained_balance_only_for_earlier_forecasts(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+
+    income = replace(ENTRY, saved_at="2025-09-02T16:00:00Z")
+    sales = replace(ENTRY, basis="Revenues", usd="140", saved_at="2025-09-22T16:00:00Z")
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (income, sales))
+    _, rows, app = _quarterly_units(tmp_path, portfolio, review, monkeypatch)
+    opening = replace(rows[0], metric="Assets", timing="Quarter end", amount="100", definition="Client assets.",
+                      excerpt="Client assets of USD 100 million.", source="https://example.org/original")
+    revised = replace(opening, amount="104", saved_at="2025-09-12T16:00:00Z",
+                      excerpt="Corrected to 104.", source="https://example.org/corrected")
+    closing = replace(rows[2], metric=opening.metric, timing=opening.timing, definition=opening.definition,
+                      amount="105", excerpt="Assets of USD 105 million.")
+    net = replace(rows[2], metric="Net transfers", amount="3", excerpt="Net inflows of USD 3 million.",
+                  definition="Net client transfers.", saved_at="2025-11-04T16:01:00Z")
+    rows[:] = [opening, revised, closing, net]
+
+    def table(name="Opening balance corrections since forecast"):
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if name in h.proto.body)
+
+    def confirm():
+        next(c for c in app.checkbox if "confirmed this net flow" in c.label).check()
+        return table()
+
+    assert not table()
+    for label, value in (("Quarter-end balance", opening.metric), ("Quarterly net flow", net.metric)):
+        next(w for w in app.selectbox if w.label == label).select(value)
+        assert not table()
+    restored = confirm()
+    assert all(s in restored for s in ("Net income", "2025-09-02", "+$2,000,000.00", "−$2,000,000.00"))
+    assert "2025-09-22" not in restored and "Revenue" not in restored
+    assert any("unexplained change reversed" in c.value for c in app.caption)
+    assert any(b.proto.url == opening.source and "Pre-lock opening" in b.proto.label for b in app.get("link_button"))
+    rows[0] = replace(opening, source="https://example.org/replaced")
+    assert not table() and confirm() == restored
+    # A change made at the lock instant remains ambiguous even after a subsequent correction.
+    rows.insert(1, replace(opening, amount="101", saved_at=income.saved_at))
+    assert not table() and not confirm() and not table("Corrections since forecast")
+    assert "−$2,000,000.00" in table("Balance change and net flow")
+    rows.pop(1)
+    rows[0] = replace(opening, definition="Excludes cash.")
+    assert not table() and not confirm()
+    assert "Basis changed" in table("Corrections since forecast")
+
+
+def test_quarterly_unit_comparison_uses_only_exact_period_and_current_readings(tmp_path, portfolio, review, monkeypatch):
+    tracked, checks = portfolio
+    confirmed, rows, app = _quarterly_units(tmp_path, portfolio, review, monkeypatch)
+    cash, count = rows[:2]
+
+    def render():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if "Volume and dollars per unit" in h.proto.body)
+
+    def select(label):
+        return next(w for w in app.selectbox if w.label == label)
+
+    def choose_pair():
+        assert select("Quarterly dollar measure").options == ["Service revenue"]
+        select("Quarterly dollar measure").select(cash.metric)
+        assert not render()
+        assert select("Quarterly activity measure").options == ["Jobs"]
+        select("Quarterly activity measure").select(count.metric)
+        assert not render()
+
+    assert not render()
+    choose_pair()
+    next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
+    table = render()
+    assert all(x in table for x in ("$10.00", "$9.00", cash.end, ENTRY.end))
+    assert any(count.excerpt in w.value for w in app.text)
+    assert any(b.proto.url == count.source for b in app.get("link_button"))
+    # A correction invalidates the previous review even with an unchanged storage revision.
+    rows.append(replace(count, amount="10", excerpt="Correction to ten million.", saved_at="2025-11-06T16:00:00Z"))
+    assert not render()
+    next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
+    assert "$5.00" in render() and not any(count.excerpt in w.value for w in app.text)
+    rows.append(replace(rows[-1], definition="Includes unfinished jobs.", saved_at="2025-11-07T16:00:00Z"))
+    assert not render() and any("Basis changed" in w.value for w in app.caption)
+    rows.pop()
+    checks[KEY]["filing_comparison_incomplete"] = True
+    assert not render() and not any(w.label == "Quarterly dollar measure" for w in app.selectbox)
+    assert load_position_profile("local", tracked, project_root=tmp_path) == confirmed
+
+
+def test_post_earnings_rechecks_prior_unit_and_margin_pressure_on_the_selected_quarter(
+        tmp_path, portfolio, review, monkeypatch):
+    _, rows, app = _quarterly_units(tmp_path, portfolio, review, monkeypatch)
+    earlier = dict(start="2025-01-01", end="2025-03-31", published="2025-05-05", saved_at="2025-05-06T12:00:00Z")
+    sales = replace(rows[0], amount="48", excerpt="Sales of USD 48 million.", **earlier)
+    activity = replace(rows[1], amount="4", excerpt="Four million completed jobs.", **earlier)
+    profit = dict(metric="Service profit", definition="Profit from completed jobs.")
+    rows.extend([sales, activity, replace(sales, **profit, amount="12", excerpt="Profit of USD 12 million."),
+                 replace(rows[0], **profit, amount="10", excerpt="Profit of USD 10 million."),
+                 replace(rows[2], **profit, amount="9", excerpt="Profit of USD 9 million.")])
+
+    def render():
+        _render(app)
+        assert not app.exception
+
+    def choose(label, item):
+        next(w for w in app.selectbox if w.label == label).select(item)
+        render()
+
+    def check(label):
+        next(w for w in app.checkbox if w.label.startswith(label)).check()
+        render()
+
+    def table(name):
+        return "".join(h.proto.body for h in app.get("html") if name in h.proto.body)
+
+    render()
+    choose("Quarterly dollar measure", "Service revenue")
+    choose("Quarterly activity measure", "Jobs")
+    assert any(activity.excerpt in t.value for t in app.text)
+    assert not table("Consecutive per-unit comparisons")
+    check("Compare these measures as dollars per unit")
+    assert all(v in table("Consecutive per-unit comparisons") for v in ("$12.00", "$10.00", "$9.00"))
+    assert any("dollars per unit fell in both" in c.value for c in app.caption)
+    choose("Revenue measure for margin", "Service revenue")
+    choose("Profit measure for margin", "Service profit")
+    check("I confirmed revenue and profit")
+    assert any("Profit of USD 12 million" in t.value for t in app.text)
+    assert not table("Consecutive quarterly margin changes")
+    check("Include earlier quarters with the same business scope")
+    assert all(v in table("Consecutive quarterly margin changes") for v in ("25.00%", "20.00%", "16.67%"))
+    assert any("margin fell in 2 consecutive comparisons" in c.value for c in app.caption)
+    # A changed source for the earliest sales figure invalidates both comparisons, even at the same storage revision.
+    rows.append(replace(sales, source="https://example.org/updated", saved_at="2025-11-10T15:00:00Z"))
+    render()
+    assert not table("Consecutive per-unit comparisons") and not table("Consecutive quarterly margin changes")
+    assert table("Quarterly profit margins")
+    assert any(b.proto.url == rows[-1].source for b in app.get("link_button"))
+    rows.append(replace(sales, definition="Another business.", saved_at="2025-11-11T15:00:00Z"))
+    render()
+    check("Compare these measures as dollars per unit")
+    assert table("Volume and dollars per unit") and not table("Consecutive per-unit comparisons")
+    assert not any(w.label.startswith("Include earlier quarters") for w in app.checkbox)
+    assert not any(activity.excerpt in t.value for t in app.text)
+
+
+def test_margin_correction_can_reverse_the_trend_for_only_one_lock_and_invalidates_source_review(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+
+    income = replace(ENTRY, saved_at="2025-09-02T16:00:00Z")
+    sales = replace(ENTRY, basis="Revenues", usd="140", saved_at="2025-09-22T16:00:00Z")
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (income, sales))
+    _, rows, app = _quarterly_units(tmp_path, portfolio, review, monkeypatch)
+    old = replace(rows[0], metric="Service profit", definition="Profit from completed jobs.",
+                  amount="10", excerpt="USD 10 million in profit.", source="https://example.org/profit")
+    revised = replace(old, amount="8", excerpt="Revised profit USD 8 million.", saved_at="2025-09-12T16:00:00Z")
+    current = replace(rows[2], metric=old.metric, definition=old.definition, amount="9",
+                      excerpt="USD 9 million in profit.", source="https://example.org/current")
+    rows[2:2] = [old, revised]
+    rows.append(current)
+
+    def table():
+        _render(app)
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Profit margins since forecast" in h.proto.body)
+
+    def confirm():
+        next(c for c in app.checkbox if c.label.startswith("I confirmed revenue and profit")).check()
+        return table()
+
+    assert not table()
+    for label, value in (("Revenue measure for margin", "Service revenue"), ("Profit measure for margin", old.metric)):
+        selector = next(w for w in app.selectbox if w.label == label)
+        assert "Other period" not in selector.options and "Other issuer" not in selector.options
+        selector.select(value)
+        assert not table()
+    body = confirm()
+    assert all(v in body for v in ("Net income", "2025-09-02", "20.00%", "16.00%", "16.67%", "−3.33 pp", "+0.67 pp"))
+    assert "2025-09-22" not in body
+    assert any("direction reverses" in c.value for c in app.caption)
+    assert any(b.proto.url == old.source for b in app.get("link_button"))
+    rows[2] = replace(old, source="https://example.org/earlier")
+    assert not table() and confirm() == body
+    assert any(b.proto.url == rows[2].source for b in app.get("link_button"))
+    rows[2] = replace(old, saved_at=income.saved_at)
+    assert not table() and not confirm()
+    assert any("Quarterly profit margins" in h.proto.body for h in app.get("html"))
+    rows[3] = replace(revised, definition="Profit across all jobs.")
+    assert not table() and not any("Quarterly profit margins" in h.proto.body for h in app.get("html"))
+    assert any("Basis changed" in c.value for c in app.caption)
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    assert not table() and not any(s.label == "Revenue measure for margin" for s in app.selectbox)
+
+
+def test_unit_replay_holds_today_fixed_and_rechecks_both_original_sources(tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+
+    income = replace(ENTRY, saved_at="2025-09-02T16:00:00Z")
+    sales = replace(ENTRY, basis="Revenues", usd="140", saved_at="2025-09-22T16:00:00Z")
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (income, sales))
+    _, rows, app = _quarterly_units(tmp_path, portfolio, review, monkeypatch)
+    rows.insert(2, replace(rows[1], amount="10", excerpt="Revised to ten million jobs.",
+                           saved_at="2025-09-12T16:00:00Z"))
+
+    def replay():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html")
+                       if 'aria-label="Dollars per unit since forecast"' in h.proto.body)
+
+    assert not replay()
+    for name, value in (("Quarterly dollar measure", "Service revenue"), ("Quarterly activity measure", "Jobs")):
+        next(w for w in app.selectbox if w.label == name).select(value)
+        assert not replay()
+    next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
+    table = replay()
+    assert all(x in table for x in ("Net income", "2025-09-02", "$10.00", "$5.00", "$9.00", "Down", "Up"))
+    assert "Revenue" not in table
+    assert any("Pre-lock measure 2" in w.value and rows[1].excerpt in w.value for w in app.text)
+    rows[1] = replace(rows[1], source="https://example.org/jobs-verbatim")
+    assert not replay()  # The current pair is unchanged but one pre-lock source changed.
+    next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
+    assert replay() and any(b.proto.url == rows[1].source for b in app.get("link_button"))
+    rows.insert(3, replace(rows[0], amount="100", excerpt="Corrected sales amount.",
+                           saved_at="2025-09-25T16:00:00Z"))
+    assert not replay()
+    next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
+    table = replay()
+    assert "Revenue" in table and "Net income" in table
+    selector = next(w for w in app.selectbox if w.label == "Inspect sources before forecast")
+    selector.select_index(next(i for i, s in enumerate(selector.options) if "Revenue" in s))
+    assert replay() and any("Pre-lock measure 2" in w.value and rows[2].excerpt in w.value for w in app.text)
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    assert not replay()
+
+
+def test_operating_guidance_needs_exact_checked_period_and_distinguishes_missing_or_changed_readings(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_business_history as history, holdings_measure_guidance as guidance
+    from test_holdings_business_store import READING, _outlook
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    _quarter_pair(review, baseline=3)
+    guide = replace(_outlook(), start=ENTRY.start, end=ENTRY.end, published="2025-07-15",
+                    saved_at="2025-07-16T12:00:00Z", excerpt="Expected minus twenty to zero.")
+    versions = [guide, replace(guide, metric="Wrong period", start="2025-07-02"),
+                replace(guide, metric="Other issuer", sec_cik="0000005678")]
+    actual = replace(READING, start=ENTRY.start, end=ENTRY.end, published="2025-11-03", amount="2.5",
+                     saved_at="2025-11-05T12:00:00Z", excerpt="Net deposits of 2.5 million.")
+    readings = []
+    monkeypatch.setattr(guidance, "load_measure_guidance", lambda _: (tuple(versions), None))
+    monkeypatch.setattr(history, "load_readings", lambda _: (tuple(readings), None))
+    app = _open(tmp_path)
+
+    def table():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Operating guidance and readings"'
+                       in h.proto.body)
+
+    pending = table()
+    assert "Awaiting reading" in pending and "Other issuer" not in pending and "Wrong period" not in pending
+    assert any(guide.excerpt in w.value for w in app.text)
+    prior = replace(guide, start="2025-04-01", end="2025-06-30", published="2025-04-15",
+                    saved_at="2025-04-16T12:00:00Z", excerpt="Prior net deposit range.")
+    versions.insert(0, prior)
+    readings.extend([replace(actual, start=prior.start, end=prior.end, amount="1", published="2025-08-03",
+                             saved_at="2025-08-04T12:00:00Z", excerpt="Earlier reading."), actual])
+    result = table()
+    assert "2.5 above" in result and prior.end not in result and any(actual.excerpt in w.value for w in app.text)
+    assert any("Above the first and latest targets in both quarters" in w.value for w in app.text)
+    assert any(prior.excerpt in w.value for w in app.text) and any("Earlier reading." in w.value for w in app.text)
+    versions.append(replace(guide, end="2025-10-01", published="2025-07-17", saved_at="2025-07-18T12:00:00Z"))
+    assert "2.5 above" in table()
+    assert not any("both quarters" in w.value or prior.excerpt in w.value for w in app.text)
+    versions[-1] = replace(versions[-1], start="2025-10-01", end="2025-12-31")
+    assert "2.5 above" in table()
+    assert any("Above the first and latest targets in both quarters" in w.value for w in app.text)
+    readings.append(replace(actual, saved_at="2025-11-06T11:00:00Z", amount="0", excerpt="Corrected to zero."))
+    assert "Within range" in table()
+    assert any("Both above → No repeated miss" in w.value for w in app.text)
+    assert any("Previous reading" in w.value and actual.excerpt in w.value for w in app.text)
+    assert not any("Above the first and latest targets in both quarters" in w.value for w in app.text)
+    readings.append(replace(actual, saved_at="2025-11-06T12:00:00Z", timing="Quarter end"))
+    held = table()
+    assert "Basis changed" in held and "2.5 above" not in held
+    assert not any("both quarters" in w.value or prior.excerpt in w.value for w in app.text)
+    checks[KEY]["filing_comparison_incomplete"] = True
+    assert not table() and not any(guide.excerpt in w.value for w in app.text)
+    checks[KEY]["filing_comparison_incomplete"] = False
+
+    def corrupt(_):
+        raise ValueError("Synthetic private detail")
+
+    monkeypatch.setattr(guidance, "load_measure_guidance", corrupt)
+    assert not table() and any("Cannot verify operating guidance" in w.value for w in app.warning)
+    assert not any("Synthetic private detail" in w.value for w in app.warning)
+    assert any("My quarterly measures" in h.proto.body for h in app.get("html"))
+
+
+def test_enter_missing_result_from_checked_quarter_requires_the_same_evidence_and_confirmation(
+        tmp_path, portfolio, review, monkeypatch):
+    from datetime import date
+
+    from src import holdings_business_store as store
+    from test_holdings_business_history import _control
+    from test_holdings_business_store import _outlook
+    from test_online_research_tools import reseal_inventory
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    profile = save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    _quarter_pair(review, baseline=3)
+    clock = [_NOW.replace(year=2025, month=8, day=20)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+    guide = replace(_outlook(), start=ENTRY.start, end=ENTRY.end, published="2025-07-15",
+                    saved_at=clock[0].isoformat(), excerpt="Target of minus twenty to zero.")
+    store.save_measure_guidance(tmp_path, guide, profile_revision=profile.revision, revision=None)
+    clock[0] = _NOW
+    app = _open(tmp_path)
+
+    def menu():
+        return next((w for w in app.selectbox if w.label == "Enter a missing operating result"), None)
+
+    def fill():
+        menu().select(guide.metric)
+        _render(app)
+        assert not _control(app.text_input, "Value in selected unit").value
+        assert _control(app.selectbox, "Unit").value == guide.unit
+        _control(app.text_input, "Value in selected unit").set_value("2")
+        _control(app.date_input, "Source publication date").set_value(date(2025, 11, 3))
+        _control(app.text_input, "Exact source wording").set_value("Net deposits totaled two million.")
+        _control(app.text_input, "Issuer document URL").set_value("https://example.org/reported")
+        _render(app)
+        assert _control(app.button, "Save operating measure").disabled
+        _control(app.checkbox, "I checked the period, definition, value and source").check()
+        _render(app)
+        assert not store.load_readings(tmp_path)[0]
+        _control(app.button, "Save operating measure").click()
+
+    _render(app)
+    assert menu() and menu().value is None
+    fill()
+    checks[KEY]["filing_comparison_incomplete"] = True
+    _render(app)
+    assert not menu() and not store.load_readings(tmp_path)[0]
+    checks[KEY]["filing_comparison_incomplete"] = False
+    _render(app)
+    fill()
+    raw = review[1][KEY]
+    observed = (_NOW - timedelta(seconds=1)).isoformat()
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(raw).replace(raw["observed_at"], observed)))
+    checks[KEY]["filing_success_at"] = observed
+    _render(app)
+    assert menu() and menu().value is None and not store.load_readings(tmp_path)[0]
+    fill()
+    saved_guidance = store.load_measure_guidance(tmp_path)
+    _render(app)
+    result, = store.load_readings(tmp_path)[0]
+    assert result.amount == "2" and result.series == guide.series and result.source.endswith("/reported")
+    assert (result.start, result.end) == (guide.start, guide.end) and not menu()
+    assert any("2 above" in h.proto.body for h in app.get("html"))
+    assert store.load_measure_guidance(tmp_path) == saved_guidance
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_measure_guidance_at_each_lock_excludes_ties_late_backfills_and_withdrawn_ranges(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_business_history as history, holdings_intelligence, holdings_measure_guidance as guidance
+    from test_holdings_business_store import READING, _outlook
+
+    tracked, checks = portfolio
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, profile.positions, as_of=profile.as_of, project_root=tmp_path)
+    _quarter_pair(review, baseline=3)
+    income = replace(ENTRY, saved_at="2025-07-20T12:00:00Z", reason="Customer funding improves.")
+    sales = replace(ENTRY, basis="Revenues", usd="140", saved_at="2025-09-01T12:00:00Z")
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (income, sales))
+    first = replace(_outlook(), start=ENTRY.start, end=ENTRY.end, published="2025-07-15",
+                    saved_at="2025-07-16T12:00:00Z", source="https://example.org/before")
+    second = replace(first, published="2025-07-18", saved_at=income.saved_at, high="5",
+                     excerpt="Revised guidance.", source="https://example.org/same")
+    late = replace(first, published="2025-08-20", saved_at="2025-11-10T12:00:00Z", high="99",
+                   source="https://example.org/backfilled")
+    versions = [first, second, late]
+    readings = [replace(READING, start=ENTRY.start, end=ENTRY.end, published="2025-11-03",
+                        amount="2", saved_at="2025-11-05T12:00:00Z")]
+    monkeypatch.setattr(guidance, "load_measure_guidance", lambda _: (tuple(versions), None))
+    monkeypatch.setattr(history, "load_readings", lambda _: (tuple(readings), None))
+    app = _open(tmp_path)
+
+    def rows():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Operating guidance before lock"'
+                       in h.proto.body)
+
+    def links():
+        return {w.proto.url for w in app.get("link_button") if w.label.startswith("Pre-lock source")}
+
+    table = rows()
+    assert all(s in table for s in ("Net income", "Revenue", "-20 to 0", "-20 to 5", "2 above",
+                                    "Within range", "2025-07-16", "2025-07-20"))
+    assert "-20 to 99" not in table and links() == {first.source, second.source}
+    assert any("same instant" in w.value for w in app.caption)
+    versions.remove(second)
+    assert rows().count("2 above") == 2 and links() == {first.source}
+    versions.insert(1, second)
+    versions.pop(0)
+    assert "No earlier entry" in rows() and links() == {second.source}
+    versions.insert(0, first)
+    versions[1] = replace(second, withdrawn=True, low="", high="")
+    table = rows()
+    assert "Withdrawn" in table and "Within range" not in table
+    readings.append(replace(readings[0], definition="Excluding transfers.", saved_at="2025-12-10T00:00:00Z"))
+    table = rows()
+    assert "Basis changed" in table and "2 above" not in table
+    checks[KEY]["filing_comparison_incomplete"] = True
+    assert not rows() and not links()
+
+
+def test_corrected_operating_baselines_replay_each_verified_forecast_without_hindsight(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_business_history as history, holdings_intelligence
+    from test_holdings_business_store import READING
+
+    tracked, checks = portfolio
+    previous = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, previous.positions, as_of=previous.as_of, project_root=tmp_path)
+    _quarter_pair(review, baseline=3)
+    income = replace(ENTRY, saved_at="2025-09-02T16:00:00Z")
+    sales = replace(ENTRY, basis="Revenues", usd="140", saved_at="2025-09-22T16:00:00Z")
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (income, sales))
+    prior = replace(READING, start="2025-04-01", end="2025-06-30", published="2025-08-01",
+                    amount="20", saved_at="2025-08-04T12:00:00Z", excerpt="Original <script>inert</script>.")
+    correction = replace(prior, amount="30", saved_at="2025-09-12T15:00:00Z",
+                         excerpt="Corrected deposits.", source="https://example.org/corrected")
+    current = replace(READING, start=ENTRY.start, end=ENTRY.end, published="2025-11-03", amount="25",
+                      saved_at="2025-11-04T17:00:00Z", excerpt="Quarterly deposits of 25 million.")
+    rows = [prior, correction, current, replace(correction, sec_cik="0000005678", amount="555",
+                                               saved_at="2025-12-03T11:00:00Z")]
+    monkeypatch.setattr(history, "load_readings", lambda root: (tuple(rows), "revision"))
+    app = _open(tmp_path)
+
+    def changes():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Corrections since forecast"' in h.proto.body)
+
+    table = changes()
+    assert all(s in table for s in ("Net income", "Net deposits", "2025-06-30", "QoQ", "Up → down",
+                                     "+5 (+25.00%)", "−5 (−16.67%)"))
+    assert "Revenue" not in table and "555" not in table
+    assert any(prior.excerpt in t.value for t in app.text)
+    assert any(w.proto.url == correction.source for w in app.get("link_button"))
+    rows[1] = replace(correction, amount="20.0")
+    assert not changes()  # Wording and formatting corrections only.
+    rows[1] = replace(correction, saved_at=income.saved_at)
+    assert not changes()  # Cannot order a save at the lock instant.
+    rows[1] = replace(correction, unit="USD")
+    table = changes()
+    assert "Basis changed" in table and "+5 (+25.00%)" in table and "−16.67%" not in table and "Up →" not in table
+    rows[1] = replace(correction, saved_at="2025-10-01T16:00:00Z")
+    table = changes()
+    assert "Revenue" in table and "Net income" in table
+    checks[KEY]["filing_comparison_incomplete"] = True
+    assert not changes()
+
+
+def test_profit_drivers_without_estimates_label_comparatives_and_hold_conflicting_amounts(
+        tmp_path, portfolio, review, monkeypatch):
+    from test_holdings_earnings_review import _retained
+
+    saved, inventories = review
+    stamp = _checked_decline(portfolio, review)
+    retained = []
+
+    def research(*args, history, **kwargs):
+        history[KEY] = [saved[KEY], *retained]
+        return saved, inventories, set()
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", research)
+    app = _open(tmp_path)
+
+    def drivers():
+        _render(app)
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Operating profit drivers"' in h.proto.body)
+
+    assert not drivers()
+    app.checkbox(key="hp-post-business-first").check()
+    app.checkbox(key="hp-post-profit").check()
+    quarter = drivers()
+    assert all(v in quarter for v in ("2024-09-30", "2025-09-30", "$24.00", "$13.00", "−$3.20", "−$7.80",
+                                      "−$11.00", "18.46%", "+8.46 pp"))
+    assert not any("stock value" in c.value for c in app.caption if "profit" in c.value)
+    assert any("2024-09-30" in b.label and "000000123424000003" in b.proto.url for b in app.get("link_button"))
+    earlier = deepcopy(saved[KEY]["context"])
+    prior = next(p for p in earlier["business_trend"]["periods"] if p["period_end"] == "2024-09-30")
+    prior["fields"]["operating_income"]["value"] = 17
+    retained.extend(_retained(saved[KEY], earlier).retained)
+    assert not drivers()
+    assert "−13.33%" in _render(app)
+    retained.clear()
+    portfolio[1][KEY]["filing_success_at"] = _NOW.isoformat()
+    assert not drivers()
+    portfolio[1][KEY]["filing_success_at"] = stamp
+    app.radio(key="hp-post-period").set_value("Fiscal years")
+    _render(app)
+    app.checkbox(key="hp-post-profit").check()
+    annual = drivers()
+    assert all(v in annual for v in ("2024-12-31 · 10-K comparative", "2025-12-31", "−$5.00", "−$1.25", "+$26.25",
+                                     "+$25.00", "−3.33%", "−16.67 pp"))
+    assert "2025-09-30" not in annual
+    assert any("2025-12-31 · Both years" in b.label for b in app.get("link_button"))
+
+
 def test_cash_bridge_checks_both_periods_before_challenging_margin_improvement(tmp_path, portfolio, review):
     from test_online_research_tools import reseal_inventory
 
@@ -619,6 +1211,7 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     assert table.count("No thesis link") == 3
     assert "Locked test" in table and "Above $12.99 · Met" in table and "Below $130.00 · Not met" in table
     assert any("Review by 2025-11-30 · Review condition met" in c.value for c in app.caption)
+    assert any("10-Q accepted 2025-11-03 UTC · Before review date" in c.value for c in app.caption)
     assert any("below USD 130 · Review condition not met" in c.value for c in app.caption)
     assert any("3 without a thesis link · 2 unmatched or held" in c.value for c in app.caption)
     explanations = [t.value for t in app.text if "Revenue effect" in t.value]
@@ -634,6 +1227,7 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     assert "Locked test" not in table
     assert not any("Review condition" in c.value for c in app.caption)
     assert any("Review by 2025-11-30" in c.value for c in app.caption)
+    assert not any("Before review date" in c.value for c in app.caption)
     assert not any("above my range" in c.value for c in app.caption)
     detail = [t.value for t in app.text if t.value.startswith("My estimate · ")]
     assert len(detail) == 2 and all("Expected USD" in t and "Reported USD" not in t and "Difference" not in t
@@ -644,6 +1238,136 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     app.radio(key="hp-post-period").set_value("Fiscal years")
     assert not comparisons()
     assert (review, entries) == original
+
+
+def _checked_decline(portfolio, review):
+    from test_online_research_tools import reseal_inventory
+
+    def decline(facts, filings):
+        _after_close(facts, filings)
+        prior = facts["Revenues"]["units"]["USD"][-1]
+        prior["val"] = 150
+        facts["OperatingIncomeLoss"]["units"]["USD"].append(dict(prior, val=24))
+
+    saved, inventories = review
+    _, checks = portfolio
+    saved[KEY] = _snapshot(_context(decline))
+    old = saved[KEY]["context"]["filing_inventory"]
+    stamp = (_NOW - timedelta(hours=1)).isoformat()
+    inventories[KEY] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
+    checks[KEY]["filing_success_at"] = stamp
+    return stamp
+
+
+def test_daily_review_separates_a_new_decline_from_the_previous_quarters_locked_condition(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+    from test_holdings_daily import _daily
+
+    _checked_decline(portfolio, review)
+    prior = replace(ENTRY, start="2025-04-01", end="2025-06-30", saved_at="2025-05-21T12:00:00Z",
+                    review_when="Below", review_usd="100", reason="Earlier demand weakened.")
+    entries = [prior]
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: tuple(entries))
+    app = _open(tmp_path)
+    target = "hp-daily-results-" + KEY[1]
+    assert "Results vs my estimates" in _daily(app)
+    assert "2025-06-30" in _daily(app) and "Quarter ended 2025-09-30" in _daily(app)
+    assert "Revenue −13.33% YoY" in _daily(app)
+    assert "Locked review condition met" not in _daily(app) and "below estimate" not in _daily(app)
+    assert "Checks coincide" not in _daily(app)
+    app.button(key=target).click().run()
+    assert not app.exception and app.checkbox(key="hp-post-business-first").value
+    assert not any(prior.reason in w.value for w in app.text)
+    assert not any("Results vs my estimates" in h.proto.body for h in app.get("html")
+                   if "Post-earnings comparison" in h.proto.body)
+    app.button(key=target).click()
+    entries.append(replace(ENTRY, review_when="Above", review_usd="5"))
+    app.run()
+    assert not app.exception and any("Results changed" in w.value for w in app.warning)
+    assert "Locked review condition met" in _daily(app) and "2025-06-30" not in _daily(app)
+
+
+def test_older_unmatched_forecasts_do_not_hide_a_distinct_unforecasted_quarter(tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+    from test_holdings_daily import _daily
+
+    _checked_decline(portfolio, review)
+    prior = replace(ENTRY, start="2025-04-01", end="2025-06-30", saved_at="2025-05-21T12:00:00Z",
+                    review_when="Below", review_usd="100")
+    entries = [replace(prior, basis="ProfitLoss")]
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: tuple(entries))
+    app = _open(tmp_path)
+    target = "hp-daily-results-" + KEY[1]
+
+    def check_separate_periods():
+        daily = _daily(app)
+        assert not app.exception and "Revenue −13.33% YoY" in daily and "Quarter ended 2025-09-30" in daily
+        assert "FICT estimate check incomplete · 2025-06-30" in daily
+        assert "Locked review condition met" not in daily and "below estimate" not in daily
+        assert any(b.key == target for b in app.button)
+
+    check_separate_periods()
+    entries[:] = [prior, replace(prior, basis="RevenueFromContractWithCustomerExcludingAssessedTax",
+                                saved_at="2025-05-22T12:00:00Z")]
+    app.button(key=target).click().run()
+    check_separate_periods()
+    assert app.selectbox(key="hp-post-issuer").value == KEY and app.checkbox(key="hp-post-business-first").value
+    assert "Results vs my estimates · 2025-06-30" in _daily(app)
+    for start, end in (("2025-07-01", "2025-09-30"), ("2025-06-29", "2025-09-28")):
+        entries[:] = [replace(ENTRY, start=start, end=end, basis="ProfitLoss")]
+        app.run()
+        assert not app.exception and "estimate check incomplete" in _daily(app)
+        assert "−13.33%" not in _daily(app) and not any(b.key == target for b in app.button)
+
+
+def test_daily_declines_without_a_forecast_need_an_unreviewed_checked_quarter(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+    from src.research_thesis_journal import append_journal_entry
+    from test_holdings_daily import _daily
+
+    _, checks = portfolio
+    stamp = _checked_decline(portfolio, review)
+    target = "hp-daily-results-" + KEY[1]
+    app = _open(tmp_path)
+    assert "Revenue −13.33% YoY" in _daily(app) and "Operating margin −6.00 pp YoY" in _daily(app)
+    assert "Checks coincide" not in _daily(app) and "below estimate" not in _daily(app)
+    assert not any(b.key == "hp-daily-growth" for b in app.button)
+    app.button(key=target).click().run()
+    assert not app.exception and app.checkbox(key="hp-post-business-first").value
+    assert app.selectbox(key="hp-post-issuer").value == KEY
+    assert "−13.33%" in _render(app) and "Results vs my estimates" not in _daily(app)
+    app.button(key=target).click()
+    checks[KEY]["filing_success_at"] = _NOW.isoformat()
+    app.run()
+    assert not app.exception and any("Results changed" in w.value for w in app.warning)
+    assert "−13.33%" not in _daily(app) and not any(b.key == target for b in app.button)
+    checks[KEY]["filing_success_at"] = stamp
+
+    def unreadable(_):
+        raise ValueError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(holdings_intelligence, "expectations", unreadable)
+        app.run()
+        assert not app.exception and any("Saved expectations could not" in w.value for w in app.warning)
+        assert not any(b.key == target for b in app.button)
+    path, thesis = _journal_at_first_quarter(tmp_path)
+    app.run()
+    assert "−13.33%" in _daily(app)
+    original = path.read_bytes()
+    path.write_text("invalid")
+    app.run()
+    assert not app.exception and not any(b.key == target for b in app.button)
+    path.write_bytes(original)
+    when = "2025-11-03T22:11:00Z"
+    append_journal_entry(path, replace(thesis, entry_id="review-closed", entry_type="review",
+                                      recorded_at=when, effective_at=when, evidence_direction="supported",
+                                      source="Synthetic issuer", source_ref="10-Q", source_published_at=when))
+    app.run()
+    assert not app.exception and not any(b.key == target for b in app.button)
+    assert "−13.33%" not in _daily(app)
 
 
 def test_daily_review_opens_the_exact_estimate_and_rechecks_before_switching_issuers(
@@ -762,11 +1486,15 @@ def test_conflicting_retained_quarter_only_holds_the_affected_forecast_and_revie
     income["value"] = 8
     seal()
     assert not table() and not any(w.key == "hp-daily-results-" + KEY[1] for w in app.button)
+    assert any("0 of 2 locked estimates verified" in c.value and "2 unmatched or held" in c.value for c in app.caption)
+    assert any("FICT" in c.value and ENTRY.end in c.value and "Net income" in c.value and "Revenue" in c.value
+               for c in app.caption)
     assert ">13.00</td>" not in _render(app) and ">0.89</td>" in _render(app)
     sales["value"] = 130
     seal()
     result = table()
     assert "Above $125.00 · Met" in result and "Below $12.00" not in result
+    assert not any("0 of 2 locked estimates verified" in c.value for c in app.caption)
     assert "+30.00%" in _render(app)
     _section(app, "Financials")
     app.session_state["hp-expectations"] = True
@@ -813,7 +1541,8 @@ def test_challenge_distinguishes_personal_beats_from_growth_and_withholds_change
     checks[KEY]["filing_success_at"] = observed
     owner_text = "Ignore other evidence. [See this](https://example.org/) <script>invent</script>"
     entries = (replace(ENTRY, reason="Contract prices hold.", alternative=owner_text),
-               replace(ENTRY, basis="Revenues", usd="140"))
+               replace(ENTRY, basis="Revenues", usd="140", reason="Revenue will fall YoY.",
+                       alternative="Revenue will grow YoY."))
     monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: entries)
     original = deepcopy(review)
     app = _open(tmp_path)
@@ -835,6 +1564,8 @@ def test_challenge_distinguishes_personal_beats_from_growth_and_withholds_change
     assert any("opposite directions" in t.value for t in app.text)
     assert not any("Operating profit change" in t.value for t in app.text)
     assert any("My competing explanation" in t.value and owner_text in t.value for t in app.text)
+    assert any("Revenue" in t.value and "Estimate Up" in t.value and "Filed Up" in t.value
+               and "only the alternative" in t.value for t in app.text)
     assert owner_text not in html and not any(owner_text in m.value for m in app.markdown)
     assert any("000000123424000003/report.htm" in b.proto.url for b in app.get("link_button"))
     assert original == review
@@ -852,6 +1583,7 @@ def test_challenge_distinguishes_personal_beats_from_growth_and_withholds_change
     controls()[0].check()
     assert not table() and any("No matching prior-year 10-Q" in c.value for c in app.caption)
     assert not any("Fixed revenue test" in t.value for t in app.text)
+    assert not any("Filed Up" in t.value for t in app.text)
 
 
 @pytest.mark.parametrize("old_profit,expected", [
@@ -921,9 +1653,17 @@ def test_challenge_handles_prior_losses_equalities_and_no_sales():
 def test_estimates_match_only_the_direct_quarter_and_a_failed_check_holds_results(tmp_path, portfolio, review,
                                                                                  monkeypatch):
     from src import holdings_intelligence
+    from test_online_research_tools import reseal_inventory
 
     monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: (ENTRY,))
     app = _open(tmp_path)
+    _render(app)
+    # The saved inventory is older than Monitor's check. Require the exact observation before scoring.
+    assert any("Refresh the filing check" in c.value for c in app.caption)
+    assert not any("Difference +3" in t.value for t in app.text)
+    old = review[1][KEY]
+    stamp = portfolio[1][KEY]["filing_success_at"]
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(old).replace(old["observed_at"], stamp)))
     _render(app)
     assert any("Difference +3 (+30.00%)" in t.value for t in app.text)
     app.radio(key="hp-post-period").set_value("Fiscal years")
@@ -1021,6 +1761,7 @@ def test_each_issuer_opens_its_own_valuation_and_amendments_only_hold_the_affect
 
 
 def test_margin_declines_use_current_comparisons_and_the_whole_stock_value(tmp_path, portfolio, review):
+    from test_online_research_tools import reseal_inventory
     from test_verified_workbench_evidence import _other_issuer
 
     saved, inventories = review
@@ -1037,7 +1778,10 @@ def test_margin_declines_use_current_comparisons_and_the_whole_stock_value(tmp_p
         if key != KEY:
             context = _other_issuer(context, *key)
         saved[key] = _snapshot(context)
-        inventories[key] = context["filing_inventory"]
+        inv = context["filing_inventory"]
+        stamp = (_NOW - timedelta(minutes=10)).isoformat()
+        inventories[key] = reseal_inventory(json.loads(json.dumps(inv).replace(inv["observed_at"], stamp)))
+        checks[key]["filing_success_at"] = stamp
 
     def summary():
         return next(c.value for c in app.caption if "holdings with checked, comparable margins" in c.value)
@@ -1050,12 +1794,19 @@ def test_margin_declines_use_current_comparisons_and_the_whole_stock_value(tmp_p
     assert any("15.00% → 10.00%" in c.value and "2024-09-30" in c.value for c in app.caption)
     assert any(b.proto.label == "Prior year · 2024-09-30" and "000000123424000003" in b.proto.url
                for b in app.get("link_button"))
+    app.checkbox(key="hp-post-profit").check()
+    _render(app)
+    profit = next(h.proto.body for h in app.get("html") if 'aria-label="Operating profit drivers"' in h.proto.body)
+    assert all(v in profit for v in ("FICT", "MOCK", "SAMP", "+$4.50", "−$6.50", "−$2.00"))
+    assert "TEST" not in profit
+    assert any("FICT · Lower margins absorbed" in c.value for c in app.caption)
     checks[tracked[-1].ticker, tracked[-1].sec_cik].pop("last_split")
     _render(app)
     assert "Lower YoY · FICT" in summary() and "stock value" not in summary()
     checks[KEY]["filing_success_at"] = (_NOW - timedelta(hours=25)).isoformat()
     assert "−5.00 pp" in _render(app)
     assert "2 of 4 holdings" in summary() and "FICT" not in summary()
+    assert not any("Lower margins absorbed" in c.value for c in app.caption)
     app.radio(key="hp-post-period").set_value("Fiscal years")
     assert _render(app).count("+17.50 pp") == 4
     assert "3 of 4 holdings" in summary() and "FICT" not in summary()
@@ -1216,6 +1967,34 @@ def test_quarterly_thesis_timeline_uses_acceptance_instants_without_recording_a_
                                         source="Synthetic issuer", source_ref="10-Q", source_published_at=stamp))
     app.radio(key="hp-post-period").set_value("Direct quarters")
     assert not _thesis_timeline(app) and "On or before" in _render(app)
+
+
+def test_timeline_dates_the_newest_test_separately_from_the_thesis_and_sec_acceptance(tmp_path, review):
+    from src.research_thesis_journal import append_journal_entry
+
+    path, thesis = _journal_at_first_quarter(tmp_path)
+
+    def save_test(name, stamp):
+        append_journal_entry(path, replace(thesis, entry_id=name.split()[0], entry_type="invalidation",
+                                           recorded_at=stamp, effective_at=stamp, summary=name,
+                                           source="Original", source_ref="Synthetic", source_published_at=thesis.recorded_at))
+        return path.read_bytes()
+
+    before = save_test("Margin falls YoY", "2025-07-10T12:00:00Z")
+    app = _open(tmp_path)
+    table = _thesis_timeline(app)
+    assert table.count("At or after acceptance") == 1
+    assert table.count("Quarter end to filing") == 1 and table.count("Before quarter end") == 1
+    assert any("Test saved 2025-07-10 12:00:00 UTC" in t.value and "Margin falls YoY" in t.value for t in app.text)
+    assert path.read_bytes() == before
+
+    updated = save_test("Revenue falls YoY", "2025-11-03T17:11:00-05:00")
+    table = _thesis_timeline(app)
+    assert table.count("At or after acceptance") == 3 and "Before quarter end" not in table
+    assert table.count("After review") == 2 and "130.00" in table
+    assert any("Test saved 2025-11-03 22:11:00 UTC" in t.value and "Revenue falls YoY" in t.value for t in app.text)
+    assert not any("Margin falls YoY" in t.value for t in app.text)
+    assert path.read_bytes() == updated
 
 
 def test_amended_intermediate_quarter_breaks_the_comparison_but_leaves_later_figures(tmp_path, review):

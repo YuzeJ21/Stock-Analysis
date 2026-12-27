@@ -134,6 +134,26 @@ def test_uncovered_stock_is_neither_extrapolated_nor_treated_as_flat(basket):
     assert "Portfolio break-even" not in html
 
 
+@pytest.mark.parametrize("source", ["monitor", "workbench", "retained"])
+def test_mismatched_subcent_close_cannot_support_growth_or_portfolio_break_even(basket, source):
+    data = deepcopy(basket)
+    key = data["profile"].positions[-1].identity
+    if source == "monitor":
+        data["checks"][key].update(close=25.000001, closes=[(CLOSE, 25.000001)])
+    else:
+        saves = data["history"][key]
+        context = deepcopy(saves[0]["context"])
+        context["price_context"]["close"] = 25.000001
+        if source == "workbench":
+            saves[0] = _snapshot(context)
+        else:
+            saves.append(_snapshot(context))
+    app = _open(data)
+    assert len(app.number_input) == 6 and any("DDD" in c.value and "close" in c.value for c in app.caption)
+    _fill(app, MOVES[:3])
+    assert "Covered stocks only" in _html(app) and "Portfolio break-even" not in _html(app)
+
+
 def test_a_premature_monitor_quote_withdraws_the_entire_scenario_until_the_close(basket):
     data = deepcopy(basket)
     key = data["profile"].positions[0].identity
@@ -195,6 +215,57 @@ def test_uniform_growth_restores_the_original_value_after_multiple_compression(b
     assert "Portfolio scenario" not in _html(app)
     app.number_input[1].set_value(-30.).run()
     assert not app.exception and app.warning and not _break_even_html(app)
+
+
+def test_concentration_separates_earnings_from_multiple_changes_and_reranks_each_case(basket):
+    from test_holdings_risk_mix import _weight_rows
+
+    data = deepcopy(basket)
+    data["profile"] = replace(data["profile"], confirmed=True)
+    data["limits"] = {"largest": "53", "top_two": "71"}
+    title = "Concentration under separate valuation assumptions"
+    app = _open(data)
+    _fill(app)
+    assert _weight_rows(_html(app), title) == [
+        ["Largest · 53.00%", "DDD · 50.00%", "DDD · 52.50%", "DDD · 50.73%", "DDD · 53.50%", "Combined only"],
+        ["Top two · 71.00%", "DDD + BBB · 70.00%", "DDD + AAA · 69.00%", "DDD + BBB · 72.20%",
+         "DDD + BBB · 70.75%", "P/E only"]]
+    # Reversing the EPS assumption alone clears a starting breach, even with the same P/E changes.
+    app.session_state.data["limits"] = {"largest": "49.99"}
+    app.number_input[6].set_value(-30.).run()
+    assert not app.exception
+    assert _weight_rows(_html(app), title)[0][-1] == "Start, P/E only"
+    app.button[0].click().run()
+    assert title not in _html(app)
+    partial = deepcopy(data)
+    partial["coverage"][partial["profile"].positions[-1].identity] = "Check needed"
+    app = _open(partial)
+    _fill(app, MOVES[:-1])
+    assert "Covered stocks only" in _html(app) and title not in _html(app)
+    data["profile"] = replace(data["profile"], confirmed=False)
+    app = _open(data)
+    _fill(app)
+    assert "Provisional" in _html(app) and title not in _html(app)
+
+
+def test_one_assumption_can_flip_another_holdings_limit_with_a_tied_second_place(basket):
+    from test_holdings_risk_mix import _weight_rows
+
+    data = deepcopy(basket)
+    data["profile"] = replace(data["profile"], confirmed=True)
+    data["limits"] = {"largest": "53", "top_two": "72"}
+    app = _open(data)
+    title = "Limit changes with one valuation input held fixed"
+    # Only BBB changes. Its value falls from 40 to 22. DDD stays at 100 throughout.
+    _fill(app, ((0., 0.), (-50., 1.), (0., 0.), (0., 0.)))
+    tied = "DDD + 1 of AAA, CCC (tied)"
+    assert _weight_rows(_html(app), title) == [
+        ["BBB · EPS", "Largest · 53.00%", "DDD · 54.95%", "DDD · 49.02%", "Above → within", "+2.00%"],
+        ["BBB · P/E", "Top two · 72.00%", f"{tied} · 71.43%", f"{tied} · 72.22%", "Within → above", "−10.00%"]]
+    assert app.session_state.data == data
+    app.number_input[2].set_value(0.).run()
+    assert not app.exception and title not in _html(app)
+    assert app.number_input[3].value == 1.
 
 
 def test_break_even_uses_only_the_pe_changes_and_never_overwrites_eps_or_positions(basket):
@@ -466,10 +537,12 @@ def test_monitor_reopens_partial_saved_coverage_and_withdraws_total_on_a_failed_
     app.run()
     assert not app.exception and "$204.10" in _html(app)
     assert "DDD · 53.50%" in _html(app) and "Newly above 50.00%" in _html(app)
+    assert "Scenario limit crossings" in _html(app) and "Within → above" in _html(app)
     last = checks[holdings[-1].identity]
     last["filing_success_at"] = (PEER_NOW - timedelta(hours=25)).isoformat()
     app.run()
     assert not app.exception and "$204.10" not in _html(app)
+    assert "Scenario limit crossings" not in _html(app)
     assert "Scenario concentration" not in _html(app)
     assert any("3 of 4 stocks covered · 50.00%" in c.value for c in app.caption)
     assert any("DDD · " in c.value and "SEC check" in c.value for c in app.caption)

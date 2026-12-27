@@ -112,7 +112,7 @@ def test_new_prior_year_evidence_holds_only_growth_across_financials_and_kpis(tm
     annual = rows["annual"]
     assert annual.revenue == 150 and rows["quarterly"].revenue == 130
     assert annual.revenue_yoy_pct is None and annual.prior_source is None
-    assert annual.prior_operating_margin_pct is None
+    assert annual.prior_operating_margin_pct is None and annual.prior_operations is None
     assert "Prior filing" in annual.prior_issue
     cells = holdings_kpi_review._cells(FICT, "revenue", saved, inventory, NOW.date())
     assert "USD 150.00" in cells and annual.prior_issue in cells and "+25.00%" not in cells
@@ -194,7 +194,7 @@ def test_earnings_use_their_own_proof_and_yoy_requires_matching_definition():
     old["fields"]["revenue"]["concept"] = "RevenueFromContractWithCustomerExcludingAssessedTax"
     rows = _periods(_snapshot(data))
     assert rows["annual"].revenue_yoy_pct is None and rows["annual"].net_income == 24
-    assert rows["annual"].prior_operating_margin_pct is None
+    assert rows["annual"].prior_operating_margin_pct is None and rows["annual"].prior_operations is None
     assert rows["quarterly"].revenue == 130
     assert rows["quarterly"].diluted_eps is None and rows["quarterly"].net_income is None
 

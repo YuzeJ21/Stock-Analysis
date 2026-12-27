@@ -13,6 +13,25 @@ from test_holdings_valuation import _with_references
 from test_holdings_valuation_bridge import pair as pair
 
 
+def test_opposite_price_growth_and_multiple_edits_can_cancel_with_an_unchanged_exit():
+    from src.holdings_earnings_hurdle import _draft_steps
+
+    def steps(draft):
+        return _draft_steps(100, 4, date(2026, 12, 31), date(2027, 12, 31), 2, (0, 20, 25), draft)
+
+    rate, multiples = steps((10, 22, 25))
+    assert [case[1] for case in rate[1]] == [Decimal("5.5"), Decimal("4.4")]
+    assert [case[1] for case in multiples[1]] == [Decimal("5"), Decimal("4.4")]
+    assert steps((0, 20, 25)) == []
+    assert steps((10, 20, 25))[0][1] == rate[1]
+    assert len(steps((0, 22, 25))) == 1
+    with pytest.raises(ValueError):
+        steps((10, 26, 25))
+    combined, = _draft_steps(1e19, 1e19, date(2026, 12, 31), date(2027, 12, 31), 2,
+                              (0, 1, 2), (1000, 20, 30))
+    assert "Combined only" in combined[0] and combined[1][0][1] == Decimal("5.5e18")
+
+
 def test_price_growth_starts_at_the_close_but_eps_growth_starts_at_the_annual_base():
     end, elapsed, cases = required_earnings(100, 4, date(2024, 12, 31), date(2025, 12, 31), 3, 10, 20, 25)
     assert end == date(2027, 12, 31) and elapsed == 2
@@ -58,13 +77,18 @@ def _app():
 
 @pytest.fixture
 def private_hurdle(tmp_path, monkeypatch, pair):
+    issuer, old, _ = pair
+    return _private_setup(tmp_path, monkeypatch, issuer, old, "2025-10-28",
+                          datetime(2025, 10, 31, 2, tzinfo=timezone.utc))
+
+
+def _private_setup(tmp_path, monkeypatch, issuer, old, position_day, locked):
     from src import holdings_hurdle_store as store, online_research_context_store as research
     from test_holdings_profile import _add, _position, _save
 
-    issuer, old, _ = pair
     tracked = _add(tmp_path, issuer.ticker, issuer.sec_cik)
-    profile = _save(tmp_path, tracked, (_position(tracked[0]),), as_of="2025-10-28")
-    now = [datetime(2025, 10, 31, 2, tzinfo=timezone.utc)]
+    profile = _save(tmp_path, tracked, (_position(tracked[0]),), as_of=position_day)
+    now = [locked]
 
     class Clock(datetime):
         @classmethod
@@ -79,6 +103,313 @@ def private_hurdle(tmp_path, monkeypatch, pair):
                                               ticker=issuer.ticker, sec_cik=issuer.sec_cik)
 
     return profile, now, capture(old), capture
+
+
+def _annual_series(pair):
+    """Three synthetic August fiscal years, each with a close before the next 10-K."""
+    from src.online_peer_earnings import annual_eps_context
+    from test_holdings_valuation_bridge import _inventory
+    from test_online_filing_context import _filing
+
+    issuer, _, base = pair
+    filings, contexts = [], []
+    observations = ((2024, "2025-01-15", "2024-01-16", .5, 15.),
+                    (2025, "2025-10-30", "2025-01-15", .8, 20.),
+                    (2026, "2026-10-30", "2025-10-30", 1., 30.))
+    for year, close, first, eps, price in observations:
+        stamp = close + "T22:00:00+00:00"
+        ctx = deepcopy(base)
+        filings.insert(0, _filing(f"{year}-08-31", f"{year}-10-10", f"0000001001-{year % 100}-000001"))
+        ctx.update(observed_at=stamp, filing_inventory=_inventory(issuer, stamp, filings))
+        anchor = ctx["filing_inventory"]["latest"]["annual"]
+        ctx["filing_coverage"]["current"]["annual"]["anchor"] = anchor
+        ctx["price_context"].update(last_price_date=close, close=price, observed_at=stamp)
+        peers = ctx["peer_read_through"]
+        for row in (peers["subject"], *peers["peers"]):
+            row.update(price_date=close, price_history_first_date=first, price_history_last_date=close,
+                       price_observed_at=stamp, observed_at=stamp, vendor_observed_at=stamp,
+                       period_start=f"{year - 1}-09-01", period_end=anchor["period_end"], filed=anchor["filed"])
+        vendor = dict(accession=anchor["accession"], filed=anchor["filed"],
+                      source_ref=f"https://finance.yahoo.com/sec-filing/FICT/{anchor['accession']}_{int(issuer.sec_cik)}")
+        source = peers["subject_source_context"]
+        source.update(vendor_identity_observation=vendor, profile_observed_at=stamp)
+        source["annual_versions"] = [{k: anchor[k] for k in ("accession", "form", "period_end", "filed", "accepted_at")}
+                                     | {"source_ref": anchor["source_url"]}]
+        source["close_date_observation"].update(quote_day=close, close_day=close)
+        subject = peers["subject"]
+        subject.update(accession=anchor["accession"], filing_ref=anchor["source_url"], eps=eps,
+                       price=price, multiple=price / eps, earnings_context={}, vendor_filing=vendor)
+        peers["premium_fraction"] = price / eps / peers["peer_median"] - 1
+        if contexts:
+            old = contexts[-1]["peer_read_through"]["subject"]
+            prior = dict(start=old["period_start"], end=old["period_end"], accn=subject["accession"],
+                         filed=subject["filed"], form="10-K", val=old["eps"])
+            facts = {"facts": {"us-gaap": {"EarningsPerShareDiluted": {"units": {"USD/shares": [prior]}}}}}
+            subject["earnings_context"] = annual_eps_context(facts, subject)
+        contexts.append(ctx)
+    return contexts
+
+
+def _add_sales(contexts):
+    from src.online_research_tools import _scenario_base
+
+    sales = (100_000_000, 125_000_000, 144_000_000)
+    for i, context in enumerate(contexts):
+        anchor = context["filing_inventory"]["latest"]["annual"]
+        observed = context["observed_at"]
+        receipt = next(r for r in context["source_receipts"] if r["source"] == "companyfacts_identity")
+        receipt["observed_at"] = observed
+        coverage = context["filing_coverage"]
+        periods = coverage["periods"]["annual"] = {}
+        trend = context["business_trend"]
+        sample = next(p for p in trend["periods"] if p["kind"] == "annual")
+        trend["periods"] = []
+        for j in range(i + 1):
+            subject = contexts[j]["peer_read_through"]["subject"]
+            dates = dict(period_start=subject["period_start"], period_end=subject["period_end"],
+                         filed=anchor["filed"], accession=anchor["accession"])
+            fields = {name: dict(sample["fields"][name], value=value, observed_at_utc=observed, **dates)
+                      for name, value in (("revenue", sales[j]), ("operating_income", sales[j] * (10 + j * 5) // 100))}
+            trend["periods"].append(dict(sample, fields=fields, current=i == j, **dates))
+            periods[subject["period_end"]] = (coverage["current"]["annual"] if i == j else
+                                               dict(status="corroborated", reason="comparative_fact_in_later_known_filing",
+                                                    anchor=contexts[j]["filing_inventory"]["latest"]["annual"]))
+        context["scenario_base"] = _scenario_base(trend, coverage, context["filing_inventory"])
+
+
+@pytest.fixture
+def multi_year(tmp_path, monkeypatch, pair, request):
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from test_holdings_valuation import PEER_NOW
+
+    issuer = pair[0]
+    contexts = _annual_series(pair)
+    operating = getattr(request, "param", None)
+    if operating:
+        _add_sales(contexts)
+    first, second, third = contexts
+    profile, clock, old, capture = _private_setup(tmp_path, monkeypatch, issuer, first, "2025-01-14",
+                                                  datetime(2025, 1, 16, tzinfo=timezone.utc))
+    for years in (2, 3):
+        save_hurdle(tmp_path, profile.revision, None, saved_hurdles(tmp_path)[1], profile.positions[0].identity,
+                    old, (years, 0., 15., 30.), operating=operating)
+        clock[0] += timedelta(minutes=1)
+    clock[0] = datetime(2025, 10, 31, tzinfo=timezone.utc)
+    middle = capture(second)
+    clock[0] = PEER_NOW
+    data = dict(_inputs((issuer, third)), saves=[capture(third), middle, old])
+    app = AppTest.from_function(_app, default_timeout=20)
+    for key, value in dict(profile=profile, root=tmp_path, data=data, coverage="Checked").items():
+        app.session_state[key] = value
+    return app
+
+
+def test_two_annual_updates_advance_the_saved_path_and_resolve_the_exact_exit(multi_year, tmp_path):
+    from src.holdings_hurdle_store import saved_hurdles
+
+    app = multi_year
+    saved = saved_hurdles(tmp_path)
+
+    def table(name):
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if name in h.proto.body)
+
+    app.run()
+    assert "2 fewer fiscal periods" in table("Change since saving")
+    # Original $0.50 base growing to $1.00 over three years gives $0.7937 after two.
+    progress = table("EPS progress against the saved path")
+    assert all(v in progress for v in ("$0.79", "+$0.21", "$2.00", "+100.00%", "−50.00%"))
+    assert any("1 remaining fiscal period." in c.value for c in app.caption)
+    assert any("2025-08-31" in m.value and "000000100125000001" in m.value for m in app.markdown)
+    next(b for b in app.button if b.label.startswith("Start a draft from this version")).click().run()
+    assert next(w.value for w in app.number_input if w.key.endswith("-years")) == 1
+    next(w for w in app.selectbox if w.label == "My saved assumptions").select(1).run()
+    outcomes = table("Filed EPS against the saved hurdle")
+    assert "$1.00" in outcomes and "+$0.50" in outcomes and "$2.00" not in outcomes
+    assert not table("Change since saving") and saved_hurdles(tmp_path) == saved
+
+
+def test_missing_or_disputed_intervening_filing_keeps_only_the_original(multi_year, tmp_path):
+    from dataclasses import replace
+
+    from src.holdings_earnings_hurdle import _comparison_path, _original
+    from src.holdings_hurdle_store import saved_hurdles
+    from src.online_research_context_store import _digest, _snapshot
+    from test_holdings_valuation import PEER_NOW
+
+    app = multi_year
+    data = app.session_state["data"]
+    latest, mid, old = data["saves"]
+    record = saved_hurdles(tmp_path)[0][-1]
+    issuer, inventory = data["issuer"], data["inventory"]
+    pinned = _original(record, issuer, data["saves"], PEER_NOW)
+
+    def check(*middle, first=latest, packet=inventory, version=pinned):
+        return _comparison_path(issuer, version, [first, *middle, old], packet,
+                                first["context"]["peer_read_through"]["subject"], PEER_NOW)
+
+    app.session_state["data"] = dict(data, saves=[latest, old])
+    app.run()
+    assert not app.exception and any("adjacent fiscal years" in c.value for c in app.caption)
+    tables = "".join(h.proto.body for h in app.get("html"))
+    assert "Original earnings requirement" in tables and "EPS progress against the saved path" not in tables
+    duplicate = deepcopy(mid["context"])
+    duplicate["source_revision"] = "another capture"
+    duplicate["peer_read_through"]["subject"]["price_history_first_date"] = "2025-01-16"
+    assert "split coverage" in check(_snapshot(duplicate))[1]
+    path, issue = check(_snapshot(duplicate), mid)
+    assert len(path) == 3 and not issue
+    duplicate["peer_read_through"]["subject"]["earnings_context"].update(prior_eps=.4, growth_fraction=1.)
+    assert "prior-year" in check(mid, _snapshot(duplicate))[1]
+    changed = deepcopy(inventory)
+    changed["periods"]["annual"].append(dict(mid["context"]["filing_inventory"]["latest"]["annual"],
+                                              form="10-K/A", amendment=True))
+    assert "annual filing changed" in check(mid, packet=changed)[1]
+    future = dict(mid, saved_at=(PEER_NOW + timedelta(seconds=1)).isoformat())
+    future.pop("snapshot_sha256")
+    future["snapshot_sha256"] = _digest(future)
+    assert "observed and saved" in check(future)[1]
+    late = replace(record, saved_at="2025-10-11T10:00:00Z")
+    assert "after the later filing" in check(mid, version=(late, *pinned[1:]))[1]
+    split = deepcopy(latest["context"])
+    split["peer_read_through"]["subject"].update(last_split="2025-04-07", price_history_first_date="2025-03-03")
+    assert "split" in check(mid, first=_snapshot(split))[1]
+    broken = deepcopy(mid["context"])
+    broken["peer_read_through"]["subject"]["last_split"] = 1
+    assert "split" in check(_snapshot(broken))[1]
+    app.session_state["data"] = dict(data, check=dict(data["check"], last_split="2024-12-10"))
+    app.run()
+    assert not app.exception and any("Monitor records a split" in c.value for c in app.caption)
+    assert not any("EPS progress against the saved path" in h.proto.body for h in app.get("html"))
+    assert any(w.label == "Annual periods from the filing period end" for w in app.number_input)
+
+
+def test_sales_pace_eps_compounds_from_the_latest_filing_and_separates_prior_divergence():
+    from dataclasses import replace
+    from src.holdings_earnings_hurdle import _sales_pace_eps
+    from src.holdings_sales_progress import SalesProgress
+
+    progress = SalesProgress(Decimal(100), Decimal(64), Decimal(-36), periods=2)
+    # Sales declined 20% per year. Filed EPS rose from 2 to 3 despite the decline.
+    prior, gap, exit_eps = _sales_pace_eps(progress, 2., 3., 3)
+    assert prior == Decimal("1.28") and gap == Decimal("1.72") and exit_eps == Decimal("1.536")
+    assert _sales_pace_eps(progress, 2., 3., 0) is None
+    assert _sales_pace_eps(progress, 2., -1., 2) is None
+    assert _sales_pace_eps(replace(progress, prior_usd=Decimal("1e-9")), 2., 3., 10) is None
+
+
+@pytest.mark.parametrize("multi_year", [(172.8, 10., 18.)], indirect=True)
+def test_multi_year_sales_pace_and_exit_require_every_comparative(multi_year, tmp_path):
+    from src.holdings_hurdle_store import saved_hurdles
+    from src.online_research_context_store import _snapshot
+
+    app = multi_year
+    data = app.session_state["data"]
+    latest, mid, old = data["saves"]
+    original = saved_hurdles(tmp_path)
+
+    def tables():
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html"))
+
+    html = tables()
+    goal = next(row for row in html.split("</tr>") if "My sales assumption" in row)
+    assert goal.count("+20.00%") == 2 and "0.00 pp" in goal and "+24.00 pp" not in goal
+    assert any("+44.00% total" in c.value and "+20.00% per year" in c.value for c in app.caption)
+    assert any("Operating margin" in c.value and "+10.00 pp" in c.value for c in app.caption)
+    assert any("$0.72" in c.value and "+$0.28" in c.value and "sales" in c.value for c in app.caption)
+    sensitivity = next(h.proto.body for h in app.get("html") if "EPS at the recent sales pace" in h.proto.body)
+    assert all(v in sensitivity for v in ("$1.20", "$1.00", "+$0.20", "$2.00", "−$0.80", "+80.00 pp"))
+    # The third 10-K also quotes the first year's figures. A conflicting copy
+    # must be checked even though this is not either adjacent comparison.
+    extra = deepcopy(latest["context"])
+    extra.update(source_revision="other-receipt", peer_read_through={"status": "not_requested"})
+    comparative = extra["business_trend"]["periods"][0]["fields"]
+    assert comparative["revenue"]["period_end"] == "2024-08-31"
+    comparative["operating_income"]["value"] += 1
+    app.session_state["data"] = dict(data, saves=[latest, mid, _snapshot(deepcopy(extra)), old])
+    html = tables()
+    assert "Annual sales since saving" in html and sensitivity in html
+    assert any("Operating margin withheld" in c.value for c in app.caption)
+    comparative["revenue"]["value"] += 1
+    app.session_state["data"] = dict(data, saves=[latest, mid, _snapshot(extra), old])
+    html = tables()
+    assert "Annual sales since saving" not in html and "EPS progress against the saved path" in html
+    assert "EPS at the recent sales pace" not in html
+    next(w for w in app.selectbox if w.label == "My saved assumptions").select(1)
+    html = tables()
+    assert "Filed EPS against my operating plan" not in html and "Filed EPS against the saved hurdle" in html
+    app.session_state["data"] = data
+    html = tables()
+    assert all(v in html for v in ("Filed EPS against my operating plan", "$0.96", "$0.80", "−$0.16", "+$0.20"))
+    assert "EPS at the recent sales pace" not in html
+    assert saved_hurdles(tmp_path) == original
+
+
+def test_sales_growth_sensitivity_uses_both_filings_and_preserves_the_owner_case(sales_pair, private_hurdle):
+    from src.online_research_context_store import _snapshot
+    from test_holdings_valuation import PEER_NOW
+
+    profile, clock, old, capture = private_hurdle
+    clock[0] = PEER_NOW
+    issuer, _, current = sales_pair
+    data = dict(_inputs((issuer, current)), saves=[capture(current), old])
+    app = AppTest.from_function(_app, default_timeout=15)
+    for key, value in dict(profile=profile, data=data, coverage="Checked").items():
+        app.session_state[key] = value
+
+    def change(**fields):
+        for widget in app.number_input:
+            name = widget.key.rsplit("-", 1)[-1] if widget.key else ""
+            if name in fields:
+                widget.set_value(fields[name])
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Repeating the last annual sales change" in h.proto.body)
+
+    change()
+    assert not change(years=2, rate=0., low=20., high=25.)
+    next(c for c in app.checkbox if c.label.startswith("Test sales")).check().run()
+    original = deepcopy(data)
+    table = change(revenue=.000216, margin=25., shares=.00005)
+    assert all(field in table for field in ("20.00×", "25.00×", "+16.42 pp", "+1.49 pp", "32.00%",
+                                           "25.60%", "+7.00 pp", "+0.60 pp"))
+    assert any("2024-12-31" in c.value and "2025-12-31" in c.value and "+25.00%" in c.value for c in app.caption)
+    assert any("Your sales assumption" in c.value and "+20.00%" in c.value for c in app.caption)
+    assert data == original
+    losses = change(margin=-2.)
+    assert "+16.42 pp" not in losses and "32.00%" in losses and "+34.00 pp" in losses
+    assert change(margin=25.) == table
+    other = deepcopy(current)
+    other.update(source_revision="comparative-correction", peer_read_through={"status": "not_requested"})
+    prior = next(r for r in other["business_trend"]["periods"] if r["period_end"] == "2024-12-31")
+    prior["fields"]["operating_income"]["value"] -= 1
+    data["saves"].insert(1, _snapshot(deepcopy(other)))
+    assert change() == table
+    prior["fields"]["revenue"]["value"] += 1
+    data["saves"][1] = _snapshot(other)
+    assert not change()
+    assert any("Operating requirements at exit" in h.proto.body for h in app.get("html"))
+    assert any("Sales comparison withheld" in c.value for c in app.caption)
+    data["saves"] = [data["saves"][0]]
+    assert not change()
+
+
+def test_repeating_a_decline_compounds_from_latest_filed_sales_and_keeps_dilution_explicit():
+    from dataclasses import replace
+    from src.holdings_earnings_hurdle import _repeated_sales
+    from src.holdings_sales_progress import SalesProgress
+
+    progress = SalesProgress(Decimal("200000000"), Decimal("100000000"), Decimal(-50))
+    cases = [(Decimal("20"), Decimal("2"), Decimal(0)), (Decimal("25"), Decimal("1.6"), Decimal(0))]
+    sales, eps, rows = _repeated_sales(progress, 2, cases, (60., 10., 5.))
+    assert sales == 25 and eps == Decimal("0.5")
+    assert rows[0] == (20, 50, 40, 30, Decimal("-1.5"))
+    assert rows[1][2:] == (32, 22, Decimal("-1.1"))
+    assert _repeated_sales(progress, 2, cases, (60., 10., 10.))[1] == Decimal("0.25")
+    with pytest.raises(ValueError):
+        _repeated_sales(replace(progress, prior_usd=Decimal("0.001")), 10, cases, (60., 10., 5.))
 
 
 def test_draft_growth_requires_consistent_filed_sales_even_in_saves_without_peers(sales_pair, private_hurdle):
@@ -142,9 +473,9 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     def table(name):
         return "".join(h.proto.body for h in app.get("html") if name in h.proto.body)
 
-    def draft(years, rate):
+    def draft(years, rate, low=20., high=25.):
         fields = {i.key.rsplit("-", 1)[-1]: i for i in app.number_input if i.key and i.key.startswith("hp-hurdle-")}
-        for key, value in dict(years=years, rate=rate, low=20., high=25.).items():
+        for key, value in dict(years=years, rate=rate, low=low, high=high).items():
             fields[key].set_value(value)
         app.run()
         assert not app.exception
@@ -194,6 +525,18 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
     assert copied == dict(years=2, rate=0., low=20., high=25.)
     assert button().disabled and path.read_bytes() == same_file
     assert not any(b.label.startswith("Start a draft") for b in app.button)
+    draft(2, 10., 24., 30.)
+    html = table("Change since saving")
+    assert html.index("Update close") < html.index("Draft annual price change") < html.index("Draft exit P/E")
+    assert any("Draft annual price change" in row and "$1.68" in row and "20.00×" in row
+               for row in html.split("</tr>"))
+    assert any("Draft exit P/E" in row and "$1.40" in row and "24.00×" in row for row in html.split("</tr>"))
+    assert any("Combined change" in c.value and "lower P/E" in c.value and "upper P/E" in c.value
+               for c in app.caption)
+    assert progress == table("EPS progress against the saved path") and path.read_bytes() == same_file
+    draft(2, 10., 30., 24.)
+    assert "Draft annual price change" not in table("Change since saving") and not table("Required annual EPS")
+    assert path.read_bytes() == same_file
     draft(2, 10.)
     assert "Use draft assumptions" in table("Change since saving") and "$1.68" in table("Change since saving")
     assert progress == table("EPS progress against the saved path")
@@ -221,12 +564,12 @@ def test_save_after_confirmation_replay_exact_original_and_reconcile_at_new_fili
 
 
 def test_first_year_pace_excludes_a_scenario_saved_after_the_period_and_disputed_eps(
-        tmp_path, pair, private_hurdle):
+        tmp_path, sales_pair, private_hurdle):
     from src.holdings_hurdle_store import save_hurdle, saved_hurdles
     from src.online_research_context_store import _snapshot
     from test_holdings_valuation import PEER_NOW
 
-    issuer, _, current = pair
+    issuer, _, current = sales_pair
     profile, clock, old, capture = private_hurdle
     key = profile.positions[0].identity
     save_hurdle(tmp_path, profile.revision, None, None, key, old, (2, 0., 10., 20.))
@@ -245,17 +588,23 @@ def test_first_year_pace_excludes_a_scenario_saved_after_the_period_and_disputed
         assert not app.exception
         return "".join(h.proto.body for h in app.get("html") if "EPS progress against the saved path" in h.proto.body)
 
-    assert not progress()
+    def sensitivity():
+        return "".join(h.proto.body for h in app.get("html") if "EPS at the recent sales pace" in h.proto.body)
+
+    assert not progress() and not sensitivity()
     assert any("saved on or after the fiscal year" in c.value for c in app.caption)
     next(s for s in app.selectbox if s.label == "My saved assumptions").select(1)
     table = progress()
     assert "−$0.26" in table and "+$0.11" in table
+    assert all(value in sensitivity() for value in ("$1.25", "+$0.25", "−$0.25", "+25.00 pp"))
+    assert any("20.00×" in c.value and "saved target" in c.value and "updated target" in c.value
+               for c in app.caption)
     questions = [c.value for c in app.caption if "above the reference" in c.value]
     assert len(questions) == 1 and "20.00×" in questions[0] and "10.00×" not in questions[0]
     conflict = deepcopy(current)
     conflict["peer_read_through"]["subject"]["earnings_context"].update(prior_eps=.5, growth_fraction=1.)
     app.session_state["data"] = dict(data, saves=[latest, _snapshot(conflict), old])
-    assert not progress() and saved_hurdles(tmp_path) == stored
+    assert not progress() and not sensitivity() and saved_hurdles(tmp_path) == stored
     assert not any("above the reference" in c.value for c in app.caption)
 
 
@@ -268,10 +617,19 @@ def test_filed_eps_checks_the_original_one_year_hurdle_only_with_comparable_evid
     issuer, _, current = pair
     profile, clock, old, capture = private_hurdle
     key = profile.positions[0].identity
-    save_hurdle(tmp_path, profile.revision, None, None, key, old, (1, 0., 16., 25.))
-    # A later version still predates the 10-K, but the fiscal year was already over.
+    from dataclasses import replace
+    from src import holdings_hurdle_store as store
+
+    first = save_hurdle(tmp_path, profile.revision, None, None, key, old, (1, 0., 16., 25.))
+    clock[0] = datetime(2025, 12, 31, tzinfo=timezone.utc)
+    with pytest.raises(ValueError):
+        save_hurdle(tmp_path, profile.revision, None, saved_hurdles(tmp_path)[1], key, old, (1, 0., 20., 25.))
+    assert saved_hurdles(tmp_path)[0] == (first,)
+    # Reopen a legacy version that predates the 10-K but was saved after the fiscal year.
     clock[0] = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    save_hurdle(tmp_path, profile.revision, None, saved_hurdles(tmp_path)[1], key, old, (1, 0., 20., 25.))
+    late = replace(first, low=20., saved_at=clock[0].isoformat())
+    with store._list_directory(tmp_path) as fd:
+        store.publish_history(fd, store._FILE, store._SCHEMA, (first, late))
     stored = saved_hurdles(tmp_path)
     clock[0] = PEER_NOW
     latest = capture(current)
@@ -353,11 +711,93 @@ def test_completed_operating_plan_separates_sales_effect_from_unexplained_eps(
     assert saved_hurdles(tmp_path) == original
 
 
+def test_inspected_annual_denominator_separates_share_count_from_remaining_eps_gap(
+        tmp_path, sales_pair, private_hurdle):
+    from dataclasses import replace
+    from hashlib import sha256
+
+    from src.holdings_drivers import _inspection_key, checked_annual_drivers, checked_diluted_shares
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from src.sec_operating_drivers import _extract
+    from test_holdings_valuation import PEER_NOW
+    from test_sec_inline_filing import _xml
+    from test_sec_operating_drivers import _fact
+
+    profile, clock, old, capture = private_hurdle
+    issuer, _, current = sales_pair
+    save_hurdle(tmp_path, profile.revision, None, None, profile.positions[0].identity, old, (1, 0., 20., 25.),
+                operating=(.00024, 25., .00005))
+    original = saved_hurdles(tmp_path)
+    clock[0] = PEER_NOW
+    data = dict(_inputs((issuer, current)), saves=[capture(current), old])
+    subject = current["peer_read_through"]["subject"]
+    inventory = data["inventory"]
+    key, scope = _inspection_key(issuer, "annual", inventory["packet_digest"], profile.revision)
+    tag = "g:WeightedAverageNumberOfDilutedSharesOutstanding"
+
+    def inspect(extra=""):
+        unit = '<x:unit id="shares"><x:measure>x:shares</x:measure></x:unit>'
+        fact = _fact(tag, "cur", "0.075", "diluted", "shares")
+        xml = (_xml().replace("0000001234", issuer.sec_cik).replace("10-Q", "10-K")
+               .replace("2026-04-01", subject["period_start"]).replace("2026-06-30", subject["period_end"])
+               .replace("</head>", unit + "</head>").replace("</body>", fact + extra + "</body>")).encode()
+        packet = dict(sec_cik=issuer.sec_cik, period_kind="annual", unit="USD", source_url=subject["filing_ref"],
+                      observed_at=PEER_NOW.isoformat(), payload_sha256=sha256(xml).hexdigest(),
+                      periods=[dict(kind="annual", period_start=subject["period_start"], period_end=subject["period_end"])])
+        return _extract(xml, packet)
+
+    drivers = inspect()
+
+    def read(value, revision=profile.revision, when=PEER_NOW):
+        checked = checked_annual_drivers({key: (scope, value)}, issuer, subject, inventory, revision, when)
+        return checked_diluted_shares(checked, subject)
+
+    fact = read(drivers)
+    assert fact.value == 75
+    assert read(inspect(_fact(tag, "cur", "0.085", "different", "shares"))) is None
+    assert read(drivers, revision="changed") is None
+    assert read(drivers, when=PEER_NOW + timedelta(days=2)) is None
+    assert read(replace(drivers, observed_at=(PEER_NOW + timedelta(minutes=1)).isoformat())) is None
+    assert read(replace(drivers, source="https://example.org/other")) is None
+    for fields in (dict(value=0), dict(unit="USD"), dict(start="2025-01-02"),
+                   dict(dimensions=(("ns", "axis", "ns", "product"),)),
+                   dict(concept=(fact.concept[0], "CommonStockSharesOutstanding"))):
+        assert read(replace(drivers, rows=((replace(fact, **fields), None),))) is None
+    app = AppTest.from_function(_app, default_timeout=15)
+    for name, value in dict(profile=profile, root=tmp_path, data=data, coverage="Checked").items():
+        app.session_state[name] = value
+
+    def compare(saved_scope):
+        app.session_state[key] = (saved_scope, drivers)
+        app.run()
+        assert not app.exception
+        return next(h.proto.body for h in app.get("html") if "Filed EPS against my operating plan" in h.proto.body)
+
+    html = compare(scope)
+    row = next(s for s in html.split("</tr>") if "Use filed diluted shares" in s)
+    assert "$0.50" in row and "−$0.25" in row and "+$0.50" in html
+    assert any(b.proto.url == subject["filing_ref"] + "#diluted" for b in app.get("link_button"))
+    fallback = compare("stale")
+    assert "Use filed diluted shares" not in fallback and "+$0.25" in fallback
+    drivers = inspect(_fact("g:Revenues", "cur", "0.150", "annual-sales"))
+    assert "Use filed diluted shares" in compare(scope)
+    drivers = inspect(_fact("g:Revenues", "cur", "0.160", "annual-sales"))
+    app.session_state[key] = (scope, drivers)
+    app.run()
+    assert not app.exception
+    tables = "".join(h.proto.body for h in app.get("html"))
+    assert "Filed EPS against the saved hurdle" in tables and "Filed EPS against my operating plan" not in tables
+    assert any("Sales comparison unavailable" in c.value for c in app.caption)
+    drivers = inspect(_fact("g:SalesRevenueGoodsNet", "cur", "0.045", "subtotal"))
+    assert "Use filed diluted shares" in compare(scope)
+    assert saved_hurdles(tmp_path) == original
+
+
 def test_pinned_close_survives_long_history_but_amendment_and_split_hold_current_comparison(
         tmp_path, private_hurdle, pair):
     from dataclasses import replace
 
-    from src.holdings_earnings_hurdle import _comparison_issue, _original
+    from src.holdings_earnings_hurdle import _comparison_path, _original
     from src.holdings_hurdle_store import save_hurdle
     from src.online_research_context_store import _snapshot
     from test_holdings_valuation import PEER_NOW
@@ -375,22 +815,23 @@ def test_pinned_close_survives_long_history_but_amendment_and_split_hold_current
     assert _original(record, issuer, [latest, _snapshot(old["context"])], PEER_NOW) is None
     inventory = deepcopy(current["filing_inventory"])
     subject = current["peer_read_through"]["subject"]
-    assert not _comparison_issue(issuer, original, history, inventory, subject, PEER_NOW)
+    def issue(saves, row, pinned=original):
+        return _comparison_path(issuer, pinned, saves, inventory, row, PEER_NOW)[1]
+
+    assert not issue(history, subject)
     late = replace(record, saved_at=PEER_NOW.isoformat())
-    assert "after the later filing" in _comparison_issue(issuer, (late, *original[1:]), history,
-                                                          inventory, subject, PEER_NOW)
+    assert "after the later filing" in issue(history, subject, (late, *original[1:]))
     conflict = deepcopy(current)
     conflict["peer_read_through"]["subject"]["earnings_context"].update(prior_eps=.5, growth_fraction=1.)
     history.insert(-1, _snapshot(conflict))
-    assert "prior-year" in _comparison_issue(issuer, original, history, inventory, subject, PEER_NOW)
+    assert "prior-year" in issue(history, subject)
     history.pop(-2)
     split = deepcopy(current)
     split["peer_read_through"]["subject"]["last_split"] = "2025-11-05"
-    assert "split" in _comparison_issue(issuer, original, [_snapshot(split), old], inventory,
-                                        split["peer_read_through"]["subject"], PEER_NOW)
+    assert "split" in issue([_snapshot(split), old], split["peer_read_through"]["subject"])
     inventory["periods"]["annual"].append(dict(old["context"]["filing_inventory"]["latest"]["annual"],
                                                 form="10-K/A", amendment=True))
-    assert "original filing changed" in _comparison_issue(issuer, original, history, inventory, subject, PEER_NOW)
+    assert "original filing changed" in issue(history, subject)
 
 
 def test_operating_versions_preserve_bare_entries_and_reject_partial_or_duplicate_plans(tmp_path, private_hurdle):
@@ -489,6 +930,11 @@ def test_operating_plan_is_opt_in_rechecked_on_edit_and_replayed_only_with_its_o
         return "".join(h.proto.body for h in app.get("html") if "Saved operating assumptions" in h.proto.body)
 
     assert "+$2.60" in replay() and "+$2.80" in replay()
+    def limits(title):
+        return "".join(h.proto.body for h in app.get("html") if title in h.proto.body)
+
+    saved_limits = limits("Dilution at saved earnings")
+    assert all(x in saved_limits for x in ("180.00", "225.00", "+260.00%", "+350.00%"))
     next(b for b in app.button if b.label.startswith("Start a draft")).click().run()
     assert not app.exception and button().disabled
     assert not next(c for c in app.checkbox if c.label.startswith("Include sales")).value
@@ -506,10 +952,14 @@ def test_operating_plan_is_opt_in_rechecked_on_edit_and_replayed_only_with_its_o
     assert all(v in changes() for v in ("Sales", "Diluted shares", "15.00×", "+$1.20", "−$2.40", "−$0.90",
                                          "−$0.50", "+$0.30"))
     assert any("My EPS change −$2.10" in t.value for t in app.text)
+    assert limits("Dilution at saved earnings") == saved_limits
+    draft_limits = limits("Dilution at planned earnings")
+    assert all(x in draft_limits for x in ("60.00", "100.00", "−25.00%", "+25.00%"))
     assert button().disabled and store.saved_hurdles(tmp_path) == stored
     assert any("Sales progress unavailable" in c.value for c in app.caption)
     assert not any("Annual sales since saving" in h.proto.body for h in app.get("html"))
     edit(years=3)
+    assert not limits("Dilution at planned earnings") and limits("Dilution at saved earnings") == saved_limits
     next(c for c in app.checkbox if c.label.startswith("Test sales")).check().run()
     edit(revenue=1200., margin=10., shares=80.)
     assert not changes()
@@ -629,6 +1079,19 @@ def test_partial_year_price_growth_is_independent_of_the_number_of_fiscal_period
         assert float(2 * (1 + growth / 100) ** 2) == pytest.approx(float(required))
 
 
+def test_share_limit_holds_earnings_fixed_and_handles_a_shortfall_without_rounding_away_small_counts():
+    from src.holdings_earnings_hurdle import _share_limit
+
+    assert _share_limit(Decimal(225), Decimal(5), 50) == (45, -10)
+    assert _share_limit(Decimal(225), Decimal(4), 50) == (Decimal("56.25"), Decimal("12.5"))
+    assert _share_limit(Decimal(".000054"), Decimal("1.50"), .00005) == (Decimal(".000036"), -28)
+    assert _share_limit(Decimal(2), Decimal("0.666666666666666666666666666666666666666666666666666666666667"),
+                        3) == (3, 0)
+    for earnings in (0, -1):
+        assert _share_limit(Decimal(earnings), Decimal(1), 50) is None
+    assert _share_limit(Decimal(10), Decimal("1e-25"), 50) is None
+
+
 def test_operating_requirements_reconcile_to_both_exit_cases_and_never_solve_for_negative_sales():
     from src.holdings_earnings_hurdle import _operating_requirements
 
@@ -676,6 +1139,8 @@ def test_sales_growth_uses_the_exact_fiscal_window_and_converts_millions_to_file
     enter(revenue=.000216, margin=25., shares=.00005)
     html = next(h.proto.body for h in app.get("html") if "Operating requirements at exit" in h.proto.body)
     assert "$1.50" in html and "$1.20" in html
+    dilution = next(h.proto.body for h in app.get("html") if "Dilution at planned earnings" in h.proto.body)
+    assert all(x in dilution for x in ("0.000036", "0.000045", "−28.00%", "−10.00%"))
     captions = " ".join(c.value for c in app.caption)
     if different_start:
         assert "Sales growth unavailable" in captions and "Annual sales growth" not in html
@@ -683,6 +1148,7 @@ def test_sales_growth_uses_the_exact_fiscal_window_and_converts_millions_to_file
         assert all(s in html for s in ("Annual sales growth", "+41.42%", "+26.49%"))
         assert all(s in captions for s in ("$150.00", "2025-12-31", "2 fiscal periods", "+20.00%"))
         enter(margin=0., revenue=.000096)
+        assert not any("Dilution at planned earnings" in h.proto.body for h in app.get("html"))
         assert any("−20.00%" in c.value for c in app.caption)
         assert not any("+41.42%" in h.proto.body for h in app.get("html"))
     assert data == original
@@ -797,6 +1263,11 @@ def test_reapply_owner_inputs_across_a_new_filing_without_claiming_historical_as
         fields[key].set_value(amount)
     table = comparison()
     assert all(t in table for t in ("20.00×", "25.00×", "$1.00", "+7.72%", "$1.50", "+22.47%", "$1.20"))
+    assert all(t in table for t in ("Update reported EPS only", "One fewer fiscal period",
+                                    "−7.72 pp", "−7.17 pp", "−3.39 pp", "+22.47 pp"))
+    assert table.index("Update reported EPS only") < table.index("One fewer fiscal period") < table.index(
+        "Shorten the price horizon") < table.index("Use latest close")
+    assert any("25.00×" in c.value and "price reversed" in c.value for c in app.caption)
     assert any("2027-12-31" in c.value and "today’s assumptions" in c.value for c in app.caption)
     assert any("2025-10-30" in m.value and "$0.80" in m.value for m in app.markdown)
     app.number_input(key=fields["rate"].key).set_value(10.)
@@ -804,6 +1275,19 @@ def test_reapply_owner_inputs_across_a_new_filing_without_claiming_historical_as
     # Same 2027 year end. The old close compounds for one more price year.
     assert "$1.23" in table and "$1.12" in table and "$1.68" in table
     assert data == app.session_state["data"]
+    check = app.session_state["data"]["check"]
+    check["closes"].insert(0, ("2025-10-30", 22))
+    assert not comparison()
+    assert any("saved close disagree on 2025-10-30" in c.value for c in app.caption)
+    assert any("Required annual EPS" in h.proto.body for h in app.get("html"))
+    check["closes"][0] = ("2025-10-30", 20)
+    assert comparison() == table
+    check["closes"].pop(0)
+    check["last_split"] = "2025-05-01"
+    assert not comparison()
+    assert any("split on 2025-05-01" in c.value for c in app.caption)
+    assert any("Required annual EPS" in h.proto.body for h in app.get("html"))
+    check["last_split"] = None
     disputed = deepcopy(current)
     disputed["peer_read_through"]["subject"]["earnings_context"].update(prior_eps=.5, growth_fraction=1.)
     app.session_state["data"]["saves"].insert(1, _snapshot(disputed))

@@ -8,6 +8,7 @@ from src.holdings_fundamentals import _source_retained, conflicting_facts
 from src.holdings_portfolio_valuation import _numbers
 from src.holdings_valuation import _annual
 from src.online_filing_context import validated_filing_inventory
+from src.sec_inline_filing import _taxonomy
 from src.verified_workbench_evidence import _verified_periods
 
 
@@ -21,6 +22,37 @@ class SalesProgress:
     growth_pct: Decimal
     prior_margin_pct: Decimal | None = None
     current_margin_pct: Decimal | None = None
+    periods: int = 1
+    definition: tuple[str, str] | None = None
+
+    @property
+    def annual_growth_pct(self):
+        if self.periods == 1:
+            return self.growth_pct
+        with localcontext() as ctx:
+            ctx.prec = 60
+            return 100 * ((self.current_usd / self.prior_usd) ** (Decimal(1) / self.periods) - 1)
+
+
+def sales_path(path, inventory, *, saves, now, inspected=None):
+    """Reconcile every adjacent 10-K on the verified EPS path before comparing the endpoints."""
+    links = []
+    for left, right in zip(path, path[1:]):
+        link = sales_progress(left, right, inventory, saves=saves, now=now, inspected=inspected)
+        if not link or (links and (links[-1].current_usd != link.prior_usd
+                                   or links[-1].definition != link.definition)):
+            return None
+        links.append(link)
+    if len(links) < 2:
+        return links[0] if links else None
+    first, last = links[0], links[-1]
+    margins = all(link.prior_margin_pct is not None and link.current_margin_pct is not None for link in links)
+    with localcontext() as ctx:
+        ctx.prec = 60
+        growth = 100 * (last.current_usd - first.prior_usd) / first.prior_usd
+    return SalesProgress(first.prior_usd, last.current_usd, growth,
+                         first.prior_margin_pct if margins else None, last.current_margin_pct if margins else None,
+                         len(links), first.definition)
 
 
 def _sales_period(context):
@@ -38,10 +70,29 @@ def _sales_period(context):
         return None
 
 
-def sales_base(context, *, saves=(), inventory=None, now=None):
+def _inspection_conflicts(inspected, period, *, comparative=False):
+    """A matching inspected tag can dispute a saved figure but never fill in a missing one."""
+    if not inspected or inspected.source != period.source_url:
+        return set()
+    blocked = inspected.conflicted_prior_totals if comparative else inspected.conflicted_totals
+    rows = [prior if comparative else current for current, prior in inspected.rows]
+    conflicts = set()
+    for field in ("revenue", "operating_income"):
+        fact = period.facts.get(field)
+        if not fact or fact.definition[0] != "us-gaap":
+            continue
+        if fact.definition[1] in blocked or any(
+                row and not row.dimensions and (row.start, row.end, row.unit) == (period.start, period.end, period.currency)
+                and (_taxonomy(row.concept[0]), row.concept[1]) == fact.definition and row.value != fact.value
+                for row in rows):
+            conflicts.add(field)
+    return conflicts
+
+
+def sales_base(context, *, saves=(), inventory=None, now=None, inspected=None):
     """Historical replay uses the original context. Live drafts also reconcile retained saves."""
     period = _sales_period(context)
-    if not period:
+    if not period or "revenue" in _inspection_conflicts(inspected, period):
         return None
     if saves:
         checked = validated_filing_inventory(inventory, ticker=context["ticker"], expected_cik=context["sec_cik"],
@@ -53,10 +104,10 @@ def sales_base(context, *, saves=(), inventory=None, now=None):
 
 
 def _conflicting_fields(saves, checked, periods, cutoff):
-    return {name for _, name in conflicting_facts(saves, checked, periods, cutoff)}
+    return {name for _, name in conflicting_facts(saves, checked, periods, cutoff, annual_comparatives=True)}
 
 
-def sales_progress(before, after, inventory, *, saves=(), now=None):
+def sales_progress(before, after, inventory, *, saves=(), now=None, inspected=None):
     """After the share and filing checks, also require the new 10-K to repeat the original sales fact."""
     prior, current = _sales_period(before), _sales_period(after)
     try:
@@ -82,6 +133,8 @@ def sales_progress(before, after, inventory, *, saves=(), now=None):
             return None
         conflicts = _conflicting_fields(saves, checked, (prior, comparative, current),
                                         now or _utc_timestamp(after["observed_at"]))
+        conflicts.update(_inspection_conflicts(inspected, current))
+        conflicts.update(_inspection_conflicts(inspected, comparative, comparative=True))
         if "revenue" in conflicts:
             return None
         with localcontext() as ctx:
@@ -92,8 +145,9 @@ def sales_progress(before, after, inventory, *, saves=(), now=None):
             last = current.facts.get("operating_income")
             if ("operating_income" in conflicts or not first or not last or first.definition != last.definition
                     or comparative.facts.get("operating_income") != first):
-                return SalesProgress(left, right, growth)
+                return SalesProgress(left, right, growth, definition=new.definition)
             earlier, later = _numbers(first.value, last.value)
-            return SalesProgress(left, right, growth, 100 * earlier / left, 100 * later / right)
+            return SalesProgress(left, right, growth, 100 * earlier / left, 100 * later / right,
+                                 definition=new.definition)
     except _INVALID:
         return None

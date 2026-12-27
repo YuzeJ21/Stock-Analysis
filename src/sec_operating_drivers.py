@@ -72,6 +72,8 @@ class OperatingDrivers:
     rows: tuple[tuple[Disclosure, Disclosure | None], ...]
     conflicts: int
     conflicted_metrics: frozenset[tuple[_Dimensions, str, str]] = frozenset()
+    conflicted_totals: frozenset[str] = frozenset()
+    conflicted_prior_totals: frozenset[str] = frozenset()
 
 
 def eligible_documents(inventory):
@@ -265,11 +267,16 @@ def _extract(raw, packet):
             prior = None
         rows.append((item, prior))
     # A conflicting current fact cannot be replaced by another tag or an inferred subtotal.
-    blocked = frozenset((dimensions, uri, _DURATION[tag]) for ((uri, tag), dimensions), latest in conflicts
-                        if latest and tag in _DURATION)
+    blocked = frozenset((dimensions, uri, _DURATION.get(tag) or _SHARES[tag])
+                        for ((uri, tag), dimensions), latest in conflicts
+                        if latest and (tag in _DURATION or tag in _SHARES))
+    totals = frozenset(tag for ((uri, tag), dims), latest in conflicts
+                       if latest and not dims and _taxonomy(uri) == 'us-gaap')
+    prior_totals = frozenset(tag for ((uri, tag), dims), latest in conflicts
+                             if not latest and not dims and _taxonomy(uri) == 'us-gaap')
     return OperatingDrivers(packet['source_url'], packet['observed_at'], packet['payload_sha256'],
                             tuple(sorted(rows, key=lambda pair: (pair[0].dimensions, pair[0].concept))),
-                            len(conflicts), blocked)
+                            len(conflicts), blocked, totals, prior_totals)
 
 
 def inspect_drivers(financial, *, ticker, cik, kind, user_agent, as_of=None, fetcher=None):

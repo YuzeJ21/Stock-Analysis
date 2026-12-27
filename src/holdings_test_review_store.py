@@ -1,4 +1,4 @@
-"""Owner interpretations of later disproof wording, independent of hypothesis approval."""
+"""Private interpretations of later passages and KPI readings, separate from hypothesis approval."""
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 import fcntl
@@ -9,14 +9,19 @@ from src import holdings_hypothesis_store as hypotheses
 from src.company_research_notes import valid_notes_cik
 from src.company_sec_online_preview import _utc_timestamp
 from src.holdings_explanation_search import later_test_matches
+from src.holdings_kpi_review import CheckedThreshold, preferences_current
 from src.holdings_private_history import publish_history, read_history
 from src.holdings_profile import _profile, positions_enabled
+from src.online_research_context_store import MAX_SNAPSHOTS_PER_SCOPE, list_research_contexts
+from src.personal_refresh_store import monitor_cache_revision
 from src.personal_research_list import _json, _list_directory, _read_list
 from src.sec_research_review import _ticker
 
 
 _FILE = "local.business-test-reviews.json"
 _SCHEMA = "business-test-reviews-v1"
+_KPI_FILE = "local.business-kpi-reviews.json"
+_KPI_SCHEMA = "business-kpi-reviews-v1"
 _BAD = "Cannot verify private test reviews"
 
 
@@ -52,15 +57,39 @@ class LeadReview:
 
     def __post_init__(self):
         hypothesis, saved = _utc_timestamp(self.hypothesis_at), _utc_timestamp(self.saved_at)
-        if (not hypothesis or not saved or hypothesis.date() >= saved.date()
+        if (not hypothesis or not saved or not self._valid_time(hypothesis, saved)
                 or not _ticker(self.ticker) or not valid_notes_cik(self.sec_cik)
                 or not isinstance(self.evidence_sha256, str) or not re.fullmatch("[0-9a-f]{64}", self.evidence_sha256)
                 or not hypotheses._text(self.interpretation)):
             raise ValueError(_BAD)
 
+    def _valid_time(self, hypothesis, saved):
+        return hypothesis.date() < saved.date()
+
     @property
     def identity(self):
         return self.ticker, self.sec_cik
+
+
+@dataclass(frozen=True)
+class KpiReview(LeadReview):
+    accepted_at: str
+    reading: str
+
+    def _valid_time(self, hypothesis, saved):
+        accepted = _utc_timestamp(self.accepted_at)
+        return (accepted and hypothesis < accepted <= saved and isinstance(self.reading, str)
+                and 1 <= len(self.reading) <= 1024 and self.reading.isprintable())
+
+
+def kpi_digest(row, hit):
+    """Ignore repeated checks of the same inputs. Preserve the precise owner test and filing."""
+    if (type(hit) is not CheckedThreshold or type(row) is not hypotheses.Hypothesis
+            or hit.identity not in row.group[2] or hit.accepted <= _utc_timestamp(row.saved_at)
+            or not isinstance(hit.basis_digest, str) or not re.fullmatch("[0-9a-f]{64}", hit.basis_digest)):
+        raise ValueError(_BAD)
+    scope = asdict(row), hit.identity, hit.accepted.isoformat(), hit.source, hit.prior, hit.basis_digest
+    return sha256(_json(scope)).hexdigest()
 
 
 def latest_test_review(rows, row, identity):
@@ -68,8 +97,9 @@ def latest_test_review(rows, row, identity):
     return next((r for r in reversed(rows) if r.hypothesis_at == row.saved_at and r.identity == identity), None)
 
 
-def _read(fd, history):
-    rows, revision = read_history(fd, _FILE, _SCHEMA, LeadReview, _now())
+def _read(fd, history, *, kpi=False):
+    name, schema, kind = (_KPI_FILE, _KPI_SCHEMA, KpiReview) if kpi else (_FILE, _SCHEMA, LeadReview)
+    rows, revision = read_history(fd, name, schema, kind, _now())
     links = {row.saved_at: {link.identity for link in row.links} for row in history}
     latest = {}
     for review in rows:
@@ -81,25 +111,53 @@ def _read(fd, history):
     return rows, revision
 
 
-def load_test_reviews(root):
+def load_test_reviews(root, *, kpi=False):
     if not positions_enabled("local"):
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
         if fd is None:
             return (), None
         fcntl.flock(fd, fcntl.LOCK_SH)
-        return _read(fd, hypotheses._read(fd)[0])
+        return _read(fd, hypotheses._read(fd)[0], kpi=kpi)
 
 
-def _group(row):
-    return row.question, row.event, tuple(link.identity for link in row.links)
+def save_kpi_review(root, row, hit, interpretation, *, evidence_sha256, profile_revision, history_revision, revision,
+                    monitor_revision):
+    from src.holdings_dashboard import FILING_MAX_AGE
+
+    if kpi_digest(row, hit) != evidence_sha256:
+        raise ValueError(_BAD)
+
+    def record(fd, now):
+        if (not preferences_current(fd, hit.preference_revision) or monitor_cache_revision(fd, "local") != monitor_revision
+                or not hit.accepted <= hit.checked_at <= now
+                or now - hit.checked_at > FILING_MAX_AGE):
+            raise ValueError(_BAD)
+        # A second tab can add a conflicting observation while the owner is reviewing this one.
+        snapshots = list_research_contexts(profile_key="local", ticker=hit.identity[0], sec_cik=hit.identity[1],
+                                           project_root=root, limit=MAX_SNAPSHOTS_PER_SCOPE)
+        if tuple(s["snapshot_sha256"] for s in snapshots) != (hit.snapshot_digest, *hit.retained_digests):
+            raise ValueError(_BAD)
+        return KpiReview(row.saved_at, *hit.identity, evidence_sha256, interpretation, now.isoformat(),
+                         hit.accepted.isoformat(), hit.detail)
+
+    return _save(root, row, hit.identity, record, profile_revision, history_revision, revision, kpi=True)
 
 
 def save_test_review(root, row, identity, interpretation, *, summaries, today, evidence_sha256,
                      profile_revision, history_revision, revision):
     """Recompute the displayed match from this rerun's summaries before appending a private review."""
+    def record(fd, now):
+        if today != now.date() or review_digest(row, identity, summaries, today) != evidence_sha256:
+            raise ValueError(_BAD)
+        return LeadReview(row.saved_at, *identity, evidence_sha256, interpretation, now.isoformat())
+
+    return _save(root, row, identity, record, profile_revision, history_revision, revision, kpi=False)
+
+
+def _save(root, row, identity, build, profile_revision, history_revision, revision, *, kpi):
     if (not positions_enabled("local") or type(row) is not hypotheses.Hypothesis
-            or type(identity) is not tuple or identity not in _group(row)[2]):
+            or type(identity) is not tuple or identity not in row.group[2]):
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
         if fd is None:
@@ -107,21 +165,20 @@ def save_test_review(root, row, identity, interpretation, *, summaries, today, e
         fcntl.flock(fd, fcntl.LOCK_EX)
         profile = _profile(fd, _read_list(fd, "local"))
         history, current_revision = hypotheses._read(fd)
-        rows, actual = _read(fd, history)
+        rows, actual = _read(fd, history, kpi=kpi)
         now = _now()
-        group = _group(row)
-        current = next((item for item in reversed(history) if _group(item) == group), None)
+        current = next((item for item in reversed(history) if item.group == row.group), None)
         previous = latest_test_review(rows, row, identity)
         held = {p.identity for p in profile.positions}
-        record = LeadReview(row.saved_at, *identity, evidence_sha256, interpretation, now.isoformat())
+        record = build(fd, now)
         if (profile.unmatched or not profile.confirmed or profile.revision != profile_revision
-                or not held.issuperset(group[2]) or current_revision != history_revision or current != row
+                or not held.issuperset(row.group[2]) or current_revision != history_revision or current != row
                 or actual != revision or (rows and _utc_timestamp(rows[-1].saved_at) >= now)
-                or (previous and previous.evidence_sha256 == evidence_sha256) or today != now.date()
-                or review_digest(row, identity, summaries, today) != evidence_sha256):
+                or (previous and previous.evidence_sha256 == record.evidence_sha256)):
             raise ValueError(_BAD)
         updated = (*rows, record)
-        publish_history(fd, _FILE, _SCHEMA, updated)
-        if _read(fd, history)[0] != updated:
+        name, schema = (_KPI_FILE, _KPI_SCHEMA) if kpi else (_FILE, _SCHEMA)
+        publish_history(fd, name, schema, updated)
+        if _read(fd, history, kpi=kpi)[0] != updated:
             raise ValueError(_BAD)
         return record

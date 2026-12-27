@@ -71,6 +71,20 @@ def test_price_comparison_cannot_cross_a_conflicting_eps_for_the_same_filing(sam
     assert pair["pe_change"] is None and "EPS" in pair["pe_reason"]
 
 
+def test_opposite_subcent_moves_in_saved_closes_cannot_supply_a_price_only_direction(sample):
+    from src.holdings_valuation_history import valuation_comparison
+
+    issuer, save = sample
+    earlier = save(29, 29.9999999)["context"]
+    earlier["price_context"]["close"] = 30.0000001
+    before, latest = _snapshot(earlier), save(30, 30.)
+    row = _monitor_row(issuer, [latest, before, save(28, 27.)], today=TODAY, inventory=None)
+    assert row["Annual P/E"] == "30.00×" and "2026-10-29" in row["Review"]
+    assert row["Change vs prior"] == row["Earlier P/E"] == row["Earlier closes"] == "—"
+    comparison = valuation_comparison(issuer, before, latest, today=TODAY)
+    assert comparison["pe_change"] is None and "closing prices" in comparison["pe_reason"]
+
+
 def test_history_checks_intervening_split_evidence_before_showing_a_price_only_change(sample):
     from src.holdings_valuation_history import valuation_comparison
 

@@ -70,10 +70,19 @@ def _comparative_conflict(subject, other):
             and any(first.get(k) != second.get(k) for k in ("prior_period_start", "prior_period_end", "prior_eps")))
 
 
+def closing_price_conflict(subject, context):
+    """A rounded quote can be adequate for inspection yet reverse the sign of a comparison."""
+    if context["price_context"]["close"] != subject["price"]:
+        return f"Conflicting closing prices for {subject['price_date']}. Check the saved versions."
+    return ""
+
+
 def annual_pair_conflict(before, after, points):
     """Check both selected observations against the other verified saves for this issuer."""
     left, right = (c["peer_read_through"]["subject"] for c in (before, after))
     prior, current = (c["filing_inventory"]["latest"]["annual"] for c in (before, after))
+    if issue := closing_price_conflict(left, before) or closing_price_conflict(right, after):
+        return issue
     same_year = left["period_end"] == right["period_end"]
     for subject, anchor, context in points:
         if context is before or context is after:
@@ -84,6 +93,8 @@ def annual_pair_conflict(before, after, points):
             same_day = subject["price_date"] == selected["price_date"]
             if not same_day and subject["period_end"] != selected["period_end"]:
                 continue
+            if same_day and (issue := closing_price_conflict(subject, context)):
+                return issue
             if (not same_filing_metadata(anchor, filing) or subject["eps"] != selected["eps"]
                     or subject["period_start"] != selected["period_start"]
                     or (same_day and subject["price"] != selected["price"])):

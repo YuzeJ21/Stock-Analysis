@@ -1,5 +1,7 @@
 """One saved measure per held issuer. Rebuild every value from verified statements."""
 
+from dataclasses import dataclass
+from datetime import datetime
 import fcntl
 from decimal import Decimal
 from hashlib import sha256
@@ -9,6 +11,7 @@ import re
 
 from src.company_operating_metrics import _change, _metrics, _same_year_interval
 from src.company_research_notes import valid_notes_cik
+from src.company_sec_online_preview import _utc_timestamp
 from src.holdings_fundamentals import (
     _STYLE, _amount, _link, _review, _source_retained, checked_history, latest_snapshot,
 )
@@ -116,13 +119,29 @@ def _reading(row, measure, history):
     return period, current, amount
 
 
-def _period_cell(row, measure, history):
+def _inputs(measure):
+    base = measure.removesuffix("_ratio")
+    inputs = {"cash_from_operations", "capital_expenditures"} if base == "cash_generation" else {base}
+    if measure != base:
+        inputs.add("revenue")
+    return inputs
+
+
+def _dispute_note(row, measure, disputes):
+    fields = disputes.get((row.end, row.accession))
+    if not fields:
+        return ""
+    labels = ", ".join(sorted(_MEASURES[field] for field in fields & _inputs(measure)))
+    return " · Saved copies disagree on " + labels if labels else ""
+
+
+def _period_cell(row, measure, history, disputes):
     """Keep earnings on their independently verified basis. Never infer EPS growth."""
     period, current, amount = _reading(row, measure, history)
     filing = _link(row.source_url, f"{row.form} filed {row.filed}")
     source = f"<small>{row.start} to {row.end} · {filing} · Observed {row.observed_at[:10]}</small>"
     if amount is None:
-        return "No verified figure" + source
+        return "No verified figure" + escape(_dispute_note(row, measure, disputes)) + source
     unit = " per share" if measure == "diluted_eps" else ""
     value = f"{row.currency} {_amount(amount)}{unit}"
     if current and current.percent:
@@ -147,8 +166,8 @@ def _cells(issuer, measure, snapshot, inventory, today):
     rows, checked, reason = _review(issuer, snapshot, "local", today, inventory)
     if not rows:
         return f'<td colspan="2">{escape(reason)}</td>'
-    history, _ = checked_history(snapshot, checked, today)
-    by_kind = {row.kind: _period_cell(row, measure, history) for row in rows}
+    history, disputes = checked_history(snapshot, checked, today)
+    by_kind = {row.kind: _period_cell(row, measure, history, disputes) for row in rows}
     return "".join(f'<td>{by_kind.get(kind, escape(reason))}</td>' for kind in ("quarterly", "annual"))
 
 
@@ -170,6 +189,13 @@ def _threshold_result(measure, rule, value):
     return hit, amount
 
 
+def _distance(measure, gap):
+    unit = _unit(measure)
+    if unit == "%":
+        unit = "percentage point" if gap == 1 else "percentage points"
+    return f"{gap.normalize():,f} {unit}"
+
+
 def _previous_measure(period, current, measure, history, saved, checked):
     if not current or period.form not in ("10-K", "10-Q"):
         return None
@@ -186,6 +212,21 @@ def _previous_measure(period, current, measure, history, saved, checked):
 
 
 def threshold_evidence(issuer, measure, rule, snapshot, inventory, today):
+    return _evaluate(issuer, measure, rule, snapshot, inventory, today)[:2]
+
+
+def _basis(context, measure, period):
+    """Keep reported inputs, definitions and sources independent of when the owner refreshed."""
+    if measure in ("diluted_eps", "net_income"):
+        # _period_row already verified this field independently, even if revenue is disputed.
+        key = period.kind + ":" + period.end
+        facts = context["business_trend"]["reported_earnings"][key]["fields"][measure]
+    else:
+        facts = {name: (period.facts[name].definition, period.facts[name].value) for name in _inputs(measure)}
+    return period.duration, period.currency, period.form, period.accession, period.filed, period.source_url, facts
+
+
+def _evaluate(issuer, measure, rule, snapshot, inventory, today):
     """Only evaluate the specified period using the same verified figures as Financials."""
     condition, level = rule
     label = f"{_MEASURES[measure]} · {condition.lower()} {level} {_unit(measure)}"
@@ -193,15 +234,22 @@ def threshold_evidence(issuer, measure, rule, snapshot, inventory, today):
     rows, checked, reason = _review(issuer, snapshot, "local", today, inventory)
     row = next((p for p in rows if p.kind == kind), None)
     if not row:
-        return (None, label + " · " + reason, None), None
+        return (None, label + " · " + reason, None), None, None
     context = latest_snapshot(snapshot)["context"]
-    history, _ = checked_history(snapshot, checked, today)
+    history, disputes = checked_history(snapshot, checked, today)
     period, current, value = _reading(row, measure, history)
     if (value is None or row.currency != "USD" or
             (measure == "revenue" and period.facts["revenue"].definition[1] == "SalesRevenueGoodsNet")):
-        return (None, label + " · No comparable figure", row.source_url), None
+        note = _dispute_note(row, measure, disputes)
+        return (None, label + " · No comparable figure" + note, row.source_url), None, None
     hit, amount = _threshold_result(measure, rule, value)
     detail = f"{label} · {row.end} reported period · {amount:,f} {_unit(measure)} · Observed {row.observed_at[:10]}"
+    gap = abs(amount - Decimal(level))
+    if gap:
+        side = "below" if amount < Decimal(level) else "above"
+        detail += f" · {_distance(measure, gap)} {side} threshold"
+    else:
+        detail += " · At threshold"
     source = None
     if earlier := _previous_measure(period, current, measure, history, context["filing_inventory"], checked):
         prior, previous = earlier
@@ -211,8 +259,93 @@ def threshold_evidence(issuer, measure, rule, snapshot, inventory, today):
         else:
             comparison = "Only the latest period met" if hit else "Only the prior period met"
         detail += f" · {comparison} today's threshold · {prior.end} · {old:,f} {_unit(measure)}"
+        if hit and was_met:
+            previous_gap = abs(old - Decimal(level))
+            if gap != previous_gap:
+                movement = "widened" if gap > previous_gap else "narrowed"
+                detail += f" · Gap {movement} from {_distance(measure, previous_gap)}"
+            else:
+                detail += " · Gap unchanged"
         source = (prior.end, prior.source_url)
-    return (hit, detail, row.source_url), source
+    digest = None
+    if hit:
+        basis = (issuer.ticker, issuer.sec_cik, measure, rule, _basis(context, measure, period),
+                 _basis(context, measure, earlier[0]) if earlier else None)
+        digest = sha256(_json(basis)).hexdigest()
+    return (hit, detail, row.source_url), source, digest
+
+
+@dataclass(frozen=True)
+class CheckedThreshold:
+    identity: tuple[str, str]
+    accepted: datetime
+    detail: str
+    source: str
+    prior: tuple[str, str] | None
+    snapshot_digest: str
+    inventory_digest: str
+    basis_digest: str
+    checked_at: datetime
+    preference_revision: tuple
+    retained_digests: tuple[str, ...] = ()
+
+
+def review_threshold(issuer, measure, rule, snapshot, inventory, check, coverage, now, revision):
+    reading, prior, digest = _evaluate(issuer, measure, rule, snapshot, inventory, now.date())
+    trigger = _checked_threshold(issuer, rule, reading, prior, snapshot, inventory, check, coverage, now,
+                                 digest, revision)
+    return reading, prior, trigger
+
+
+def _checked_threshold(issuer, rule, reading, prior, snapshot, inventory, check, coverage, now, digest, revision):
+    """Attach a current SEC acceptance time to an already verified hit, independent of the rule's age."""
+    from src.holding_disclosures import original_period_filing
+    from src.holdings_post_earnings import _checked_inventory
+
+    if not digest or not revision or reading[0] is not True or not snapshot:
+        return None
+    checked = _checked_inventory(issuer, inventory, check, coverage, now)
+    if not checked:
+        return None
+    kind = "quarterly" if rule[0].startswith("Quarter") else "annual"
+    anchor = checked["latest"][kind]
+    if (not anchor or anchor["source_url"] != reading[2]
+            or original_period_filing(checked, anchor["period_end"]) != anchor):
+        return None
+    latest = latest_snapshot(snapshot)
+    accepted = _utc_timestamp(anchor["accepted_at"])
+    observed = _utc_timestamp(latest.get("observed_at"))
+    saved = _utc_timestamp(latest.get("saved_at"))
+    if (not accepted or not saved or not observed or not accepted <= observed <= saved <= now
+            or observed > _utc_timestamp(checked["observed_at"])):
+        return None
+    return CheckedThreshold((issuer.ticker, issuer.sec_cik), accepted, reading[1], reading[2], prior,
+                            latest["snapshot_sha256"], checked["packet_digest"], digest,
+                            _utc_timestamp(checked["observed_at"]), revision,
+                            tuple(s["snapshot_sha256"] for s in getattr(snapshot, "retained", ())))
+
+
+def preferences_current(fd, revision):
+    return bool(revision and _file_revision(fd, _FILE, _LIMIT) == revision)
+
+
+def recheck_thresholds(root, issuers, snapshots, inventories, checks, coverage, now):
+    """Rebuild the Daily evidence after navigation without trusting a previous screen's readings."""
+    try:
+        choices, rules, revision = preferences(root)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    current = {}
+    for issuer in issuers:
+        key = issuer.ticker, issuer.sec_cik
+        if key not in rules or coverage.get(key) != "Checked" or key not in snapshots:
+            continue
+        snapshot, inventory = snapshots[key], inventories.get(key)
+        _, _, trigger = review_threshold(issuer, choices[key], rules[key], snapshot, inventory,
+                                         checks.get(key, {}), coverage[key], now, revision)
+        if trigger:
+            current[key] = trigger
+    return current
 
 
 def _threshold_editor(st, root, ids, version, saved, rules, revision):

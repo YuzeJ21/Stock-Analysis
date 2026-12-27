@@ -41,6 +41,42 @@ def test_pair_trends_use_disjoint_returns_and_the_full_basket_even_when_it_rose(
     assert "Pair trends" not in _trend(_review(checks))
 
 
+def test_breadth_divergence_counts_sessions_once_at_previous_weights_without_flat_stocks():
+    # Earlier AAA and BBB lose $20, offset by CCC's $30 gain. In the latest window the moves reverse.
+    paths = {A: [36, 40] + [36] * 10 + [40] * 10, B: [18, 20] + [18] * 10 + [20] * 10,
+             C: [45, 30] + [45] * 10 + [30] * 10, D: [40] * 22}
+    checks = {p.identity: dict(_check(p, list(zip(DAYS, prices, strict=True))), last_split=None)
+              for p, prices in paths.items()}
+    html = _trend(_review(checks))
+    title = '<table aria-label="Sessions when most stock value moved against the portfolio"'
+    assert title in html
+    table = html.split(title)[1].split("</table>")[0]
+    assert table.count('scope="row"') == 2 and DAYS[1] not in table
+    first = table.split(f">{DAYS[2]}</th>")[1].split("</tr>")[0]
+    last = table.split(f">{DAYS[12]}</th>")[1].split("</tr>")[0]
+    assert all(s in first for s in ("AAA, BBB", "66.67%", "−6.67 pp", "CCC", "+10.00 pp", "+3.33%"))
+    assert all(s in last for s in ("AAA, BBB", "58.06%", "+6.45 pp", "CCC", "−9.68 pp", "−3.23%"))
+    assert "DDD" not in table
+    assert "Portfolio up against declines · 1 → 0" in html and "Portfolio down against gains · 0 → 1" in html
+    checks[D.identity]["closes"].pop(3)
+    assert title not in _trend(_review(checks))
+
+
+def test_breadth_needs_strictly_more_than_half_and_an_actual_portfolio_move():
+    from decimal import Decimal
+    from src.holdings_risk import _breadth_trends
+
+    half = {"AAA": Decimal(50), "BBB": Decimal(50)}
+    down = {"AAA": Decimal(48), "BBB": Decimal(51)}
+    offset = {"AAA": Decimal(49), "BBB": Decimal(50)}
+    # First the losing side is exactly half, then the net change is zero.
+    assert not _breadth_trends(DAYS, [half] * 20 + [down, offset])
+    larger = {"AAA": Decimal("50.001"), "BBB": Decimal("49.999")}
+    gain = {"AAA": Decimal(49), "BBB": Decimal(52)}
+    html = _breadth_trends(DAYS, [larger] * 21 + [gain])
+    assert "over 50%" in html and "50.00%" not in html
+
+
 def test_pairs_with_constant_return_and_declines_keep_counts_and_hold_only_correlation():
     paths = {A: [2 ** (21 - i) for i in range(22)], B: [100 - i for i in range(22)]}
     checks = {p.identity: dict(_check(p, list(zip(DAYS, prices, strict=True))), last_split=None)

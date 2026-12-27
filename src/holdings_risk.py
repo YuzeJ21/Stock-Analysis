@@ -12,6 +12,7 @@ import pandas as pd
 from src import holdings_review as view
 from src.holdings_analytics import _pairs, opening_paths
 from src.holdings_concentration import leading_weight, stock_exposure, stock_values, stock_weights
+from src.holdings_scenarios import scenario_rate, scenario_weight
 from src.review_metrics import TRADING_DAYS
 
 
@@ -73,7 +74,132 @@ def _risk_row(label, before, after, unit="%"):
     return label, number(before, unit), number(after, unit), number(delta, " pp", True)
 
 
-def _mix_table(result, opening_window, checks, today, confirmed):
+def _weight_steps(baskets, names):
+    """Measure a fixed set of names against every stock in each complete basket."""
+    with localcontext() as context:
+        context.prec = 128
+        start, middle, end = (stock_exposure(values, names & values.keys())[1] for values in baskets)
+        return (scenario_weight(start), scenario_rate(middle - start, " pp"), scenario_rate(end - middle, " pp"),
+                scenario_weight(end), scenario_rate(end - start, " pp"))
+
+
+def _quantity_change(name, opening, latest):
+    if name not in opening:
+        return "Added"
+    if name not in latest:
+        return "Removed"
+    old, new = opening[name]["shares"], latest[name]["shares"]
+    return "Unchanged" if old == new else "More" if new > old else "Fewer"
+
+
+def _weight_changes(opening, latest, repriced, closing):
+    """Reprice the entire opening basket first. Each step has its own stock-value denominator."""
+    baskets = (_values_at(opening, 0), repriced, closing)
+    rows = [(name, _quantity_change(name, opening, latest), *_weight_steps(baskets, {name}))
+            for name in sorted(opening.keys() | latest.keys())]
+    columns = ("Holding", "Shares", "Start", "Price effect", "Share effect", "End", "Total change")
+    return ('<details><summary>Why did my stock weights change?</summary>'
+            '<small>First apply closing prices to the opening shares. Then switch to the latest share counts '
+            'at those prices. Even a stock with unchanged shares can lose weight when other positions grow. '
+            'The effects add to the change in percentage points before rounding.</small>'
+            '<div class="hp-trend">' + view._table("Stock weight changes over 21 sessions", columns, rows)
+            + '</div></details>')
+
+
+def _mix_volatility(opening, latest, before, after, total):
+    if not before and not after:
+        return ""
+    rows = []
+    for name in sorted(opening.keys() | latest.keys()):
+        # An absent holding has zero contribution only when this basket has measurable variation.
+        left = before.get(name, 0.) if before else None
+        right = after.get(name, 0.) if after else None
+        rows.append((name, _quantity_change(name, opening, latest), *_risk_row(name, left, right, " pp")[1:]))
+    rows.append(("Stocks", "—", *total[1:]))
+    columns = ("Holding", "Shares", "Opening", "Latest", "Change")
+    return ('<details><summary>Which holdings explain the change in daily volatility?</summary>'
+            '<div class="hp-trend">' + view._table("Daily volatility by share mix", columns, rows) + '</div>'
+            '<small>Each column uses the same 21 sessions. Contributions sum to daily volatility before rounding. '
+            'A negative contribution offsets some variation. Changing other holdings can change a stock’s contribution '
+            'even if its shares stayed fixed. A dash means the basket had no measurable variation or the change '
+            'could not be calculated.</small></details>')
+
+
+def _trend_cells(row):
+    return f"{row[1]} → {row[2]}", row[3]
+
+
+def _opposing_trends(opening, latest):
+    return [row[0] for row, old, new in zip(opening.rows, opening.changes, latest.changes, strict=True)
+            if old is not None and new is not None and round(old, 2) * round(new, 2) < 0]
+
+
+def _trend_drivers(opening, latest, groups, *, linked=False):
+    """Use each mix's own losses and covariance. Only absent stocks have zero contribution by default."""
+    directions = _opposing_trends(opening, latest)
+    if not directions:
+        return ""
+    fields = ("Selected links" if linked else "Holding", "Opening shares · Earlier → Latest", "Change",
+              "Latest shares · Earlier → Latest", "Change")
+    tables = []
+    for metric in ("Daily volatility", "Max drawdown", "Average return on down sessions"):
+        if metric not in directions:
+            continue
+        rows = []
+        parts = []
+        totals = []
+        dates = []
+        for trend in (opening, latest):
+            totals.extend(_trend_cells(next(row for row in trend.rows if row[0] == metric)))
+            if metric == "Daily volatility":
+                parts.append(trend.volatility_parts)
+            elif metric == "Max drawdown":
+                parts.append(tuple(loss["contributions"] if loss else {} for loss in trend.drawdowns))
+                dates.extend((" → ".join(" to ".join(loss["dates"]) if loss else "—" for loss in trend.drawdowns), "—"))
+            else:
+                parts.append(trend.down_day_parts)
+        if dates:
+            rows.append(("Peak to trough", *dates))
+        for label, names in groups.items():
+            cells = []
+            for pair in parts:
+                if metric == "Daily volatility":
+                    values = (fsum(p.get(name, 0) for name in names) if p else None for p in pair)
+                    row = _risk_row(label, *values, " pp")
+                else:
+                    values = (sum((p.get(name, 0) for name in names), Decimal(0)) if p else None for p in pair)
+                    row = _loss_change(label, *values, " pp")
+                cells.extend(_trend_cells(row))
+            rows.append((label, *cells))
+        rows.append(("Stocks", *totals))
+        title = f"{metric} trend by " + ("business link" if linked else "holding")
+        tables.append(f"<h5>{metric}</h5>" + view._table(title, fields, rows))
+    if not tables:
+        return ""
+    return ('<div class="hp-trend">' + "".join(tables) + '</div>'
+            '<small>Contributions add to each stock portfolio’s result before rounding. Each mix uses its own '
+            'peak, trough and down days. An absent stock contributes zero. A dash means there was no drawdown '
+            'or measurable volatility for that breakdown.</small>')
+
+
+def _mix_trends(dates, opening, latest, paths):
+    """Compare the same ten-return windows twice, without splicing position sheets."""
+    rows = [(left[0], *_trend_cells(left), *_trend_cells(right))
+            for left, right in zip(opening.rows, latest.rows, strict=True)]
+    reversed_trends = _opposing_trends(opening, latest)
+    detail = _trend_drivers(opening, latest, {name: (name,) for name in sorted(paths)})
+    title = "Risk trends at opening and latest shares"
+    fields = ("Measure", "Opening shares · Earlier → Latest", "Change", "Latest shares · Earlier → Latest", "Change")
+    label = "Opposite trends · " + ", ".join(reversed_trends) if reversed_trends else "Did the share mix change the trend?"
+    return (f"<details><summary>{label}</summary>"
+            f"<small>Earlier 10 · {dates[-21]} to {dates[-11]} / Latest 10 · {dates[-11]} to {dates[-1]}</small>"
+            '<div class="hp-trend">' + view._table(title, fields, rows) + '</div>'
+            '<small>Each mix holds quantities fixed across both windows. A positive drawdown change means '
+            'the decline was smaller. A dash means there were no losses to average in a window. '
+            'These comparisons cannot establish when shares changed.</small>' + detail + '</details>')
+
+
+def _mix_table(result, opening_window, checks, today, confirmed, latest_trend, drawdown_limit=None):
     if not opening_window or not opening_window["changes"]:
         return ""
     opening = opening_window["opening"]
@@ -85,11 +211,12 @@ def _mix_table(result, opening_window, checks, today, confirmed):
     horizon = result["horizons"]["21"]
 
     def measures(holdings):
-        _, _, loss, volatility, _ = _daily_risk(_values({"holding_paths": holdings}))
-        return volatility, loss.min() * 100, loss.iloc[-1] * 100
+        _, _, loss, volatility, parts = _daily_risk(_values({"holding_paths": holdings}))
+        return (volatility, loss.min() * 100, loss.iloc[-1] * 100), parts
 
     latest = horizon["holding_paths"]
-    before, after = measures(paths), measures(latest)
+    before, opening_parts = measures(paths)
+    after, latest_parts = measures(latest)
     labels = ("Daily volatility", "Max drawdown", "Current drawdown")
     rows = [_risk_row(label, before[i], after[i]) for i, label in enumerate(labels)]
     opening_values = _values_at(paths, -1)
@@ -111,13 +238,212 @@ def _mix_table(result, opening_window, checks, today, confirmed):
     html += (f'<small>{history}{estimate}Same 21 sessions · {horizon["start"]} to {horizon["end"]}. '
              f'Shares dated {opening.as_of} and {result["positions_as_of"]}.</small>')
     html += '<div class="hp-trend">' + view._table(title, columns, rows) + "</div>"
-    return html + ("<small>Each set of shares is held fixed across the same closes and uses its own high. Change is latest minus "
-                   "opening in percentage points. This comparison excludes trades and cash flows.</small>")
+    html += ("<small>Each set of shares is held fixed across the same closes and uses its own high. Change is latest minus "
+             "opening in percentage points. This comparison excludes trades and cash flows.</small>")
+    html += _mix_volatility(paths, latest, opening_parts, latest_parts, rows[0])
+    dates = horizon["dates"]
+    baskets = [_stock_path({"dates": dates, "holding_paths": mix}) for mix in (paths, latest)]
+    opening_trend = _trend_measures(dates, _values({"holding_paths": paths}), list(baskets[0].values()))
+    html += _mix_trends(dates, opening_trend, latest_trend, paths.keys() | latest.keys())
+    html += _mix_reversals(dates, baskets)
+    if result["historical"] or not (confirmed and opening.confirmed):
+        drawdown_limit = None
+    html += _mix_drawdowns(dates, baskets, drawdown_limit=drawdown_limit)
+    return html + _weight_changes(paths, latest, opening_values, latest_values)
 
 
 def _values_at(paths, index):
     return stock_values(dict(ticker=name, shares=p["shares"], close=p["closes"][index])
                         for name, p in paths.items())
+
+
+def aligned_stock_history(profile, checks, now, as_of):
+    """Two complete ten-session windows ending on the reviewed closing date."""
+    from src.holdings_analytics import _window, checked_session_prices
+
+    paths = {}
+    for position in profile.positions:
+        prices, _ = checked_session_prices(position, checks.get(position.identity), profile.as_of, now)
+        window = _window(prices, 20)
+        if window is None or window.index[-1] != as_of or position.ticker in paths:
+            return (), ()
+        paths[position.ticker] = dict(shares=position.shares, closes=tuple(window))
+    if not paths:
+        return (), ()
+    return tuple(window.index), [_values_at(paths, i) for i in range(21)]
+
+
+def _scenario_history(history, checks, today, result):
+    """Price the same confirmed share history for both weights and hypothetical returns."""
+    from src.holdings_value_change import confirmed_opening
+
+    window = result["horizons"]["21"]
+    if window["reason"] or not (opening := confirmed_opening(history, result, "21")):
+        return None, None, "Comparison needs confirmed positions at both ends and 22 matching closes."
+    paths, reason = opening_paths(opening, result, "21", checks, today=today)
+    if reason:
+        return None, None, reason
+    return (_values_at(paths, 0), _values_at(paths, -1), stock_values(result["positions"])), paths, None
+
+
+def scenario_baskets(history, checks, today, result):
+    baskets, _, reason = _scenario_history(history, checks, today, result)
+    return baskets, reason
+
+
+def render_linked_weights(st, history, groups, checks, now, result, *, memberships, drawdown_limit=None):
+    """Apply today's reviewed group membership to two confirmed sheets at matching closes."""
+    baskets, paths, reason = _scenario_history(history, checks, now.date(), result)
+    if reason:
+        st.caption("Linked weight change unavailable. " + reason)
+        return
+    window = result["horizons"]["21"]
+    rows = [(label, ", ".join(names), *_weight_steps(baskets, set(names))) for label, names in groups if names]
+    columns = ("Selected assumptions", "Holdings", "Start", "Price effect", "Share effect", "End", "Total change")
+    st.html(view._wrap(
+        '<details><summary>Why did the weight of linked holdings change?</summary>'
+        f'<small>{window["start"]} to {window["end"]} · Apply today’s links to both dates. '
+        'First reprice opening shares, then use the latest quantities. Each weight includes all stocks '
+        'on its date. These links may have been recorded later.</small>'
+        '<div class="hp-trend">' + view._table("Linked stock weights over 21 sessions", columns, rows)
+        + '</div></details>'))
+    if baskets[1] != baskets[2]:
+        dates = window["dates"]
+        mixes = [_stock_path({"dates": dates, "holding_paths": paths}), _stock_path(window)]
+        _linked_reversals(st, window, paths, memberships, mixes, drawdown_limit=drawdown_limit)
+        numbers = sorted(set().union(*memberships.values()))
+        links = [(f"#{n}", {k[0] for k, ids in memberships.items() if n in ids}) for n in numbers]
+        links.extend((label, set(names)) for label, names in groups if names)
+        if contrasts := _linked_concentration(dates, mixes, links):
+            with st.expander("Did lower stock concentration increase exposure to a shared assumption?"):
+                fields = ("Assumption", "Lower weight", "Closes", "First largest gap", "Opening → latest shares",
+                          "Opening linked up to", "Latest linked", "Minimum increase")
+                title = "Concentration and business links at opening and latest shares"
+                st.html(view._wrap(view._table(title, fields, contrasts)))
+                st.caption("Compare the two fixed share counts at each close. A date qualifies when the largest "
+                           "stock or top two weigh less and the reviewed group weighs more at two decimals. "
+                           "The opening limit counts every former holding as linked, even when its role is unknown. "
+                           "Each row shows the first date with the largest gap above that limit. Rows can overlap.")
+    return baskets
+
+
+def _linked_concentration(dates, mixes, groups):
+    """Only report an increase that survives treating all departed holdings as members of the group."""
+    opening, latest = mixes
+    falls = {"Largest": [], "Top two": []}
+    for day in dates:
+        before, after = opening[day], latest[day]
+        for label, size in (("Largest", 1), ("Top two", 2)):
+            if min(len(before), len(after)) < size:
+                continue
+            first = leading_weight(before, size)[1]
+            last = leading_weight(after, size)[1]
+            if last < first:
+                falls[label].append((day, f"{first:.2f}% → {last:.2f}%"))
+    rows = []
+    with localcontext() as ctx:
+        ctx.prec = 128
+        for group, names in groups:
+            for label, candidates in falls.items():
+                matches = []
+                for day, concentration in candidates:
+                    before, after = opening[day], latest[day]
+                    former = before.keys() - after.keys()
+                    _, upper = stock_exposure(before, (names & before.keys()) | former)
+                    _, current = stock_exposure(after, names & after.keys())
+                    if round(current, 2) > round(upper, 2):
+                        matches.append((current - upper, day, concentration, upper, current))
+                if matches:
+                    gap, day, change, upper, current = max(matches, key=lambda match: match[0])
+                    rows.append((group, label, f"{len(matches)} of {len(dates)}", day, change, scenario_weight(upper),
+                                 scenario_weight(current), scenario_rate(gap, " pp")))
+    return rows
+
+
+def _linked_recovery(st, dates, history, groups):
+    """Follow the worst drawdown up to first recovery, keeping the peak denominator for both legs."""
+    _, loss = _worst_losses(dates, history)
+    if not loss:
+        return "No peak-to-trough decline over 20 sessions."
+    if loss["dates"][1] == dates[-1]:
+        return "The largest decline ended at the latest close. No later close is available to measure recovery."
+    peak, trough = loss["dates"]
+    with localcontext() as ctx:
+        ctx.prec = 128
+        totals = [sum(day.values()) for day in history]
+        start, low = dates.index(peak), dates.index(trough)
+        high = totals[start]
+        regained = next((i for i in range(low + 1, len(dates)) if totals[i] >= high), None)
+        end = regained if regained is not None else len(dates) - 1
+
+        def row(label, a, b, c, unit=" pp"):
+            return (label, _signed_change(100 * (b - a) / high, unit),
+                    _signed_change(100 * (c - b) / high, " pp"), _signed_change(100 * (c - a) / high, unit))
+
+        rows, behind = [], []
+        for label, keys in groups.items():
+            first, bottom, last = (sum(history[i][k[0]] for k in keys) for i in (start, low, end))
+            rows.append(row(label, first, bottom, last))
+            if last < first:
+                behind.append(label)
+        rows.append(row("Stocks", totals[start], totals[low], totals[end], "%"))
+    st.markdown("**Which business links contributed to the recovery?**")
+    status = f"First regained {dates[end]}" if regained is not None else f"Still below on {dates[end]}"
+    detail = " · Groups still below their starting value at that close · " + " / ".join(behind) if behind else ""
+    st.caption(f"Worst decline over 20 sessions · Peak {peak} · Trough {trough} · {status}{detail}")
+    columns = ("Selected links", "Peak to trough", "Since trough", "Net since peak")
+    st.html(view._wrap(view._table("Business links from decline through recovery", columns, rows)))
+    st.caption("Contributions use the portfolio value at the peak. The comparison ends at the first close "
+               "back at or above that value, or the latest close if still below. Each stock counts once "
+               "under today’s links and share counts. The links cannot establish what caused the move.")
+    return ""
+
+
+def render_overlap_losses(st, profile, memberships, checks, now, as_of):
+    """Partition current positions before taking daily changes so no stock appears twice."""
+    groups = {}
+    for position in profile.positions:
+        count = len(memberships.get(position.identity, ()))
+        label = "Multiple assumptions" if count > 1 else "One assumption" if count else "Unlinked"
+        groups.setdefault(label, []).append(position.ticker)
+    partitions = assumption_groups((p.identity for p in profile.positions), memberships)
+    if len(partitions) < 2:
+        return
+    overlap = "Multiple assumptions" in groups and len(groups) > 1
+    title = ("Did overlapping holdings add to losses or offset them?" if overlap
+             else "Which business links contributed to the decline and recovery?")
+    with st.expander(title):
+        dates, history = aligned_stock_history(profile, checks, now, as_of)
+        if not dates:
+            st.caption("This comparison needs 21 consecutive matching closes for every holding, including unlinked stocks.")
+            return
+        message = _linked_recovery(st, dates, history, partitions)
+        if not overlap:
+            if message:
+                st.caption(message)
+            return
+        with localcontext() as ctx:
+            ctx.prec = 128
+            values = [{f"{label} · {', '.join(names)}": sum(day[name] for name in names)
+                       for label, names in groups.items()} for day in history]
+        summary, detail, _, _ = _loss_rows(values)
+        rows = [summary[0], *detail] if detail else summary
+        columns = ("Group", "Earlier 10", "Latest 10", "Change")
+        st.html(view._wrap(view._table("Assumption overlap on portfolio down days", columns, rows)))
+        st.caption(f"Earlier {dates[0]} to {dates[10]} · Latest {dates[10]} to {dates[-1]}. "
+                   "Each group shows its average contribution in percentage points on days the whole stock "
+                   "portfolio fell, using current shares and the previous close. Gains offset losses. "
+                   "A dash means no qualifying comparison. Price changes alone cannot establish a common cause.")
+        _, earlier = _worst_losses(dates[:11], values[:11])
+        _, recent = _worst_losses(dates[10:], values[10:])
+        if drawdowns := _drawdown_rows(earlier, recent):
+            st.markdown("**Which holdings drove the largest drawdown in each window?**")
+            st.html(view._wrap(view._table("Assumption overlap during portfolio drawdowns", columns, drawdowns)))
+            st.caption("Each group uses the portfolio’s peak and trough dates. Its change in value is shown in "
+                       "percentage points of the full stock value at the peak. A positive contribution offset "
+                       "part of the loss. The comparison applies today’s shares and business links to both windows.")
+        else:
+            st.caption("No peak-to-trough decline in either ten-session window.")
 
 
 def _stock_path(window):
@@ -158,6 +484,179 @@ def _loss_change(label, before, after, unit):
 
     change = after - before if before is not None and after is not None else None
     return label, render(before, unit), render(after, unit), render(change, " pp")
+
+
+def _opposite_sessions(dates, baskets):
+    """Return each mix's prior value and dollar moves only for strict gain/loss switches."""
+    sessions = {}
+    with localcontext() as ctx:
+        ctx.prec = 128
+        for start, end in pairwise(dates):
+            bases = [sum(b[start].values()) for b in baskets]
+            moves = [{name: b[end][name] - old for name, old in b[start].items()} for b in baskets]
+            left, right = (sum(m.values()) for m in moves)
+            if left * right < 0:
+                sessions[end] = bases, moves
+    return sessions
+
+
+def _mix_reversals(dates, baskets):
+    """Compare identical sessions. Rank contributions before dividing by the common denominator."""
+    rows, gain_to_loss = [], 0
+    with localcontext() as ctx:
+        ctx.prec = 128
+        for end, (bases, moves) in _opposite_sessions(dates, baskets).items():
+            left, right = (sum(m.values()) for m in moves)
+            gain_to_loss += left > 0
+            delta = {name: moves[1].get(name, 0) * bases[0] - moves[0].get(name, 0) * bases[1]
+                     for name in moves[0].keys() | moves[1].keys()}
+            largest = (max if right > 0 else min)(delta.values())
+            names = sorted(name for name, change in delta.items() if change == largest)
+            lead = largest * len(names)
+            rest = sum(delta.values()) - lead
+            denominator = bases[0] * bases[1]
+            returns = _loss_change(end, left * 100 / bases[0], right * 100 / bases[1], "%")
+            rows.append((*returns, ", ".join(names), _signed_change(lead * 100 / denominator, " pp"),
+                         _signed_change(rest * 100 / denominator, " pp")))
+    if not rows:
+        return ""
+    columns = ("Session", "Opening mix", "Latest mix", "Difference", "Largest contributors", "Their effect", "Rest")
+    title = "Opposite daily returns at opening and latest shares"
+    return ('<details><summary>Which days switched between gains and losses?</summary>'
+            f'<small>Gain to loss · {gain_to_loss}. Loss to gain · {len(rows) - gain_to_loss}. '
+            'Each mix holds its shares fixed for all 21 sessions. Flat returns are excluded.</small>'
+            '<div class="hp-trend">' + view._table(title, columns, list(reversed(rows))) + '</div>'
+            '<small>Compare each holding’s contribution using the prior closing value of its own mix. '
+            'The largest changes in the direction of the switch appear together when tied. Their combined '
+            'effect plus the rest equals the return difference before rounding. This does not measure actual '
+            'trading results.</small></details>')
+
+
+@dataclass(frozen=True)
+class _BelowHigh:
+    declines: tuple[Decimal, ...]
+    longest: int
+    peak: str
+    regained: str
+    active: int
+
+    def row(self, label):
+        depth = max(self.declines)
+        return (label, scenario_rate(-depth) if depth else "No decline", sum(d > 0 for d in self.declines),
+                self.longest, self.peak, self.regained, self.active)
+
+
+def _below_high(dates, values):
+    """Keep the first longest stretch and restart at every tied or higher close."""
+    with localcontext() as ctx:
+        ctx.prec = 128
+        high = sum(values[0].values())
+        active = longest = start = 0
+        declines = []
+        for index, row in enumerate(values):
+            total = sum(row.values())
+            if total >= high:
+                high = total
+                active = 0
+            else:
+                active += 1
+                if active > longest:
+                    longest, start = active, index - active
+            declines.append(100 * (high - total) / high)
+    after = start + longest + 1
+    regained = dates[after] if after < len(dates) else "Still below"
+    return _BelowHigh(tuple(declines), longest, dates[start] if longest else "—", regained if longest else "—", active)
+
+
+def drawdown_timing(dates, baskets, labels, *, drawdown_limit=None):
+    """Compare two fixed baskets on the same checked closes without inferring recovery from the worst dip."""
+    histories = [_below_high(dates, values) for values in baskets]
+    if not any(h.longest for h in histories):
+        return "", {}
+    rows = [h.row(name) for h, name in zip(histories, labels, strict=True)]
+    columns = ("Basket", "Max drawdown", "Closes below", "Longest stretch", "Prior high", "Regained", "Still below now")
+    title = "Closes below each basket’s running high"
+    crossings = {}
+    note = ""
+    rule = ""
+    if drawdown_limit is not None:
+        limit = Decimal(drawdown_limit)
+        columns += (f"First decline above {limit:.2f}%",)
+        for index, history in enumerate(histories):
+            first = next((i for i, loss in enumerate(history.declines) if Decimal(f"{loss:.2f}") > limit), None)
+            rows[index] += (dates[first] if first is not None else "Never",)
+            if first is not None:
+                # The last tie before this crossing can differ from the peak of the worst or longest decline.
+                peak = max(i for i in range(first) if not history.declines[i])
+                interval = peak, first
+                crossings[interval] = "Both" if interval in crossings else labels[index]
+        rule = ("<small>The final column shows the first decline from a running high strictly above today’s "
+                "21-session limit at two decimals. This replay creates no alerts.</small>")
+    if rows[0][1] != rows[1][1]:
+        shallow, deep = sorted(range(2), key=lambda i: max(histories[i].declines))
+        if histories[shallow].longest > histories[deep].longest:
+            note = f"{view._e(labels[shallow])} had a smaller maximum decline but a longer stretch below its high. "
+    return ('<details><summary>How long did each basket stay below its high?</summary>'
+            f'<small>{note}Count closes strictly below each basket’s highest close so far in these 21 sessions. '
+            'A tie ends a stretch. Prior high and Regained describe the first longest stretch. Still below now '
+            'counts consecutive closes below the high through the latest date.</small>'
+            '<div class="hp-trend">' + view._table(title, columns, rows) + '</div>' + rule + '</details>'), crossings
+
+
+def _mix_drawdowns(dates, baskets, *, drawdown_limit=None, groups=None):
+    """Select dates separately, then price both complete baskets over each distinct interval."""
+    intervals = {}
+    paths = [[basket[day] for day in dates] for basket in baskets]
+    for label, path in zip(("Opening mix drawdown", "Latest mix drawdown"), paths, strict=True):
+        _, loss = _worst_losses(dates, path)
+        if loss:
+            pair = loss["dates"]
+            intervals[pair] = "Both mixes" if pair in intervals else label
+    if not intervals:
+        return ""
+    duration, crossings = drawdown_timing(dates, paths, ("Opening shares", "Latest shares"),
+                                          drawdown_limit=drawdown_limit)
+    for (start, end), name in crossings.items():
+        pair = dates[start], dates[end]
+        label = f"{name} · First limit crossing"
+        intervals[pair] = f"{intervals[pair]} / {label}" if pair in intervals else label
+    tables = []
+    columns = ("Selected links" if groups else "Holding", "Opening shares", "Latest shares", "Difference")
+    with localcontext() as ctx:
+        ctx.prec = 128
+        for (peak, trough), label in intervals.items():
+            parts, totals = [], []
+            for basket in baskets:
+                start, end = basket[peak], basket[trough]
+                base = sum(start.values())
+                moves = {name: end[name] - value for name, value in start.items()}
+                if groups:
+                    moves = {group: sum(moves.get(name, 0) for name in names) for group, names in groups.items()}
+                parts.append({name: move * 100 / base for name, move in moves.items()})
+                totals.append((sum(end.values()) - base) * 100 / base)
+            rows = [_loss_change(name, parts[0].get(name, 0), parts[1].get(name, 0), " pp")
+                    for name in sorted(parts[0].keys() | parts[1].keys())]
+            rows.append(_loss_change("Stocks", *totals, "%"))
+            title = f"{label} · {peak} to {trough}"
+            if groups:
+                title = "Business links · " + title
+            tables.append(f"<h5>{view._e(title)}</h5>" + view._table(title, columns, rows))
+    timing = (" Each first limit crossing also uses its own preceding high. Matching intervals appear once."
+              if crossings else "")
+    summary = "How did both mixes perform on the same drawdown dates?"
+    if groups:
+        duration = ""
+        summary = "Which business links contributed to each drawdown?"
+        timing += (" Each stock counts once under today’s reviewed links. Former holdings stay separate. "
+                   "These links may have been recorded later and cannot establish a cause.")
+        if drawdown_limit is not None:
+            timing += (f" Crossings use declines strictly above today’s {Decimal(drawdown_limit):.2f}% limit "
+                       "at two decimals.")
+    return (duration + f'<details><summary>{summary}</summary>'
+            f'<small>Each mix sets the dates of its largest decline.{timing} The other mix can gain over those dates. '
+            'Holding contributions use each mix’s total stock value at the start of that interval. '
+            'Difference is latest minus opening. Intervals can overlap, so read each separately.</small>'
+            '<div class="hp-trend">' + "".join(tables) + '</div></details>')
 
 
 def _drawdown_rows(earlier, recent):
@@ -203,7 +702,8 @@ def _loss_rows(values):
             names = sorted(after or before, key=(after or before).get)
             detail = [_loss_change(name, before.get(name), after.get(name), " pp") for name in names]
             detail.append(_loss_change("Stocks", earlier, recent, "%"))
-        return summary, detail
+        change = recent - earlier if first and last else None
+        return summary, detail, (last - first, change), (before, after)
 
 
 def _pair_window(paths, values, interval):
@@ -225,6 +725,45 @@ def _pair_window(paths, values, interval):
             contribution = basket = "—"
         result[names] = correlation, len(joint), contribution, basket
     return result
+
+
+def _breadth_trends(dates, values):
+    """Count a session once even if several overlapping pairs moved against the portfolio."""
+    rows = []
+    up, down = [0, 0], [0, 0]
+    with localcontext() as ctx:
+        ctx.prec = 128
+        sessions = zip(dates[-20:], pairwise(values[-21:]), strict=True)
+        for index, (day, (before, after)) in enumerate(sessions):
+            total = sum(before.values())
+            moves = {name: after[name] - value for name, value in before.items()}
+            net = sum(moves.values())
+            if not net:
+                continue
+            opposite = [name for name, move in moves.items() if move and (move > 0) != (net > 0)]
+            amount = sum(before[name] for name in opposite)
+            if amount * 2 <= total:
+                continue
+            drivers = [name for name, move in moves.items() if move and name not in opposite]
+            offset = sum(moves[name] for name in opposite)
+            weight = scenario_weight(100 * amount / total)
+            counts = up if net > 0 else down
+            counts[index // 10] += 1
+            rows.append((day, ", ".join(opposite), "over 50%" if weight == "50.00%" else weight,
+                         _signed_change(100 * offset / total, " pp"), ", ".join(drivers),
+                         _signed_change(100 * (net - offset) / total, " pp"), _signed_change(100 * net / total, "%")))
+    if not rows:
+        return ""
+    columns = ("Session", "Against the portfolio", "Prior weight", "Contribution", "With the portfolio",
+               "Contribution", "Portfolio return")
+    title = "Sessions when most stock value moved against the portfolio"
+    return ('<details><summary>When did a smaller group drive the portfolio?</summary>'
+            f'<small>Earlier 10 → latest 10. Portfolio up against declines · {up[0]} → {up[1]}. '
+            f'Portfolio down against gains · {down[0]} → {down[1]}.</small>'
+            '<div class="hp-trend">' + view._table(title, columns, list(reversed(rows))) + '</div>'
+            '<small>Stocks worth more than half of the previous close’s portfolio moved against the total return. '
+            'Both groups contribute percentage points of the whole portfolio. Flat stocks stay in the denominator. '
+            'Each session counts once.</small></details>')
 
 
 def _pair_trends(paths, values):
@@ -249,21 +788,38 @@ def _pair_trends(paths, values):
             'Short windows cannot establish a common cause.</small></details>')
 
 
+@dataclass(frozen=True)
+class _RiskTrend:
+    rows: list
+    changes: tuple
+    volatility_parts: tuple
+    drawdowns: tuple
+    loss_parts: list
+    down_day_parts: tuple
+
+
+def _trend_measures(dates, frame, values):
+    # Share just the close that ends the first window and starts the next.
+    _, _, _, first_vol, first_parts = _daily_risk(frame.iloc[-21:-10])
+    _, _, _, last_vol, last_parts = _daily_risk(frame.iloc[-11:])
+    _, earlier = _worst_losses(dates[-21:-10], values[-21:-10])
+    _, recent = _worst_losses(dates[-11:], values[-11:])
+    before, after = (loss["pct"] if loss else 0 for loss in (earlier, recent))
+    losses, contributions, changes, down_day_parts = _loss_rows(values)
+    rows = [_risk_row("Daily volatility", first_vol, last_vol),
+            _loss_change("Max drawdown", before, after, "%"), *losses]
+    return _RiskTrend(rows, (last_vol - first_vol, after - before, *changes), (first_parts, last_parts),
+                      (earlier, recent), contributions, down_day_parts)
+
+
 def _trend_table(window):
     """Only called after the 21-session paths reconcile with the displayed positions and totals."""
     dates = window["dates"]
     frame = _values(window)
-    # Share just the close that ends the first window and starts the next.
-    _, _, _, first_vol, first_parts = _daily_risk(frame.iloc[-21:-10])
-    _, _, _, last_vol, last_parts = _daily_risk(frame.iloc[-11:])
     values = list(_stock_path(window).values())
-    _, earlier = _worst_losses(dates[-21:-10], values[-21:-10])
-    _, recent = _worst_losses(dates[-11:], values[-11:])
-
-    rows = [_risk_row("Daily volatility", first_vol, last_vol),
-            _loss_change("Max drawdown", earlier["pct"] if earlier else 0, recent["pct"] if recent else 0, "%")]
-    losses, contributions = _loss_rows(values)
-    rows.extend(losses)
+    trend = _trend_measures(dates, frame, values)
+    first_parts, last_parts = trend.volatility_parts
+    rows = list(trend.rows)
     show_parts = len(frame.columns) > 1 and bool(first_parts or last_parts)
     if show_parts:
         rows.extend(_risk_row(f"{symbol} contribution", first_parts.get(symbol), last_parts.get(symbol), " pp")
@@ -282,22 +838,23 @@ def _trend_table(window):
         if not first_parts or not last_parts:
             html += " A dash in a contribution row means one period had no measurable variation."
         html += "</small>"
+    html += _breadth_trends(dates, values)
     html += _pair_trends(window["holding_paths"], values)
-    if declines := _drawdown_rows(earlier, recent):
+    if declines := _drawdown_rows(*trend.drawdowns):
         html += '<details><summary>Which holdings drove each drawdown?</summary>'
         html += view._table("Contributions to each drawdown",
                             ("Holding", "Earlier 10", "Latest 10", "Change"), declines)
         html += ("<small>Each stock’s change from the portfolio peak to the trough is divided by the "
                  "combined stock value at that peak. Gains offset losses. A change requires a decline "
                  "in both periods.</small></details>")
-    if contributions:
+    if contributions := trend.loss_parts:
         html += '<details><summary>Which holdings drove the average loss?</summary>'
         html += view._table("Contributions on portfolio down days",
                             ("Holding", "Earlier 10", "Latest 10", "Change"), contributions)
         html += ("<small>Each holding’s daily change is divided by the previous close’s total stock value. "
                  "Averages use only days when the portfolio fell. Positive contributions offset losses. "
                  "Each column sums to the average stock return before rounding.</small></details>")
-    return html
+    return html, trend
 
 
 @dataclass(frozen=True)
@@ -442,6 +999,11 @@ class DownSession:
     stocks: float
     contributions: dict[str, float]
 
+    @property
+    def gap(self):
+        difference = self.stocks - self.fund
+        return 0. if abs(difference) < 8 * float_info.epsilon * 100 else difference
+
 
 def _down_sessions(window, symbol):
     """Use the exact benchmark interval matched in Performance and the verified fixed shares."""
@@ -466,6 +1028,154 @@ def _down_sessions(window, symbol):
     return tuple(sessions)
 
 
+def _benchmark_periods(window, days):
+    """Match the two stock-risk windows by return end date, before filtering on fund declines."""
+    dates = window["dates"]
+    return [[d for d in days if d.day in ends] for ends in (dates[-20:-10], dates[-10:])]
+
+
+def _benchmark_trend(window, days, *, groups=None):
+    dates = window["dates"]
+    periods = _benchmark_periods(window, days)
+    rows = [
+        ("Closing dates", f"{dates[-21]} to {dates[-11]}", f"{dates[-11]} to {dates[-1]}", "—"),
+        ("Fund fell", *(f"{len(p)} of 10" for p in periods), "—"),
+        ("Stocks also fell", *(f"{sum(d.stocks < 0 for d in p)} of {len(p)}" if p else "—" for p in periods), "—"),
+    ]
+
+    def add_average(name, measure, unit):
+        means = [fmean(measure(d) for d in p) if p else None for p in periods]
+        rows.append(_loss_change(name, *means, unit))
+
+    add_average("Avg fund", lambda d: d.fund, "%")
+    add_average("Avg stocks", lambda d: d.stocks, "%")
+    add_average("Avg gap", lambda d: d.gap, " pp")
+    if groups is None:
+        groups = {f"{ticker} contribution": (ticker,) for ticker in window["holding_paths"]}
+    for label, names in groups.items():
+        add_average(label, lambda d, tickers=names: fsum(d.contributions[t] for t in tickers), " pp")
+    return rows
+
+
+def _gap_contributions(window, day):
+    """Subtract the return the same opening dollars would have earned in the fund."""
+    opening = window["dates"].index(day.day) - 1
+    values = {t: p["closes"][opening] * p["shares"] for t, p in window["holding_paths"].items()}
+    total = fsum(values.values())
+    parts = {}
+    for name, value in values.items():
+        part = day.contributions[name] - day.fund * (value / total)
+        parts[name] = 0. if abs(part) < 8 * float_info.epsilon * 100 else part
+    return parts
+
+
+def _render_gap_review(st, window, days, symbol, *, groups=None):
+    periods = _benchmark_periods(window, days)
+    if not any(periods):
+        return
+    if groups is None:
+        groups = {ticker: (ticker,) for ticker in window["holding_paths"]}
+    totals, detail = [], []
+    for label, period in zip(("Earlier", "Latest"), periods, strict=True):
+        observations = []
+        for d in period:
+            parts = _gap_contributions(window, d)
+            values = (d.gap, *(fsum(parts[t] for t in names) for names in groups.values()))
+            observations.append(values)
+            detail.append((f"{label} · {d.day}", *(_signed_change(v, " pp") for v in values)))
+        totals.append([fmean(series) for series in zip(*observations)] if period else [None] * (1 + len(groups)))
+    names = (f"Stocks − {symbol}", *groups)
+    rows = [_loss_change(name, before, after, " pp") for name, before, after in zip(names, *totals, strict=True)]
+    headers = ("Average gap", "Earlier 10", "Latest 10", "Change")
+    body = view._table(f"Contributions to the gap vs {symbol}", headers, rows)
+    body += view._table(f"Daily gaps vs {symbol}", ("Session", *names), detail)
+    st.html(view._wrap(
+        f"<details><summary>What explains the gap to {symbol} on down days?</summary>"
+        "<small>Each stock’s return minus the fund return is weighted by its share of the portfolio at the "
+        "previous close. A stock can fall and still contribute positively if the fund fell more. "
+        "Contributions add to the gap before rounding. Each average uses only fund declines in that period.</small>"
+        + body + "</details>"))
+
+
+def assumption_groups(identities, memberships):
+    """Keep the issuer key until display and count each held stock under exactly one set of links."""
+    buckets = {}
+    for key in identities:
+        numbers = memberships.get(key, ())
+        label = " + ".join(f"#{n}" for n in sorted(numbers)) or "Unlinked"
+        buckets.setdefault(label, []).append(key)
+    return {f"{label} · {', '.join(k[0] for k in keys)}": keys for label, keys in buckets.items()}
+
+
+def _linked_reversals(st, window, opening, memberships, baskets, *, drawdown_limit=None):
+    """Apply only the reviewed current links. Keep departed holdings in their own group."""
+    dates = window["dates"]
+    latest = window["holding_paths"]
+    identities = [(name, path["sec_cik"]) for name, path in latest.items()]
+    groups = {label: [k[0] for k in keys] for label, keys in assumption_groups(identities, memberships).items()}
+    former = sorted(opening.keys() - latest.keys())
+    if former:
+        groups["Former holdings · " + ", ".join(former)] = former
+    if losses := _mix_drawdowns(dates, baskets, drawdown_limit=drawdown_limit, groups=groups):
+        st.html(view._wrap(losses))
+    trends = [_trend_measures(dates, _values({"holding_paths": paths}), list(basket.values()))
+              for paths, basket in zip((opening, latest), baskets, strict=True)]
+    if detail := _trend_drivers(*trends, groups, linked=True):
+        st.html(view._wrap(
+            '<details><summary>Which business links contributed to opposite risk trends?</summary>'
+            f'<small>Earlier 10 · {dates[-21]} to {dates[-11]} / Latest 10 · {dates[-11]} to {dates[-1]}. '
+            'Both mixes hold shares fixed. Each stock counts once under its current combination of reviewed '
+            'links. Former holdings stay separate. Links may have been recorded later and cannot establish '
+            'a cause.</small>' + detail + '</details>'))
+    sessions = _opposite_sessions(dates, baskets)
+    if not sessions:
+        return
+    with st.expander("Which business links contributed when a gain became a loss or a loss became a gain?"):
+        day = st.selectbox("Session with opposite returns", tuple(reversed(sessions)))
+        bases, moves = sessions[day]
+        with localcontext() as ctx:
+            ctx.prec = 128
+            rows = []
+            for label, names in groups.items():
+                parts = [100 * sum(change.get(name, 0) for name in names) / base
+                         for change, base in zip(moves, bases, strict=True)]
+                rows.append(_loss_change(label, *parts, " pp"))
+            totals = [100 * sum(change.values()) / base for change, base in zip(moves, bases, strict=True)]
+            rows.append(_loss_change("Stocks", *totals, "%"))
+        fields = ("Selected links", "Opening shares", "Latest shares", "Difference")
+        st.html(view._wrap(view._table("Business links on a return reversal", fields, rows)))
+        st.caption("Each stock counts once under its current combination of reviewed links. Contributions use the "
+                   "previous close’s total stock value for each fixed mix. Former holdings remain separate. "
+                   "The links may have been saved later. These price changes cannot establish a common cause.")
+
+
+def render_overlap_benchmarks(st, window, memberships, sources):
+    """Partition by exact, reviewed link combinations. All stocks remain in the denominator."""
+    if window["reason"]:
+        st.caption("Fund comparisons need 22 matching closes for every stock, including unlinked holdings.")
+        return
+    identities = [(ticker, path["sec_cik"]) for ticker, path in window["holding_paths"].items()]
+    groups = {label: [k[0] for k in keys] for label, keys in assumption_groups(identities, memberships).items()}
+    st.caption("Each holding appears once under its exact combination of selected assumptions. "
+               "The numbers refer to the links reviewed above. Today's links and shares apply to both periods. "
+               "These moves cannot establish what caused a change.")
+    for symbol in ("SPY", "QQQ"):
+        days = _down_sessions(window, symbol)
+        if days is None:
+            st.caption(f"{symbol} · Need 22 fund closes matching the stock dates.")
+            continue
+        columns = ("Measure or links", "Earlier 10", "Latest 10", "Change")
+        rows = _benchmark_trend(window, days, groups=groups)
+        st.markdown(f"**When {symbol} fell**")
+        st.html(view._wrap(view._table(f"Assumption links on {symbol} down days", columns, rows)))
+        _render_gap_review(st, window, days, symbol, groups=groups)
+    st.caption("Each ten-session period includes only days the fund fell, even when your stocks rose. "
+               "Contributions use the previous close’s full stock value and sum to the average stock return. "
+               "The gap is stocks minus fund in percentage points (pp). A dash indicates no comparison.")
+    for source in sources:
+        st.caption(source)
+
+
 def _render_down_days(st, window, sources, label):
     funds = {symbol: _down_sessions(window, symbol) for symbol in ("SPY", "QQQ")}
     if all(days is None for days in funds.values()):
@@ -484,14 +1194,22 @@ def _render_down_days(st, window, sources, label):
             stocks = fmean(d.stocks for d in days)
             fund = fmean(d.fund for d in days)
             rows.append((symbol, f"{len(days)} of 21", f"{sum(d.stocks < 0 for d in days)} of {len(days)}",
-                         view.pct(fund), view.pct(stocks), view.pct(stocks - fund, unit=" pp")))
+                         view.pct(fund), view.pct(stocks), _signed_change(fmean(d.gap for d in days), " pp")))
         headers = ("Fund", "Fund fell", "Stocks also fell", "Avg fund", "Avg stocks", "Avg gap")
         st.html(view._wrap(view._table("Benchmark down days", headers, rows)))
         choices = [symbol for symbol, days in funds.items() if days]
         if choices:
             symbol = st.selectbox("Show days when this fund fell", choices, key="hp-down-fund")
+            trend = _benchmark_trend(window, funds[symbol])
+            headers = ("Measure", "Earlier 10", "Latest 10", "Change")
+            st.html(view._wrap(view._table(f"Trend on {symbol} down days", headers, trend)))
+            _render_gap_review(st, window, funds[symbol], symbol)
+            st.caption(f"Each period uses only the days {symbol} fell in those ten sessions. "
+                       "The earliest of the 21 sessions stays in the full summary and daily detail only. "
+                       "A dash in an average means no down days. Compare sample sizes before interpreting changes. "
+                       "Holding contributions sum to the average stock return before rounding.")
             columns = ("Session", symbol, "Stocks", "Gap", *(f"{t} · pp" for t in window["holding_paths"]))
-            detail = [(d.day, view.pct(d.fund), view.pct(d.stocks), view.pct(d.stocks - d.fund, unit=" pp"),
+            detail = [(d.day, view.pct(d.fund), view.pct(d.stocks), _signed_change(d.gap, " pp"),
                        *(view.pct(x, unit="") for x in d.contributions.values())) for d in reversed(funds[symbol])]
             st.html(view._wrap(view._table(f"Stocks on {symbol} down days", columns, detail)))
             st.caption("Each holding’s contribution uses the previous close’s stock weight. "
@@ -564,7 +1282,7 @@ def printable_drawdown(result, profile):
 
 
 def render_holdings_risk(st, result, *, confirmed, sources=(), opening_window=None, checks=None, today=None,
-                         benchmarks=None, now=None):
+                         benchmarks=None, now=None, drawdown_limit=None):
     """Show closing concentration independently of longer-window availability."""
     if problem := _risk_problem(result):
         st.caption(problem)
@@ -590,8 +1308,9 @@ def render_holdings_risk(st, result, *, confirmed, sources=(), opening_window=No
     if drivers:
         html += _attribution(result, *drivers)
         html += _active_drawdown(result["horizons"]["21"], drawdown)
-        html += _trend_table(result["horizons"]["21"])
-        html += _mix_table(result, opening_window, checks, today, confirmed)
+        trend_table, trend = _trend_table(result["horizons"]["21"])
+        html += trend_table
+        html += _mix_table(result, opening_window, checks, today, confirmed, trend, drawdown_limit)
     else:
         html += f"<small>{view._e(_trend_gap(result))}</small>"
     st.html(view._wrap(html))

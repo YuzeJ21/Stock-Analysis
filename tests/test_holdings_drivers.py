@@ -50,7 +50,7 @@ def _view():
                              profile_key="local", project_root=Path(st.session_state.root),
                              revision=st.session_state.revision, now=st.session_state.now,
                              snapshots=st.session_state.get("snapshots"), profile=st.session_state.get("sheet"),
-                             checks=st.session_state.get("checks"))
+                             checks=st.session_state.get("checks"), limits=st.session_state.get("limits"))
 
 
 def test_review_offline_with_changed_period_and_no_disclosure_for_second_holding(tmp_path, monkeypatch):
@@ -189,6 +189,16 @@ def test_shared_change_requires_review_then_counts_unique_positions_and_opposite
     html = run()
     assert all(v in html for v in ("+$15.00", "+1.50%", "$1,015.00", "−$30.00", "+$45.00", "CCC", "DDD"))
     assert not history()
+    assert "Scenario vs saved limit" not in html
+    app.session_state["limits"] = {"largest": "39.50", "top_two": "68"}
+    limited = run()
+    assert all(v in limited for v in ("39.41%", "66.01%", "Back within limit 39.50%", "Back within limit 68.00%"))
+    app.session_state["limits"] = {"largest": "40"}
+    fill("AAA price move (%)", "-50")
+    crossing = run()
+    assert "Newly above 40.00%" in crossing and "No limit set" in crossing
+    app.session_state["limits"] = None
+    fill("AAA price move (%)", "-10")
 
     # AAA stays flat when BBB first falls. In the last two sessions, both fall
     # on baskets opening at $1,250 and $800, even as other stocks offset the second loss.
@@ -206,6 +216,13 @@ def test_shared_change_requires_review_then_counts_unique_positions_and_opposite
     assert all(s in details for s in (DAYS[-3], DAYS[-2], DAYS[-1], "$1,250.00", "−8.80 pp", "−27.20 pp",
                                       "−$450.00", "−36.00%", "$800.00", "−5.00 pp", "+30.00 pp",
                                       "+$200.00", "+25.00%"))
+    from src.holdings_profile import PositionSnapshot
+    app.session_state["sheet"] = replace(profile, history=(PositionSnapshot(STOCKS, DAYS[0], True),))
+    app.session_state["checks"] = {
+        key: dict(check, closes=[(DAYS[0], 100), *check["closes"]]) for key, check in prices.items()}
+    assert run() == html
+    replay = next(h.proto.body for h in app.get("html") if "Same scenario over 21 sessions" in h.proto.body)
+    assert all(x in replay for x in ("+5.17%", "−3.67 pp", "+1.50%"))
     # Missing even one other stock's intervening close leaves the price scenario intact.
     last = STOCKS[-1].identity
     bars = prices[last]["closes"]
@@ -227,6 +244,74 @@ def test_shared_change_requires_review_then_counts_unique_positions_and_opposite
     app.session_state["issuers"] = tracked[1:]
     app.session_state["sheet"] = replace(profile, positions=STOCKS[1:])
     assert not run() and not any("shared business change" in w.label for w in app.checkbox)
+
+
+def test_price_gap_allows_a_reviewed_private_note_but_never_carries_scenario_consent(tmp_path):
+    from datetime import datetime, time, timezone
+
+    from src.holdings_hypothesis_store import load_hypotheses
+    from test_holdings_analytics import A, B, DAYS, TODAY, _check
+    from test_holdings_scenarios import STOCKS
+
+    for p in STOCKS:
+        tracked = _add(tmp_path, *p.identity)
+    profile = _save(tmp_path, tracked, STOCKS, as_of=DAYS[0])
+    notes = {A.identity: _summary("Capital spending may fall."), B.identity: _summary("Data center revenue grew.")}
+    fresh = {p.identity: dict(_check(p, [(str(TODAY), 120)]), last_split=None) for p in STOCKS}
+    stale = {**fresh, B.identity: dict(fresh[B.identity], price_status="stale")}
+    app = AppTest.from_function(_view, default_timeout=15)
+    for k, v in dict(issuers=tracked, summaries=notes, root=str(tmp_path), revision=profile.revision,
+                     now=datetime.combine(TODAY, time(22), timezone.utc), sheet=profile, checks=stale).items():
+        app.session_state[k] = v
+    app.run()
+    app.selectbox(key="hp-driver-question").select("Infrastructure spending across holdings").run()
+    app.checkbox(key="hp-driver-shared").check().run()
+
+    def field(label):
+        return next(w for w in app.text_input if label in w.label)
+
+    def consent():
+        return next(w for w in app.checkbox if "reviewed" in w.label)
+
+    def save():
+        return next((w for w in app.button if w.label == "Save reviewed hypothesis"), None)
+
+    def assert_note_only():
+        assert not app.exception and not any("price move" in w.label for w in app.text_input)
+        assert not any("of stock value" in w.value for w in app.text)
+        assert not any(b.label == "Start from saved hypothesis" for b in app.button)
+
+    event = "Customers delay orders."
+    field("business change").set_value(event)
+    for w in app.checkbox:
+        if w.label.startswith(("Include AAA", "Include BBB")):
+            w.check()
+    app.run()
+    for ticker in ("AAA", "BBB"):
+        field(f"affect {ticker}").set_value(f"{ticker} shipments fall.")
+        field(f"for {ticker}?").set_value(f"{ticker} orders rise.")
+    app.run()
+    assert "private note" in consent().label and not save()
+    consent().check().run()
+    assert_note_only()
+    assert save() and load_hypotheses(tmp_path) == ((), None)
+    field("affect BBB").set_value("Customers switch to BBB.").run()
+    assert not consent().value and not save()
+    consent().check().run()
+    save().click().run()
+    app.run()
+    assert_note_only()
+    saved, revision = load_hypotheses(tmp_path)
+    assert len(saved) == 1 and saved[0].event == event and saved[0].links[1].role == "Customers switch to BBB."
+    app.session_state["checks"] = fresh
+    app.run()
+    assert not field("business change").value
+    next(b for b in app.button if b.label == "Start from saved hypothesis").click().run()
+    assert field("business change").value == event and "scenario" in consent().label and not consent().value
+    assert not any("price move" in w.label for w in app.text_input)
+    consent().check().run()
+    assert not app.exception and field("AAA price move").value == ""
+    assert load_hypotheses(tmp_path) == (saved, revision)
 
 
 def test_shared_hypothesis_reopens_only_as_a_draft_for_matching_issuers_and_reprices(tmp_path):
@@ -323,6 +408,22 @@ def test_shared_hypothesis_reopens_only_as_a_draft_for_matching_issuers_and_repr
     assert len(versions) == 4 and versions[-1].links == versions[1].links != versions[2].links
     app.run()
     assert any("already saved" in c.value for c in app.caption)
+
+    def changes():
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Changes to saved reasoning" in h.proto.body)
+
+    assert not changes()
+    next(w for w in app.checkbox if w.label == "Compare saved reasoning").check().run()
+    assert all(t in changes() for t in ("BBB", "Disproof test", "BBB bookings increase.", "BBB orders rise."))
+    assert "AAA" not in changes() and "<img>" not in changes()
+    next(w for w in app.radio if w.label == "Compare with").set_value("Original version").run()
+    assert "Disclosure references" in changes() and "BBB" in changes()
+    assert "BBB bookings increase." not in changes() and "Disproof test" not in changes()
+    next(w for w in app.selectbox if w.label == "Saved version").select(3).run()
+    assert not changes() and not any(w.label == "Compare saved reasoning" for w in app.checkbox)
+    assert any("Historical version" in c.value for c in app.caption)
+    assert load_hypotheses(tmp_path)[0] == versions
     # A broken history holds the reuse and save controls, never an independent session-only comparison.
     from src.holdings_hypothesis_store import _FILE
     path = next(tmp_path.rglob(_FILE))
@@ -414,6 +515,214 @@ def test_shared_tests_search_exact_later_transcriptions_without_approving_links(
     assert store.load_hypotheses(tmp_path) == original
 
 
+def test_opposite_return_sessions_partition_reviewed_links_and_keep_removed_holdings(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime, time, timezone
+    from src import holdings_hypothesis_ui
+    from src.holdings_drivers import _displayed_evidence
+    from src.holdings_hypothesis_store import Hypothesis, HypothesisLink
+    from src.holdings_profile import Position, PositionSnapshot
+    from test_holdings_analytics import DAYS, TODAY, _check
+    from test_holdings_scenarios import STOCKS
+
+    latest = tuple(replace(p, shares=1) for p in STOCKS)
+    a, b, c, d = latest
+    former = Position("OLD", "0000000005", 1)
+    for p in latest:
+        tracked = _add(tmp_path, *p.identity)
+    profile = _save(tmp_path, tracked, latest, as_of=DAYS[-1])
+    opening = PositionSnapshot((a, replace(b, shares=3), d, former), DAYS[0], True)
+    profile = replace(profile, history=(opening, *profile.history))
+    now = datetime.combine(TODAY, time(22), timezone.utc)
+    notes = {p.identity: _summary("Capital spending increased.") for p in latest}
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes.keys(), notes)
+    ideas = []
+    for n, members in enumerate(((a, b), (b, c))):
+        links = tuple(HypothesisLink(*p.identity, "Cost pressure.", "Check orders.", evidence[p.identity])
+                      for p in members)
+        ideas.append(Hypothesis(question, ("Costs rise.", "Demand falls.")[n], links,
+                                (now - timedelta(days=2 - n)).isoformat()))
+    monkeypatch.setattr(holdings_hypothesis_ui, "load_hypotheses", lambda root: (tuple(ideas), (1,)))
+    checks = {p.identity: dict(_check(p, [(day, price if day == DAYS[6] else 100) for day in DAYS]),
+                               last_split=None)
+              for p, price in zip((*latest, former), (100, 110, 70, 105, 95), strict=True)}
+    # Both mixes lose on day 16. The new mix now has a deeper drawdown than in the earlier window.
+    for p, price in ((a, 99), (b, 98), (c, 74), (former, 104)):
+        checks[p.identity]["closes"][16] = (DAYS[16], price)
+    app = AppTest.from_function(_view, default_timeout=15)
+    for k, v in dict(issuers=tracked, summaries=notes, root=str(tmp_path), revision=profile.revision,
+                     now=now, sheet=profile, checks=checks).items():
+        app.session_state[k] = v
+
+    def table():
+        assert not app.exception
+        return "".join(w.proto.body for w in app.get("html") if "Business links on a return reversal" in w.proto.body)
+
+    def breakdown():
+        from test_holdings_risk_mix import _weight_rows
+        html = "".join(w.proto.body for w in app.get("html"))
+        return _weight_rows(html, "Max drawdown trend by business link")
+
+    def declines():
+        assert not app.exception
+        return "".join(w.proto.body for w in app.get("html") if "Business links · " in w.proto.body)
+
+    app.run()
+    app.checkbox(key="hp-business-overlap").check().run()
+    app.multiselect[0].set_value([1, 0]).run()
+    assert not table() and not breakdown() and not declines()
+    next(w for w in app.checkbox if w.label == "I reviewed the selected links and current disclosures").check().run()
+    assert "−4.76%" in table() and "+3.90%" in table()
+    selector = next(w for w in app.selectbox if w.label == "Session with opposite returns")
+    assert len(selector.options) == 2
+    selector.select(DAYS[6]).run()
+    rows = table().split("</tr>")
+    assert table().count("BBB") == 1 and "Unlinked · DDD" in table() and "Former holdings · OLD" in table()
+    assert any("#1 + #2 · BBB" in r and "+5.00 pp" in r and "+2.50 pp" in r and "−2.50 pp" in r for r in rows)
+    assert any("Stocks" in r and "+5.00%" in r and "−3.75%" in r and "−8.75 pp" in r for r in rows)
+    assert any("CCC" in r and "−7.50 pp" in r and "0.00 pp" in r for r in rows)
+    contributions = breakdown()
+    assert len(contributions) == 7
+    assert [r for r in contributions if "BBB" in r[0]] == [
+        ["#1 + #2 · BBB", "−4.76 pp → −1.00 pp", "+3.76 pp", "+2.50 pp → −0.50 pp", "−3.00 pp"]]
+    assert any("Unlinked · DDD" == r[0] for r in contributions)
+    assert any("Former holdings · OLD" == r[0] and r[1] == "+0.79 pp → +0.67 pp"
+               and r[3] == "0.00 pp → 0.00 pp" for r in contributions)
+    assert contributions[-1] == ["Stocks", "−4.76% → −0.50%", "+4.26 pp", "−3.75% → −7.25%", "−3.50 pp"]
+    for p, price in ((a, 400), (b, 20), (c, 500)):
+        checks[p.identity]["closes"][9] = (DAYS[9], price)
+    app.run()
+    title = "Concentration and business links at opening and latest shares"
+    tradeoffs = next(w.proto.body for w in app.get("html") if title in w.proto.body)
+    assert all(s in tradeoffs for s in (DAYS[9], "1 of 22", "24.24%", "50.98%", "+26.74 pp"))
+    old = checks[former.identity]["closes"].pop(3)
+    app.run()
+    assert not table() and not breakdown() and any("Linked weight change unavailable" in c.value for c in app.caption)
+    assert not declines()
+    assert not any(title in w.proto.body for w in app.get("html"))
+    checks[former.identity]["closes"].insert(3, old)
+    app.run()
+    assert table()
+    # The two mixes can have opposite trends without any session switching from a gain to a loss.
+    for position in (*latest, former):
+        for day in (DAYS[6], DAYS[9]):
+            price = 80 if position == b and day == DAYS[6] else 100
+            checks[position.identity]["closes"][DAYS.index(day)] = (day, price)
+    app.run()
+    assert not table() and breakdown()[-1] == [
+        "Stocks", "−10.00% → −0.50%", "+9.50 pp", "−5.00% → −7.25%", "−2.25 pp"]
+    from test_holdings_risk_mix import _weight_rows
+    first = _weight_rows(declines(), f"Business links · Opening mix drawdown · {DAYS[5]} to {DAYS[6]}")
+    assert [r for r in first if "BBB" in r[0]] == [["#1 + #2 · BBB", "−10.00 pp", "−5.00 pp", "+5.00 pp"]]
+    assert first[-1] == ["Stocks", "−10.00%", "−5.00%", "+5.00 pp"]
+    latest_loss = _weight_rows(declines(), f"Business links · Latest mix drawdown · {DAYS[15]} to {DAYS[16]}")
+    assert ["Former holdings · OLD", "+0.67 pp", "0.00 pp", "−0.67 pp"] in latest_loss
+    assert ["Unlinked · DDD", "0.00 pp", "0.00 pp", "0.00 pp"] in latest_loss
+    assert ["#1 · CCC", "0.00 pp", "−6.50 pp", "−6.50 pp"] in latest_loss
+    assert latest_loss[-1] == ["Stocks", "−0.50%", "−7.25%", "−6.75 pp"]
+    app.session_state.limits = {"drawdown": "4"}
+    app.run()
+    assert declines().count("<table ") == 2
+    label = f"Business links · Opening mix drawdown / Both · First limit crossing · {DAYS[5]} to {DAYS[6]}"
+    assert _weight_rows(declines(), label) == first
+    app.session_state.limits = {"drawdown": "5"}
+    app.run()
+    assert "Opening shares · First limit crossing" in declines() and "Latest shares · First limit crossing" in declines()
+    notes[b.identity] = _summary("Capital spending fell.")
+    app.run()
+    assert not table() and not breakdown() and not declines()
+    assert not any(title in w.proto.body for w in app.get("html"))
+
+
+def test_shared_assumptions_reconcile_on_fund_declines_and_recheck_unlinked_prices(tmp_path, monkeypatch):
+    from datetime import datetime, time, timezone
+    from src import holdings_benchmarks, holdings_hypothesis_ui
+    from src.holdings_drivers import _displayed_evidence
+    from src.holdings_hypothesis_store import Hypothesis, HypothesisLink
+    from test_holdings_analytics import DAYS, TODAY, _check
+    from test_holdings_scenarios import STOCKS
+
+    for p in STOCKS:
+        tracked = _add(tmp_path, *p.identity)
+    profile = _save(tmp_path, tracked, STOCKS, as_of=DAYS[0])
+    a, b, c, d = STOCKS
+    now = datetime.combine(TODAY, time(22), timezone.utc)
+    notes = {p.identity: _summary("Capital spending increased.") for p in STOCKS}
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes.keys(), notes)
+
+    def idea(label, members, days):
+        links = tuple(HypothesisLink(*p.identity, "Cost pressure.", "Check orders.", evidence[p.identity])
+                      for p in members)
+        return Hypothesis(question, label, links, (now - timedelta(days=days)).isoformat())
+
+    ideas = (idea("Costs rise.", (a, b), 2), idea("Demand falls.", (b, c), 1))
+    monkeypatch.setattr(holdings_hypothesis_ui, "load_hypotheses", lambda root: (ideas, (1,)))
+    base = (120, 45, 25, 100)
+    levels = [base] * 22
+    levels[2] = (118, 40, 25, 110)  # stocks +1% while the overlapping stock contributed -2.5 pp
+    levels[12] = (120, 50, 20, 90)
+    checks = {p.identity: dict(_check(p, list(zip(DAYS, path, strict=True))), last_split=None)
+              for p, path in zip(STOCKS, zip(*levels, strict=True), strict=True)}
+    bars = list(zip(DAYS, [100] * 2 + [90] * 10 + [81] * 10, strict=True))
+    funds = {"SPY": bars, "QQQ": bars[:5] + bars[6:]}
+    reads = []
+
+    def saved_funds(**kwargs):
+        reads.append(kwargs)
+        return funds, ("SPY · synthetic source",)
+
+    monkeypatch.setattr(holdings_benchmarks, "benchmark_review", saved_funds)
+    app = AppTest.from_function(_view, default_timeout=15)
+    for k, v in dict(issuers=tracked, summaries=notes, root=str(tmp_path), revision=profile.revision,
+                     now=now, sheet=profile, checks=checks).items():
+        app.session_state[k] = v
+
+    def trend(fund="SPY"):
+        assert not app.exception
+        return "".join(w.proto.body for w in app.get("html") if f"Assumption links on {fund} down days" in w.proto.body)
+
+    def gap(fund="SPY"):
+        return "".join(w.proto.body for w in app.get("html") if f"Contributions to the gap vs {fund}" in w.proto.body)
+
+    app.run()
+    app.checkbox(key="hp-business-overlap").check().run()
+    app.multiselect[0].set_value([1, 0]).run()
+    assert not trend()
+    next(w for w in app.checkbox if w.label == "I reviewed the selected links and current disclosures").check().run()
+    assert not trend() and not reads
+    app.checkbox(key="hp-overlap-funds").check().run()
+    assert reads == [dict(profile_key="local", project_root=tmp_path, today=TODAY)]
+    rows = trend().split("</tr>")
+    assert any("#1 + #2 · BBB" in r and "−2.50 pp" in r and "+2.50 pp" in r and "+5.00 pp" in r for r in rows)
+    assert any("Unlinked · DDD" in r and "+4.00 pp" in r and "−4.00 pp" in r for r in rows)
+    assert any("Avg stocks" in r and "+1.00%" in r and "−3.00%" in r for r in rows)
+    assert trend().count("BBB") == 1 and not trend("QQQ")
+    assert any("#1 + #2 · BBB" in r and "−0.25 pp" in r and "+4.75 pp" in r for r in gap().split("</tr>"))
+    assert any("Stocks − SPY" in r and "+11.00 pp" in r and "+7.00 pp" in r for r in gap().split("</tr>"))
+    # AAA lost $5 on the first down day but fell by less than the benchmark.
+    assert any("#2 · AAA" in r and "+2.50 pp" in r for r in gap().split("</tr>"))
+    assert DAYS[2] in gap() and DAYS[12] in gap() and DAYS[1] not in gap()
+    assert any("SPY · synthetic source" in w.value for w in app.caption)
+    funds["QQQ"] = [(day, 90) for day in DAYS]
+    funds["SPY"] = bars[:12] + bars[13:]
+    app.run()
+    assert not trend() and trend("QQQ").count("0 of 10") == 2 and "0.00 pp" not in trend("QQQ")
+    assert not gap() and not gap("QQQ")
+    funds["SPY"] = bars
+    del checks[d.identity]["closes"][0]
+    app.run()
+    assert not trend() and not trend("QQQ")
+    assert any("Assumption overlap on portfolio down days" in w.proto.body for w in app.get("html"))
+    checks[d.identity]["closes"].insert(0, (DAYS[0], 100))
+    app.run()
+    assert trend()
+    notes[b.identity] = _summary("Capital spending slowed.")
+    app.run()
+    assert not trend() and not trend("QQQ")
+
+
 def test_saved_hypotheses_count_shared_positions_once_across_questions_and_recheck_basis(tmp_path):
     from datetime import datetime, time, timezone
     from src.holdings_drivers import _displayed_evidence
@@ -471,12 +780,141 @@ def test_saved_hypotheses_count_shared_positions_once_across_questions_and_reche
     result = approve()
     assert all(s in result for s in ("AAA, BBB, CCC", "$600.00", "60.00%", "BBB", "$225.00", "22.50%"))
     assert "$825.00" not in result
+
+    def weight_trend():
+        return "".join(n.proto.body for n in app.get("html") if "Linked stock weights over 21 sessions" in n.proto.body)
+
+    def days():
+        return "".join(h.proto.body for h in app.get("html")
+                       if 'aria-label="Assumption overlap on portfolio down days"' in h.proto.body)
+
+    def losses():
+        return "".join(h.proto.body for h in app.get("html")
+                       if 'aria-label="Assumption overlap during portfolio drawdowns"' in h.proto.body)
+
+    def recovery():
+        from test_holdings_risk_mix import _weight_rows
+        html = "".join(h.proto.body for h in app.get("html"))
+        return _weight_rows(html, "Business links from decline through recovery")
+
+    assert not weight_trend() and not days() and not losses()
+    for p, close in zip(STOCKS, (120, 45, 25, 100), strict=True):
+        initial = 200 if p == d else close
+        checks[p.identity] = dict(_check(p, [(day, initial if day == DAYS[0] else close) for day in DAYS]),
+                                  last_split=None)
+    assert table()
+    trend = weight_trend()
+    assert all(v in trend for v in ("42.86%", "+17.14 pp", "60.00%", "16.07%", "+6.43 pp", "22.50%"))
+    assert "0.00 pp" in trend and "AAA, BBB, CCC" in trend
+    assert "today’s links" in trend
+    opening_bar = checks[d.identity]["closes"].pop(0)
+    assert table() and not weight_trend() and days()
+
+    def combined_inputs():
+        return [w for w in app.text_input if "combined move" in w.label]
+
+    def impact():
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Impact by assumption overlap"'
+                       in h.proto.body)
+
+    def scenario():
+        return "".join(h.proto.body for h in app.get("html") if "Simultaneous price changes" in h.proto.body)
+
+    assert not combined_inputs()
+    next(w for w in app.checkbox if w.label == "Test these assumptions together").check().run()
+    assert not app.exception and not impact()
+    fields = combined_inputs()
+    assert [w.label for w in fields] == ["AAA combined move (%)", "BBB combined move (%)", "CCC combined move (%)"]
+    fields[0].set_value("-10")
+    fields[1].set_value("-101")
+    fields[2].set_value("+20").run()
+    assert any("at most 100%" in w.value for w in app.warning)
+    assert not scenario() and not impact()
+    combined_inputs()[1].set_value("-20").run()
+    assert not app.exception
+    assert all(v in impact() for v in ("AAA, CCC", "BBB", "−$45.00", "−4.50 pp", "−$15.00", "−1.50 pp"))
+    assert all(v in scenario() for v in ("−$60.00", "−6.00%", "$940.00", "DDD", "$400.00"))
+
+    def replay():
+        return "".join(h.proto.body for h in app.get("html") if 'aria-label="Same scenario over 21 sessions"'
+                       in h.proto.body)
+
+    assert not replay()
+    checks[d.identity]["closes"].insert(0, opening_bar)
+    assert table() and impact()
+    assert all(v in replay() for v in ("−4.29%", "−1.71 pp", "−6.00%", "0.00 pp", "DDD"))
+    combined_inputs()[2].set_value("").run()
+    assert not replay() and not scenario()
+    combined_inputs()[2].set_value("+20").run()
+    assert replay()
+    assert load_hypotheses(tmp_path) == original
+
+    # Repeated exposure to BBB is counted once. It gains on the last down day.
+    base = (120, 45, 25, 100)
+    levels = [base, (110, 40, 25, 105)] + [base] * 17 + [(132, 40, 25, 105), base]
+    for p, series in zip(STOCKS, zip(*levels, strict=True), strict=True):
+        checks[p.identity] = dict(_check(p, list(zip(DAYS[-21:], series, strict=True))), last_split=None)
+    assert table() and impact() and not replay()
+    trend = days()
+    assert trend.count("1 of 10") == 2
+    repeated = next(line for line in trend.split("</tr>") if "Multiple assumptions" in line)
+    assert all(v in repeated for v in ("BBB", "−2.50 pp", "+2.44 pp", "+4.94 pp"))
+    assert all(v in trend for v in ("AAA, CCC", "−2.93 pp", "DDD", "+2.00 pp", "−1.95 pp", "−3.00%", "−2.44%"))
+    assert all(v in losses() for v in ("−3.00%", "−2.44%", "+4.94 pp"))
+
+    # Same high, different mix. The latest high precedes a decline with a partial recovery.
+    levels = [base] * 11 + [(130, 40, 25, 100), (120, 41, 25, 95), (122, 43, 25, 95),
+                            (110, 44, 25, 90), (102, 50, 25, 85)] + [base] * 5
+    for p, series in zip(STOCKS, zip(*levels, strict=True), strict=True):
+        checks[p.identity] = dict(_check(p, list(zip(DAYS[-21:], series, strict=True))), last_split=None)
+    assert table() and scenario()
+    drawdown = losses()
+    assert "No decline" in drawdown and f"{DAYS[-10]} to {DAYS[-6]}" in drawdown
+    assert drawdown.count("BBB") == 1 and "3 of 10" in days()
+    for group, value in (("AAA, CCC", "−7.00 pp"), ("BBB", "+5.00 pp"), ("DDD", "−6.00 pp"), ("Stocks", "−8.00%")):
+        assert any(group in row and value in row for row in drawdown.split("</tr>"))
+    assert ["#2 + #3 · BBB", "+5.00 pp", "−2.50 pp", "+2.50 pp"] in recovery()
+    assert any("AAA" in r[0] and r[1:] == ["−7.00 pp", "+4.50 pp", "−2.50 pp"] for r in recovery())
+    assert recovery()[-1] == ["Stocks", "−8.00%", "+8.00 pp", "0.00%"]
+    assert any(f"First regained {DAYS[-5]}" in c.value and "AAA" in c.value for c in app.caption)
+    # A subsequent dip does not change which holdings had recovered at the first return to the high.
+    regained = recovery()
+    checks[B.identity]["closes"][-2] = (DAYS[-2], 39)
+    assert table() and recovery() == regained
+    # Raise the earlier peak from 1,000 to 1,025 while keeping today's close fixed.
+    checks[A.identity]["closes"][-10] = (DAYS[-10], 140)
+    assert table() and recovery()[-1] == ["Stocks", "−10.24%", "+7.80 pp", "−2.44%"]
+    assert any(f"Still below on {DAYS[-1]}" in c.value for c in app.caption)
+    assert not any("First regained" in c.value for c in app.caption)
+    # An unlinked stock still participates in the denominator. Losing its history
+    # withholds the attribution, while the complete current-close scenario remains.
+    del checks[d.identity]["closes"][5]
+    assert table() and scenario() and not days() and not losses() and not recovery()
+    for p, close in zip(STOCKS, base, strict=True):
+        checks[p.identity] = dict(_check(p, [(day, close) for day in DAYS[-21:]]), last_split=None)
+    assert table() and days().count("0 of 10") == 2 and "0.00 pp" not in days()
+    assert not losses() and not recovery() and any("No peak-to-trough decline" in c.value for c in app.caption)
+    app.multiselect[0].set_value([0, 1])
+    assert not table() and approve() and not days()
+    assert any("No peak-to-trough decline over 20 sessions" in c.value for c in app.caption)
+    checks[A.identity]["closes"][-2] = (DAYS[-2], 130)
+    assert table() and not recovery() and any("No later close" in c.value for c in app.caption)
+    checks[A.identity]["closes"][-2] = (DAYS[-2], 110)
+    assert table() and recovery()[-1] == ["Stocks", "−2.50%", "+2.50 pp", "0.00%"]
+    assert len(recovery()) == 3
+    checks[A.identity]["closes"][-2] = (DAYS[-2], 120)
     app.multiselect[0].set_value([0, 1, 2])
-    assert not table()
+    assert not table() and not combined_inputs() and not impact() and not scenario() and not days()
     result = approve()
     assert all(s in result for s in ("AAA, BBB, CCC, DDD", "100.00%", "AAA, BBB", "52.50%"))
+    next(w for w in app.checkbox if w.label == "Test these assumptions together").check().run()
+    assert len(combined_inputs()) == 4 and not any(w.value for w in combined_inputs())
+    for field in combined_inputs():
+        field.set_value("-100")
+    assert table() and "New weights are undefined" in scenario()
+    assert "−52.50 pp" in impact() and "−47.50 pp" in impact()
     checks[B.identity] = dict(_check(B, [(str(TODAY), 50)]), last_split=None)
-    assert not table()
+    assert not table() and not combined_inputs() and not impact() and not scenario()
     assert "$550.00" in approve()
     checks[A.identity]["price_status"] = "stale"
     assert not table()
@@ -485,6 +923,34 @@ def test_saved_hypotheses_count_shared_positions_once_across_questions_and_reche
     assert not table() and not app.multiselect
     assert not any(w.key == "hp-business-overlap" for w in app.checkbox)
     assert load_hypotheses(tmp_path) == original
+
+
+def test_reverted_disclosures_cannot_reactivate_an_earlier_version_for_overlap_or_watchlist(monkeypatch):
+    from types import SimpleNamespace
+    from src import holdings_hypothesis_ui as ui
+    from src.holdings_hypothesis_store import HypothesisLink, Hypothesis
+    from src import holdings_watchlist_fit
+    from test_holdings_analytics import A, B
+    from test_holdings_review_ui import _NOW
+
+    def group(digest, days):
+        links = tuple(HypothesisLink(*p.identity, "Demand", "Orders", digest) for p in (A, B))
+        return Hypothesis("Data center demand", "Orders change", links, (_NOW - timedelta(days=days)).isoformat())
+
+    versions = [group("a" * 64, 5), group("b" * 64, 3)]
+    received = []
+    monkeypatch.setattr(ui, "load_hypotheses", lambda root: (versions, (1,)))
+    monkeypatch.setattr(holdings_watchlist_fit, "render_candidate",
+                        lambda st, watch, sheet, choices, *args: received.append(choices))
+
+    def options():
+        ui.render_overlap(None, None, SimpleNamespace(), {}, _NOW,
+                          lambda _: {p.identity: "a" * 64 for p in (A, B)}, thresholds=None, watchlist=(1,))
+        return received[-1]
+
+    assert options() == []
+    versions.append(group("a" * 64, 1))
+    assert options() == [versions[-1]]
 
 
 def test_business_question_shows_separate_direct_quarters_and_breaks_trend_for_amendments(tmp_path):

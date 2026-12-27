@@ -1,4 +1,5 @@
 """Optional local review prompts are anchored to one issuer, KPI and reporting period."""
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
@@ -13,6 +14,78 @@ def _read(measure, operator, amount, inventory=None, issuer=FICT):
     return watch.threshold_reading(issuer, measure, (operator, amount), _snapshot(_context()), inventory, NOW.date())
 
 
+def test_review_basis_follows_reported_inputs_and_rule_independently_of_fresh_check_time():
+    from datetime import timedelta
+    from test_holdings_review_ui import _NOW
+    from test_holdings_watchlist_fit import _research
+
+    context = _context()
+    annual = {p["period_end"]: p["fields"] for p in context["business_trend"]["periods"] if p["kind"] == "annual"}
+
+    def evaluate(level="14", now=_NOW):
+        snapshot, inventory = _research(KEY, context, now.isoformat())
+        check = {"filing_status": "checked", "filing_success_at": now.isoformat()}
+        return watch.review_threshold(FICT, "operating_income_ratio", ("Year below", level), snapshot,
+                                      inventory, check, "Checked", now, (1, 2, 3, 4))[2]
+
+    original = evaluate()
+    later = evaluate(now=_NOW + timedelta(hours=1))
+    assert later.inventory_digest != original.inventory_digest and later.basis_digest == original.basis_digest
+    assert evaluate(level="15").basis_digest != original.basis_digest
+    assert evaluate(level="13") is None
+    annual["2025-12-31"]["cash_from_operations"]["value"] += 1
+    assert evaluate().basis_digest == original.basis_digest
+    annual["2024-12-31"]["operating_income"]["value"] -= 1
+    assert evaluate().basis_digest != original.basis_digest
+    annual["2024-12-31"]["operating_income"]["value"] += 1
+    # Same ratio, different inputs. The previous interpretation may no longer apply.
+    for key in ("operating_income", "revenue"):
+        annual["2025-12-31"][key]["value"] *= 2
+    changed = evaluate()
+    assert changed.detail == original.detail and changed.basis_digest != original.basis_digest
+
+
+def test_retained_annual_disputes_withhold_only_the_conflicting_kpi_and_its_dependents():
+    from src.holdings_fundamentals import financial_periods
+    from test_holdings_earnings_review import _retained
+
+    context = _context()
+    latest = _snapshot(context)
+    packet = context["filing_inventory"]
+    other = deepcopy(context)
+    trend = other["business_trend"]
+    annual = {p["period_end"]: p["fields"] for p in trend["periods"] if p["kind"] == "annual"}
+    annual["2025-12-31"]["operating_income"]["value"] = 50
+    annual["2024-12-31"]["revenue"]["value"] = 900
+
+    def threshold(saves, metric, rule=("Year below", "14")):
+        return watch.threshold_evidence(FICT, metric, rule, saves, packet, NOW.date())
+
+    assert threshold(_retained(latest, other, "2028-01-01T12:00:00Z"), "operating_income_ratio")[0][0] is True
+    source = _retained(latest, other)
+    missing, prior = threshold(source, "operating_income_ratio")
+    assert missing[0] is None and prior is None and "Saved copies disagree on Operating income" in missing[1]
+    assert threshold(source, "operating_income")[0][0] is None
+    assert threshold(source, "operating_income", ("Quarter above", "0"))[0][0] is True
+    reading, earlier = threshold(source, "revenue", ("Year above", "100"))
+    assert reading[0] is True and earlier is None
+    annual_row = next(r for r in financial_periods(FICT, source, today=NOW.date(), inventory=packet)
+                      if r.kind == "annual")
+    assert annual_row.revenue == 150 and annual_row.net_income == 24
+    assert annual_row.operating_margin_pct is None and annual_row.revenue_yoy_pct is None
+    assert annual_row.cash_bridge is None
+    cells = watch._cells(FICT, "operating_income_ratio", source, packet, NOW.date())
+    assert "13.33%" not in cells and "Saved copies disagree on Operating income" in cells
+    # A disagreement within one save fails that field's independent annual validation.
+    other["earnings_components"]["fields"]["diluted_eps"]["value"] = 22
+    assert threshold(_retained(latest, other), "diluted_eps")[0][0] is True
+    trend["reported_earnings"]["annual:2025-12-31"]["fields"]["diluted_eps"]["value"] = 22
+    source = _retained(latest, other)
+    assert threshold(source, "diluted_eps")[0][0] is None
+    assert threshold(source, "net_income", ("Year above", "20"))[0][0] is True
+    assert threshold(latest, "operating_income_ratio")[0][0] is True
+
+
 def test_above_below_equality_zero_and_negative_thresholds_use_the_selected_period():
     hit, text, link = _read("revenue", "Quarter above", "120")
     assert hit and "130" in text and "120" in text and "2025-09-30" in text
@@ -22,6 +95,17 @@ def test_above_below_equality_zero_and_negative_thresholds_use_the_selected_peri
     assert _read("operating_income_ratio", "Year below", "14")[0] is True
     assert _read("operating_income", "Year above", "-5")[0] is True
     assert _read("diluted_eps", "Quarter above", "0")[0] is True
+
+
+def test_prompt_distance_uses_the_same_precision_as_the_rule_and_never_infers_good_or_bad():
+    hit, text, _ = _read("operating_income_ratio", "Year below", "14")
+    assert hit and "0.666667 percentage points below threshold" in text
+    assert "Gap narrowed from 18.166667 percentage points" in text
+    assert "Gap widened from 10 USD" in _read("revenue", "Quarter above", "110")[1]
+    assert "Gap" not in _read("revenue", "Quarter above", "120")[1]
+    assert "0.01 USD per share above threshold" in _read("diluted_eps", "Year above", "0.65")[1]
+    hit, text, _ = _read("operating_income_ratio", "Year below", "13.333333")
+    assert not hit and "At threshold" in text and "Gap" not in text
 
 
 def test_missing_quarter_or_superseded_annual_never_replaces_a_requested_period():

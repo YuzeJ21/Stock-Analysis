@@ -1,5 +1,8 @@
 """Read-only comparison of held issuers at their own verified periodic filing times."""
-from decimal import Decimal
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, localcontext
+import functools
 from hashlib import sha256
 
 from src import holdings_review as view
@@ -11,7 +14,9 @@ from src.holdings_concentration import stock_exposure
 from src.holdings_earnings_review import quarter_cells
 from src.holdings_event_moves import event_moves, filing_window, render_contributions, render_filing_moves
 from src.holdings_events_ui import _last_report
-from src.holdings_expectations import _direct_quarter, expectation_review, render_estimate_context
+from src.holdings_expectations import (
+    _BASES, _direct_quarter, _income_effects, expectation_review, prior_year_estimate_basis, render_estimate_context,
+)
 from src.holdings_fundamentals import (
     _amount, _inventory, _review, _source_retained, latest_snapshot, quarter_sources, reconcile_period,
 )
@@ -54,8 +59,8 @@ def _quarterly_review(st, issuer, signal, snapshot, inventory, latest, now):
     previous = None
     st.markdown(f"**{issuer.ticker} · Quarterly thesis review**")
     st.text("My thesis · " + signal.thesis, width="stretch")
-    if signal.condition:
-        st.text("What would change my view · " + signal.condition, width="stretch")
+    if signal.condition_at:
+        st.text(f"Test saved {signal.condition_at:%Y-%m-%d %H:%M:%S} UTC · {signal.condition}", width="stretch")
     if len(after) > 4:
         st.caption(f"Showing the most recent 4 of {len(after)} quarterly periods accepted after review.")
     for end in dict.fromkeys(ends):
@@ -65,15 +70,27 @@ def _quarterly_review(st, issuer, signal, snapshot, inventory, latest, now):
             previous = None
             continue
         quarter = report.period
+        test = ()
+        if signal.condition_at:
+            if signal.condition_at >= report.accepted_at:
+                test = ("At or after acceptance",)
+            elif signal.condition_at.date().isoformat() >= end:
+                test = ("Quarter end to filing",)
+            else:
+                test = ("Before quarter end",)
         rows.append((end, "At review" if report.accepted_at <= signal.baseline else "After review",
-                     *quarter_cells(report, previous)))
+                     *test, *quarter_cells(report, previous)))
         if quarter.accession != latest["accession"]:
             sources.append(quarter)
         previous = quarter
     if not rows:
         return
-    columns = ("Quarter end", "SEC timing", "Revenue", "QoQ", "Operating margin", "Change", "Net income")
+    timing = ("Test saved",) if signal.condition_at else ()
+    columns = ("Quarter end", "SEC timing", *timing, "Revenue", "QoQ", "Operating margin", "Change", "Net income")
     st.html(view._wrap(view._table(f"{issuer.ticker} · Quarterly thesis review", columns, rows)))
+    if signal.condition_at:
+        st.caption("Test saved compares your current condition with each quarter end date and SEC acceptance "
+                   "in UTC. Results may have been announced before filing.")
     st.caption("Reconstructed from saved USD statements. At review means the SEC had accepted that quarter "
                "by your last thesis or review. Changes require adjacent quarters on the same basis. "
                "Opening this comparison leaves your review date unchanged.")
@@ -108,23 +125,214 @@ def _confirmed_comparison(issuer, review, period, anchor, inventory, check, stat
             and review.source_url == period.source_url and original_period_filing(checked, period.end) == anchor)
 
 
-def daily_result_targets(reports, profile, snapshots, inventories, checks, coverage, incomplete, now):
+@dataclass(frozen=True)
+class DailyResult:
+    end: str
+    receipt: str
+    revenue_yoy: float | None
+    margin_change: float | None
+    operating_miss: bool = False
+    inside_despite_miss: tuple[str, ...] = ()
+    assessments: tuple[tuple[str, str], ...] = ()
+    accepted_at: datetime | None = None
+    source_url: str = ""
+
+    @property
+    def revenue_declined(self):
+        return self.revenue_yoy is not None and round(self.revenue_yoy, 2) < 0
+
+    @property
+    def margin_declined(self):
+        return self.margin_change is not None and self.margin_change < 0
+
+
+def _operating_changes(period):
+    growth = None if period.revenue_label == REVENUE_LABELS["SalesRevenueGoodsNet"] else period.revenue_yoy_pct
+    # The queue and the detailed review must agree at the displayed precision.
+    delta = None
+    if period.prior_operating_margin_pct is not None and period.operating_margin_pct is not None:
+        delta = round(period.operating_margin_pct - period.prior_operating_margin_pct, 2) or 0
+    return growth, delta
+
+
+def _profit_drivers(st, companies, available, inventories, checks, coverage, now):
+    """Bridge comparable operating income without inferring profit from rounded margins."""
+    from src.holdings_scenarios import scenario_rate
+
+    if not st.checkbox("Explain year-over-year operating profit changes", key="hp-post-profit"):
+        return
+    rows, inputs, sources, offsets = [], [], [], []
+    for key, (period, anchor, _) in available.items():
+        base = period.prior_operations
+        if not base or not period.comparison_window or period.prior_operating_margin_pct is None:
+            continue
+        checked = _checked_inventory(companies[key], inventories.get(key), checks.get(key, {}), coverage[key], now)
+        if not checked or original_period_filing(checked, period.end) != anchor:
+            continue
+        comparative = period.form == "10-K" and period.accession == base.accession
+        if comparative:
+            if period.source_url != period.prior_source:
+                continue
+        else:
+            prior = original_period_filing(checked, period.prior_end)
+            if (not prior or prior["accession"] != base.accession or prior["form"] != period.form
+                    or _utc_timestamp(prior["accepted_at"]) >= _utc_timestamp(anchor["accepted_at"])):
+                continue
+        ticker = key[0]
+        with localcontext() as ctx:
+            ctx.prec = 60
+            amounts = base.revenue, base.operating_income, period.revenue, period.operating_income
+            old_sales, old_profit, sales, profit = (Decimal(str(value)) for value in amounts)
+            revenue, margin = _income_effects(old_sales, old_profit, sales, profit)
+            delta = profit - old_profit
+            needed, difference = 100 * old_profit / sales, -100 * delta / sales
+            source = f"{period.prior_end} · 10-K comparative" if comparative else period.prior_end
+            rows.append((ticker, source, period.end, view.exact_usd(old_profit), view.exact_usd(profit),
+                         *(view.exact_usd(v, signed=True) for v in (revenue, margin, delta)),
+                         view.pct(needed, signed=False), scenario_rate(difference, " pp")))
+            inputs.append((ticker, view.exact_usd(old_sales), view.exact_usd(sales),
+                           view.pct(100 * old_profit / old_sales, signed=False), view.pct(100 * profit / sales, signed=False)))
+            if revenue > 0 and delta <= 0 and old_profit > 0:
+                offsets.append(ticker)
+        sources.append((key, period, comparative))
+    st.caption(f"Comparable operating profit for {len(rows)} of {len(companies)} holdings. "
+               "Each needs matching definitions and positive revenue in both periods. A 10-K comparative "
+               "uses last year's amounts as presented in the latest filing.")
+    if not rows:
+        return
+    columns = ("Holding", "Year ago", "Period end", "Prior profit", "Profit now", "Revenue effect", "Margin effect",
+               "Profit change", "Margin to match prior profit", "Needed − reported")
+    st.html(view._wrap(view._table("Operating profit drivers", columns, rows)))
+    st.caption("The revenue effect holds last year’s operating margin fixed. The remaining change is the margin "
+               "effect. The last two columns hold reported revenue fixed and ask what margin would match last "
+               "year’s operating profit. A negative difference means the reported margin already exceeded it.")
+    if offsets:
+        st.caption(f"{', '.join(offsets)} · Lower margins absorbed all the benefit of higher sales. "
+                   "What changed in costs, pricing or product mix?")
+    with st.expander("Check sales, operating margins and filings"):
+        fields = ("Holding", "Prior sales", "Sales now", "Prior margin", "Margin now")
+        st.html(view._wrap(view._table("Operating profit inputs", fields, inputs)))
+        for (ticker, cik), period, comparative in sources:
+            if not comparative:
+                st.link_button(f"{ticker} · {period.form} · {period.prior_end}", period.prior_source,
+                               key=f"hp-profit-prior-{cik}")
+            label = " · Both years" if comparative else ""
+            st.link_button(f"{ticker} · {period.form} · {period.end}{label}", period.source_url, key=f"hp-profit-{cik}")
+
+
+def _checked_tests(reviews, profile, root, now, prior=None):
+    """Use the same private evidence for both screens during one render, including unavailable tests."""
+    if not profile.confirmed or profile.unmatched or not _private_evidence_available():
+        return {}
+    from src.holdings_operating_test import operating_tests
+
+    tests = dict(prior or {})
+    needed = [f.entry for review in reviews for f in review.figures if f.entry.measure_ref and f.entry not in tests]
+    if needed:
+        matched = operating_tests(needed, root, now=now)
+        tests.update((entry, matched.get(entry)) for entry in needed)
+    return tests
+
+
+def _forecast_windows(entries):
+    """An overlapping estimate with different fiscal dates is unresolved, not an absent forecast."""
+    windows = {}
+    for entry in entries:
+        windows.setdefault((entry.ticker, entry.sec_cik), set()).add((entry.start, entry.end))
+    return windows
+
+
+def _overlaps_forecast(windows, key, period):
+    return any(start <= period.end and end >= period.start for start, end in windows.get(key, ()))
+
+
+def prepare_daily_results(reports, profile, snapshots, inventories, checks, coverage, incomplete, now, project_root,
+                          entries):
     """Only offer a shortcut when the prompted quarter is the one the results panel can display."""
-    targets = {}
+    eligible = {}
     held = {p.identity for p in profile.positions}
+    locked = _forecast_windows(entries)
     for issuer, item, _ in reports or ():
         key = issuer.ticker, issuer.sec_cik
         review = item.estimates
-        if key not in held or key in incomplete or not review or not review.figures:
+        if key not in held or key in incomplete or coverage.get(key) != "Checked":
+            continue
+        if not review and not (item.first_review or item.baseline):
             continue
         inventory = inventories.get(key)
         period, anchor, _ = _filing(issuer, snapshots.get(key), inventory, "quarterly", now)
-        if period and _confirmed_comparison(issuer, review, period, anchor, inventory, checks.get(key, {}),
-                                            coverage[key], now):
-            # Recheck the exact locked conditions and results without copying owner text into the shortcut.
-            receipt = sha256(repr(review.figures).encode()).hexdigest()
-            targets[key] = period.end, profile.revision, snapshots[key]["snapshot_id"], inventory["packet_digest"], receipt
+        if not period:
+            continue
+        # Leave earlier results and unresolved checks in Research. Neither scores a distinct later quarter.
+        if (review and review.end < period.start
+                and (review.accepted_at is None or review.accepted_at < _utc_timestamp(anchor["accepted_at"]))):
+            review = None
+        if review:
+            if not _confirmed_comparison(issuer, review, period, anchor, inventory, checks.get(key, {}),
+                                         coverage[key], now):
+                continue
+        else:
+            checked = _checked_inventory(issuer, inventory, checks.get(key, {}), coverage[key], now)
+            if (_overlaps_forecast(locked, key, period) or not checked
+                    or original_period_filing(checked, period.end) != anchor
+                    or (item.baseline and _utc_timestamp(anchor["accepted_at"]) <= item.baseline)):
+                continue
+        eligible[key] = (review, period, anchor, item.baseline)
+    operating = _checked_tests((r for r, *_ in eligible.values() if r), profile, project_root, now)
+    # Results without a forecast need no assessment lookup, so both views can reuse the same checked quarter.
+    context = operating, profile, snapshots, inventories, project_root, now
+    declines = _daily_targets({k: item for k, item in eligible.items() if not item[0]}, *context, {})
+    matched = {k: item for k, item in eligible.items() if item[0]}
+
+    def resolve(cache):
+        # Read Notes after a potential confirmation, or before following a shortcut from the prior render.
+        return declines | _daily_targets(matched, *context, cache)
+
+    return resolve, operating, declines
+
+
+def _daily_targets(eligible, operating, profile, snapshots, inventories, root, now, cache):
+    from src.holdings_estimate_outcomes import assessment_state
+
+    targets = {}
+    show_assessments = profile.confirmed and not profile.unmatched and _private_evidence_available()
+    for key, (review, period, anchor, baseline) in eligible.items():
+        figures = review.figures if review else ()
+        linked = [(f, operating.get(f.entry)) for f in figures if f.entry.measure_ref]
+        missed = [f for f, test in linked if test and test.met is False]
+        inside = tuple(f.label for f in missed if f.entry.low_usd and not f.entry.range_distance(f.reported))
+        assessments = tuple(
+            (f.label, assessment_state(f, anchor, root, now, cache, operating=operating.get(f.entry)))
+            for f in figures if show_assessments and f.entry.thesis_ref)
+        # Recheck exact sources without copying private wording into the shortcut.
+        scope = (profile.revision, latest_snapshot(snapshots[key])["snapshot_id"], inventories[key]["packet_digest"],
+                 figures, baseline, period.prior_end, period.prior_source,
+                 tuple(test.receipt if test else None for _, test in linked))
+        target = DailyResult(period.end, sha256(repr(scope).encode()).hexdigest(), *_operating_changes(period),
+                             bool(missed), inside, assessments, _utc_timestamp(anchor["accepted_at"]), period.source_url)
+        if figures or target.revenue_declined or target.margin_declined:
+            targets[key] = target
     return targets
+
+
+@dataclass(frozen=True)
+class _PeerFiling:
+    end: str
+    accepted_at: datetime
+    source_url: str
+
+
+def _unforecasted_peers(companies, available, entries, declines, inventories, checks, coverage, now):
+    """Select by evidence only. A positive or already reviewed quarter can challenge a linked decline."""
+    locked = _forecast_windows(entries)
+    peers = {}
+    for key, (period, anchor, _) in available.items():
+        if key in declines or _overlaps_forecast(locked, key, period):
+            continue
+        checked = _checked_inventory(companies[key], inventories.get(key), checks.get(key, {}), coverage[key], now)
+        if checked and original_period_filing(checked, period.end) == anchor:
+            peers[key] = _PeerFiling(period.end, _utc_timestamp(anchor["accepted_at"]), period.source_url)
+    return peers
 
 
 def _estimate_comparisons(companies, available, entries, snapshots, inventories, checks, coverage, now):
@@ -151,11 +359,20 @@ def _estimate_comparisons(companies, available, entries, snapshots, inventories,
     return reviews, matched
 
 
-def _estimate_table(st, companies, available, estimates, matched, entries, root, now):
-    from src.holdings_estimate_outcomes import assessment_state
+def _estimate_table(st, companies, available, estimates, matched, entries, root, now, operating, cache):
+    from src.holdings_estimate_outcomes import _assessment_record
 
-    rows, bridges, cache = [], [], {}
+    periods = {(*key, period.end) for key, (period, _, _) in available.items()}
+    eligible = [e for e in entries if (e.ticker, e.sec_cik, e.end) in periods and _utc_timestamp(e.saved_at) <= now]
+    total = len(eligible)
+    if not total:
+        return {}
+    assessments = {}
+    rows, bridges = [], []
+    if cache is None:
+        cache = {}
     show_tests = any(f.entry.review_when for key in matched for f in estimates[key].figures)
+    show_operating = any(f.entry.measure_ref for key in matched for f in estimates[key].figures)
     for key, review in estimates.items():
         if key not in matched:
             continue
@@ -164,20 +381,27 @@ def _estimate_table(st, companies, available, estimates, matched, entries, root,
         for figure in review.figures:
             test = "—"
             entry = figure.entry
+            result = operating.get(entry)
+            condition = result.status if result else ("Unavailable" if entry.measure_ref else "—")
+            state, record = _assessment_record(figure, anchor, root, now, cache, operating=result)
+            if record:
+                assessments[entry] = record
             if entry.review_when:
-                state = "Met" if entry.test_result(figure.reported) else "Not met"
-                test = f"{entry.review_when} {view.exact_usd(Decimal(entry.review_usd))} · {state}"
+                triggered = "Met" if entry.test_result(figure.reported) else "Not met"
+                test = f"{entry.review_when} {view.exact_usd(Decimal(entry.review_usd))} · {triggered}"
             rows.append((issuer.ticker, period.end, figure.label, figure.locked, view.exact_usd(figure.target),
                          view.exact_usd(figure.reported), view.exact_usd(figure.difference, signed=True),
                          *((test,) if show_tests else ()),
-                         assessment_state(figure, anchor, root, now, cache)))
+                         *((condition,) if show_operating else ()),
+                         state))
         if bridge := review.income_bridge():
             bridges.append((issuer.ticker, period.end, bridge))
     if rows:
         title = "Results vs my estimates"
         st.markdown(f"**{title}**")
         columns = ("Holding", "Quarter end", "Figure", "Locked UTC", "My estimate", "Reported", "Difference",
-                   *(("Locked test",) if show_tests else ()), "My assessment")
+                   *(("Locked test",) if show_tests else ()), *(("Operating test",) if show_operating else ()),
+                   "My assessment")
         st.html(view._wrap(view._table(title, columns, rows)))
         if show_tests:
             st.caption("Met means the reported amount crossed your review threshold. Your thesis and assessment "
@@ -186,15 +410,23 @@ def _estimate_table(st, companies, available, estimates, matched, entries, root,
                    "Difference is reported USD minus your estimate. Each row requires a current SEC check "
                    "and matching 10-Q dates and US GAAP figure. Select a holding below to inspect its filing.")
         states = [r[-1] for r in rows]
+        if show_operating:
+            st.caption("Operating tests use your original conditions and saved readings. "
+                       f"{states.count('Check test')} assessments need operating evidence first.")
         done, pending = states.count("Confirmed"), states.count("Open")
-        periods = {(*key, period.end) for key, (period, _, _) in available.items()}
-        total = sum((e.ticker, e.sec_cik, e.end) in periods and _utc_timestamp(e.saved_at) <= now for e in entries)
         progress = (f"{done} of {done + pending} eligible assessments confirmed · {pending} open"
                     if done + pending else "No eligible assessments")
         st.caption(f"{progress} · "
                    f"{states.count('Check Notes')} to verify in Notes · {states.count('No thesis link')} without a "
                    f"thesis link · {total - len(rows)} unmatched or held. Counts cover estimates for the displayed "
                    "quarters. Confirmation records your review, regardless of whether the assumption held.")
+    else:
+        st.caption(f"0 of {total} locked estimates verified · {total} unmatched or held for the displayed quarters. "
+                   "Check filing status, fiscal dates and accounting definitions in Financials.")
+        for ticker, cik, end in sorted(periods):
+            labels = [_BASES[e.basis] for e in eligible if (e.ticker, e.sec_cik, e.end) == (ticker, cik, end)]
+            if labels:
+                st.caption(f"{ticker} · {end} · {', '.join(labels)}")
     if bridges:
         st.markdown("**How revenue and margin affected the income gap**")
         for ticker, end, bridge in bridges:
@@ -212,6 +444,7 @@ def _estimate_table(st, companies, available, estimates, matched, entries, root,
         st.caption("Margin is the listed income figure divided by revenue. The revenue effect holds the margin "
                    "implied by your two estimates fixed. The margin effect includes rounding. "
                    "Check the filing for the underlying causes.")
+    return assessments
 
 
 def _newer_results(issuer, raw, check, status, now):
@@ -375,7 +608,8 @@ def _release_history(st, companies, summaries, coverage, pairs, snapshots, inven
 
 def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, benchmarks, *,
                          coverage, incomplete, entries, reports, result, now, project_root, summaries=None,
-                         timing_available=False, versions=None, sources=None):
+                         timing_available=False, versions=None, sources=None, daily_tests=None, assessment_cache=None,
+                         declines=None):
     if not _private_evidence_available() or profile.unmatched or not issuers:
         return
     held = {p.identity for p in profile.positions}
@@ -390,7 +624,7 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
         kind = "quarterly" if mode == "Direct quarters" else "annual"
         business_first = st.checkbox("Hide price moves in this review", key="hp-post-business-first",
                                      help="Compare the business with your expectations before revealing the "
-                                          "market reaction. This setting affects only Post-earnings review.")
+                                          "market reaction. This also removes valuation changes from Daily research.")
         move_labels = () if business_first else ("1 session", "5 sessions")
 
         def weight(keys):
@@ -402,6 +636,13 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
         signals = {(i.ticker, i.sec_cik): item for i, item, _ in reports or () if item.baseline}
         if sources is None:
             sources = quarter_sources(snapshots, versions)
+
+        @functools.cache
+        def year_ago(entry):
+            identity = entry.ticker, entry.sec_cik
+            return prior_year_estimate_basis(companies[identity], [entry], sources.get(identity),
+                                             inventories.get(identity), now)
+
         rows, available, gaps, newer = [], {}, {}, []
         margins, results = {}, {}
         for key, issuer in companies.items():
@@ -432,13 +673,9 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                     newer.append(key)
                 else:
                     timing = "On or before"
-            growth = None if period.revenue_label == REVENUE_LABELS["SalesRevenueGoodsNet"] else period.revenue_yoy_pct
-            delta = None
-            if period.prior_operating_margin_pct is not None:
-                # Keep the portfolio count consistent with the displayed percentage points.
-                delta = round(period.operating_margin_pct - period.prior_operating_margin_pct, 2) or 0
-                if status == "Checked":
-                    margins[key] = delta
+            growth, delta = _operating_changes(period)
+            if delta is not None and status == "Checked":
+                margins[key] = delta
             rows.append((issuer.ticker, period.end, view.pct(growth), view.pct(period.operating_margin_pct, signed=False),
                          view.pct(delta, unit=" pp"), _amount(period.net_income), _amount(period.diluted_eps),
                          *(view.pct(m.change) for m in moves),
@@ -472,6 +709,8 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
         labels = ("Holding", "Period end", "Revenue YoY", "Operating margin", "Margin YoY", "Net income", "Diluted EPS",
                   *move_labels, "vs thesis or review", "SEC check")
         st.html(view._wrap(view._table("Post-earnings comparison", labels, rows)))
+        if margins:
+            _profit_drivers(st, companies, available, inventories, checks, coverage, now)
         for gap in gaps.values():
             st.caption(gap)
         missing = [k for k in gaps if coverage[k] == "Checked" and k not in incomplete]
@@ -491,10 +730,18 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                              expanded=not available or any(later for _, _, later in pairs.values()))
         if not available:
             return
-        estimates, matched = {}, set()
-        if kind == "quarterly" and entries:
+        estimates, matched, operating = {}, set(), {}
+        declines = {k: d for k, d in (declines or {}).items() if k in available
+                    and available[k][0].end == d.end and available[k][0].source_url == d.source_url
+                    and _utc_timestamp(available[k][1]["accepted_at"]) == d.accepted_at}
+        peers = {}
+        if kind == "quarterly" and profile.confirmed and summaries and entries is not None:
+            peers = _unforecasted_peers(companies, available, entries, declines, inventories, checks, coverage, now)
+        compare_quarters = kind == "quarterly" and bool(entries or declines or peers)
+        if compare_quarters:
             estimates, matched = _estimate_comparisons(companies, available, entries, sources, inventories,
                                                       checks, coverage, now)
+            operating = _checked_tests((estimates[k] for k in matched), profile, project_root, now, daily_tests)
             estimate_panel = st.container()
         windows = [(key, label, move) for key, (_, _, moves) in available.items()
                    for label, move in zip(move_labels, moves, strict=True) if not move.reason]
@@ -541,16 +788,20 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
             st.caption(f"SEC acceptance was {timing} your last thesis or review on {baseline:%Y-%m-%d %H:%M:%S} UTC.")
             if kind == "quarterly" and key in newer:
                 _quarterly_review(st, issuer, signals[key], sources[key], inventories.get(key), anchor, now)
+        guidance_review = None
         if coverage[key] == "Checked":
             if kind == "quarterly":
                 from src.holdings_guidance import render_guidance_review
-                render_guidance_review(st, issuer, period, estimates.get(key) if key in matched else None,
-                                       sources[key], inventories.get(key), checks.get(key, {}), now, project_root)
+                verified = estimates.get(key) if key in matched else None
+                guidance_review = render_guidance_review(st, issuer, period, verified, sources[key],
+                                                         inventories.get(key), checks.get(key, {}), now, project_root)
                 if profile.confirmed:
                     checked = _checked_inventory(issuer, inventories.get(key), checks.get(key, {}), coverage[key], now)
                     if checked and original_period_filing(checked, period.end) == anchor:
                         from src.holdings_business_history import render_quarter_measures
-                        render_quarter_measures(st, project_root, key, period, accepted, now)
+                        render_quarter_measures(st, project_root, key, period, accepted, now, verified,
+                                                profile_revision=profile.revision,
+                                                evidence=(snapshots[key]["snapshot_id"], checked["packet_digest"]))
             reading = next((r for i, _, r in reports or () if (i.ticker, i.sec_cik) == key), None)
             if reading and reading[0] is not None and reading[2] == period.source_url:
                 status = "met" if reading[0] else "not met"
@@ -559,6 +810,8 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
             if comparison.accepted_at == accepted:
                 if key in matched:
                     from src.holdings_earnings_challenge import render_challenge
+                    from src.holdings_operating_test import render_operating_replay
+                    render_operating_replay(st, ((f, operating.get(f.entry)) for f in comparison.figures))
                     render_challenge(st, issuer, comparison, sources[key], inventories[key], now,
                                      entries=entries, project_root=project_root)
                 else:
@@ -570,24 +823,52 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                     st.text("My estimate · " + line, width="stretch")
                     if figure.entry.review_when:
                         st.caption(figure.entry.test_label(figure.reported if key in matched else None,
-                                                           today=now.date()))
+                                                           today=now.date(), accepted_at=comparison.accepted_at))
                     if figure.entry.low_usd:
                         outcome = figure.entry.range_result(figure.reported) if key in matched else "Check filing first"
                         st.caption(f"{figure.entry.range_label} · {outcome}")
                     thesis = render_estimate_context(st, figure.entry, project_root, cache)
+                    if key in matched and figure.entry.measure_ref:
+                        from src.holdings_operating_test import render_operating_test
+                        render_operating_test(st, figure, operating.get(figure.entry))
                     if key in matched:
                         from src.holdings_explanation_search import render_explanation_search
                         evidence = snapshots[key]["snapshot_id"], inventories[key]["packet_digest"]
-                        render_explanation_search(st, figure, (summaries or {}).get(key), anchor, now, evidence)
+                        render_explanation_search(st, figure, (summaries or {}).get(key), anchor, now,
+                                                  (*evidence, profile.revision), operating=operating.get(figure.entry),
+                                                  year_ago=year_ago, guidance_review=guidance_review)
                     if thesis and key in matched:
                         from src.holdings_estimate_outcomes import render_estimate_outcome
                         render_estimate_outcome(st, figure, thesis, anchor, profile=profile, evidence=evidence,
-                                                project_root=project_root, now=now)
+                                                inventory=inventories[key], project_root=project_root, now=now,
+                                                operating=operating.get(figure.entry))
             if comparison.gap:
                 st.caption(comparison.gap)
         # Populate the earlier comparison after any confirmed assessment has been read back.
-        if matched:
+        rising = None
+        if compare_quarters:
             with estimate_panel:
-                _estimate_table(st, companies, available, estimates, matched, entries, project_root, now)
+                from src.holdings_estimate_exposure import render_estimate_exposure
+                from src.holdings_expectations import _lesson_at_lock
+                from src.holdings_growth_review import compare_saved_growth
+                assessments = _estimate_table(st, companies, available, estimates, matched, entries, project_root,
+                                              now, operating, assessment_cache)
+                valuation = functools.partial(compare_saved_growth, companies.values(), profile, checks, versions,
+                                              inventories=inventories, coverage=coverage, now=now,
+                                              project_root=project_root, state=st.session_state)
+
+                def lesson_source(entry):
+                    identity = entry.ticker, entry.sec_cik
+                    return _lesson_at_lock(entry, companies[identity], entries, sources.get(identity),
+                                           inventories.get(identity), now, project_root)
+
+                eligible = matched | declines.keys() | peers.keys()
+                rising = render_estimate_exposure(
+                    st, companies, estimates, matched, profile, result, business_first=business_first,
+                    root=project_root, summaries=summaries, now=now, anchors={k: available[k][1] for k in eligible},
+                    valuation=valuation if versions else None, operating=operating, assessments=assessments,
+                    quarters={k: available[k][0] for k in eligible}, lesson_source=lesson_source, year_ago=year_ago,
+                    declines=declines, peers=peers)
         if not business_first:
             render_filing_moves(st, issuer, period.form, accepted, moves)
+        return rising

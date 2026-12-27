@@ -8,7 +8,7 @@ from src.holdings_concentration import stock_exposure
 from src.holdings_event_moves import render_estimate_moves
 from src.holdings_expectations import ExpectationReview, expectation_review, expectations
 from src.holdings_fundamentals import _inventory
-from src.holdings_kpi_review import preferences, threshold_evidence
+from src.holdings_kpi_review import CheckedThreshold, preferences, review_threshold
 from src.monitor_brief import note_query, research_values
 from src.research_thesis_journal import _parse_timestamp
 from src.verified_workbench_evidence import _private_evidence_available, accession_counts
@@ -20,13 +20,16 @@ class ReviewSignals:
     thesis: str = ""
     decision: str = ""
     condition: str = ""
+    condition_at: datetime | None = None
     challenge: str = ""
     observed: str = ""
     documents: list = field(default_factory=list)
     reasons: list = field(default_factory=list)
     estimates: ExpectationReview | None = None
     prior_kpi: tuple[str, str] | None = None
+    threshold: CheckedThreshold | None = None
     gap: str = ""
+    first_review: bool = False
 
 
 def _recorded(entry):
@@ -78,7 +81,7 @@ def review_signals(issuer, follow, inventory, *, now):
             journal.profile_key != "local" or journal.ticker != issuer.ticker)):
         return ReviewSignals(gap="Verify the private journal.")
     if not journal or not journal.current_thesis:
-        return ReviewSignals(gap="Write a thesis to start comparing evidence.")
+        return ReviewSignals(gap="Write a thesis to start comparing evidence.", first_review=True)
     thesis, decision = journal.current_thesis, journal.latest_thesis_review
     baseline = _recorded(decision or thesis)
     if baseline > now or _recorded(thesis) > baseline:
@@ -89,13 +92,14 @@ def review_signals(issuer, follow, inventory, *, now):
     elif decision and not follow.journal_due and decision.evidence_direction in {
             "requires_review", "insufficient_evidence"}:
         item.reasons.append("Open review")
+    condition = latest_thesis_item(thesis, journal.invalidation_conditions, now)
+    if condition:
+        item.condition, item.condition_at = condition.summary, _recorded(condition)
     for note in reversed(journal.entries):
         if note.entry_id == thesis.entry_id:
             break
         if note.thesis_id != thesis.thesis_id or _recorded(note) > now:
             continue
-        if note.entry_type == "invalidation" and not item.condition:
-            item.condition = note.summary
         if (note.entry_type == "evidence" and note.evidence_direction == "conflicting"
                 and _recorded(note) > baseline and not item.challenge):
             item.challenge = note.summary
@@ -128,12 +132,12 @@ def review_signals(issuer, follow, inventory, *, now):
 def overview_expectations(st, project_root):
     """Read one private record for the calendar and thesis prompts in this render."""
     if not _private_evidence_available():
-        return ()
+        return None
     try:
         return expectations(project_root)[0]
     except (OSError, ValueError, RecursionError):
         st.warning("Saved expectations could not be verified. The calendar and review prompts exclude them.")
-        return ()
+        return None
 
 
 def render_intelligence(st, issuers, rows, inventories, result, *, now, confirmed, snapshots, entries, project_root,
@@ -141,7 +145,7 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
     if (result["historical"] or result.get("history_unverified") or not _private_evidence_available()):
         return
     try:
-        choices, rules, _ = preferences(project_root)
+        choices, rules, revision = preferences(project_root)
     except (OSError, ValueError, RecursionError):
         choices, rules = {}, {}
         st.warning("KPI thresholds could not be verified. The review count excludes them.")
@@ -154,10 +158,7 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
             continue
         follow = follows[issuer]
         item = review_signals(issuer, follow, inventories.get(key), now=now)
-        first_review = follow.note_status != "unavailable" and (
-            not follow.journal or (follow.journal.profile_key == "local" and follow.journal.ticker == issuer.ticker
-                                   and not follow.journal.current_thesis))
-        if entries and (item.baseline or first_review):
+        if entries and (item.baseline or item.first_review):
             item.estimates = expectation_review(issuer, entries, snapshots.get(key), inventories.get(key),
                                                now=now, baseline=item.baseline, incomplete=key in prior_checks)
             if item.estimates:
@@ -170,8 +171,9 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
             if key in prior_checks:
                 reading = (None, "Refresh filings before checking the KPI. The latest check is incomplete.", None)
             else:
-                reading, item.prior_kpi = threshold_evidence(
-                    issuer, choices[key], rules[key], snapshots.get(key), inventories.get(key), now.date())
+                reading, item.prior_kpi, item.threshold = review_threshold(
+                    issuer, choices[key], rules[key], snapshots.get(key), inventories.get(key),
+                    checks.get(key, {}), (coverage or {}).get(key), now, revision)
             if reading[0]:
                 item.reasons.append("KPI threshold met")
             elif reading[0] is None:
@@ -218,6 +220,15 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
                     st.text(text, width="stretch")
                     if hit is False:
                         st.caption("Threshold not met at the displayed observation.")
+                    elif hit and not item.threshold:
+                        st.caption("Saved KPI only. Verify the current filing and saved research before using "
+                                   "the result to revisit a shared assumption.")
+                    elif hit and item.baseline:
+                        accepted = item.threshold.accepted
+                        timing = "after" if accepted > item.baseline else "on or before"
+                        st.caption(f"SEC accepted the filing {timing} your thesis or review · "
+                                   f"{accepted:%Y-%m-%d %H:%M} UTC. This compares against your current rule. "
+                                   "Does the result address the condition you wrote?")
                     if link:
                         st.link_button("Open KPI filing", link, key="hp-intel-kpi-" + issuer.sec_cik)
                     if item.prior_kpi and item.prior_kpi[1] != link:
@@ -227,8 +238,9 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
                     st.caption(f"Last thesis or review · {item.baseline:%Y-%m-%d %H:%M} UTC"
                                + (f" · {item.decision}" if item.decision else ""))
                     st.text(item.thesis, width="stretch")
-                    if item.condition:
-                        st.text("Revisit if · " + item.condition, width="stretch")
+                    if item.condition_at:
+                        st.text(f"Revisit if · {item.condition}\nTest saved {item.condition_at:%Y-%m-%d %H:%M:%S} UTC",
+                                width="stretch")
                     if item.challenge:
                         st.text("Latest conflicting evidence · " + item.challenge, width="stretch")
                     if item.observed:

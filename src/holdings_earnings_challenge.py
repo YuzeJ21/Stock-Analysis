@@ -4,9 +4,11 @@ from hashlib import sha256
 
 from src import holdings_review as view
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
-from src.holdings_estimate_outcomes import _previous_lesson, lesson_reference
+from src.holdings_estimate_outcomes import _previous_lesson, lesson_reference, render_other_assessment
 from src.holdings_expectations import _INCOME, _direct_quarter, _income_effects, prior_year_estimate_basis
+from src.holdings_forecast_revision import ForecastRevision, year_ago_reasoning
 from src.holdings_fundamentals import latest_snapshot
+from src.holdings_measure_guidance import similar_quarter_length
 from src.holdings_scenarios import scenario_rate
 
 
@@ -130,6 +132,12 @@ def _revision_result(st, figure):
                      view.exact_usd(gap, signed=True), view.exact_usd(abs(gap))))
     columns = ("Same quarter", "Quarter end", figure.label, "Reported", "Gap", "Absolute error")
     st.html(view._wrap(view._table("Same-quarter forecast revision", columns, rows)))
+    revision = ForecastRevision(initial, figure.target)
+    if initial != figure.target:
+        path = revision.path(figure.reported)
+        if path == "moved away":
+            path += " from"
+        st.caption(f"The revision {path} the reported result. " + revision.test())
     saved = figure.error_saved(initial)
     if saved:
         direction = "reduced" if saved > 0 else "increased"
@@ -145,8 +153,9 @@ def _recall(st, issuer, comparison, entries, snapshot, inventory, now, root):
         entry = current.entry
         locked = _utc_timestamp(entry.saved_at)
         try:
-            prior = _previous_lesson(issuer, entries, snapshot, inventory, root=root, cutoff=now,
-                                     start=_iso_date(entry.start), basis=entry.basis, locked_at=locked)
+            context = dict(root=root, cutoff=now, start=_iso_date(entry.start), end=_iso_date(entry.end),
+                           basis=entry.basis, locked_at=locked, reference=entry.lesson_ref)
+            prior = _previous_lesson(issuer, entries, snapshot, inventory, **context)
         except (ValueError, OSError, RecursionError):
             st.caption("The earlier assessment could not be verified. Check Notes.")
             continue
@@ -158,16 +167,23 @@ def _recall(st, issuer, comparison, entries, snapshot, inventory, now, root):
             continue
         old, row, url = prior
         st.markdown(f"**{current.label} · What had I planned to test?**")
-        st.text(f"Lesson recorded {row.reviewed_at[:10]} · {row.learning}", width="stretch")
+        judgment = row.outcome_state.replace("_", " ").capitalize()
+        st.text(f"{old.label} · {judgment} · Lesson recorded {row.reviewed_at[:10]} · {row.learning}", width="stretch")
         _revision_result(st, current)
         if entry.reason:
             st.text(f"Assumption locked {entry.saved_at[:10]} · {entry.reason}", width="stretch")
+        st.link_button(f"Lesson source · {entry.ticker} · {current.label} · 10-Q ended {old.entry.end}", url,
+                       key="hp-lesson-source-" + row.outcome_id)
+        if not similar_quarter_length(old.entry, _iso_date(entry.start), _iso_date(entry.end)):
+            st.caption("Quarter lengths differ by more than 14 days. Compare the two estimates for the current "
+                       "quarter separately from the earlier lesson.")
+            continue
+        if entry.lesson_ref:
+            render_other_assessment(st, issuer, entries, snapshot, inventory, prior, context)
         headers, rows, note = _lesson_comparison(old, current)
         st.html(view._wrap(view._table("Forecast gaps before and after a lesson", headers, rows)))
         if note:
             st.caption(note)
-        st.link_button(f"Lesson source · {entry.ticker} · {current.label} · 10-Q ended {old.entry.end}", url,
-                       key="hp-lesson-source-" + row.outcome_id)
         if old.difference > 0 and current.difference > 0:
             prompt = "Both estimates were below the reported figures. Did the same assumption recur?"
         elif old.difference < 0 and current.difference < 0:
@@ -222,8 +238,10 @@ def render_challenge(st, issuer, comparison, snapshot, inventory, now, *, entrie
             st.text("Year over year · " + explanation[0], width="stretch")
             st.caption("Revenue and margin effects add to the operating change. The remainder is the change "
                        "in reported income less the operating change. Its components need separate review.")
-    for figure, _ in verified.values():
+    for figure, previous in verified.values():
         entry = figure.entry
+        if check := year_ago_reasoning(entry, previous, reported=figure.reported):
+            st.text(f"{figure.label} · {check}", width="stretch")
         if entry.alternative:
             locked = _utc_timestamp(entry.saved_at)
             st.text(f"My competing explanation · {figure.label} · Locked {locked:%Y-%m-%d %H:%M UTC}\n"

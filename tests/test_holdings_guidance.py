@@ -166,6 +166,8 @@ def test_post_earnings_uses_only_guidance_on_file_before_the_lock(tmp_path, port
 
     html = table()
     assert "On file at estimate lock" in html and "Same time as lock" in html and "Recorded after lock" in html
+    assert html.count("Published earlier") == 2
+    assert any("publication" in c.value and "unavailable at lock" in c.value for c in app.caption)
     assert "$2.00 above" in html and "$5.00 above" in html and "$1.00 above" in html
     assert html.count("Within range") == 1
     assert any("Lower bound +$18.00" in t.value and "Upper bound +$4.00" in t.value for t in app.text)
@@ -174,6 +176,7 @@ def test_post_earnings_uses_only_guidance_on_file_before_the_lock(tmp_path, port
     assert "$126.00" in threshold and "above" in threshold
     assert "My absolute error $3.00" in threshold and "Boundary error $5.00" in threshold
     assert "$2.00 closer" in threshold
+    assert "Same side · Gap underestimated by $3.00" in threshold
     separation = next(t.value for t in app.text if "Ranges at lock" in t.value)
     assert "Overlap $123.00 to $125.00" in separation and "Only my range" in separation
     assert "My width $7.00" in separation and "Guidance width $15.00" in separation
@@ -222,6 +225,64 @@ def test_outside_guidance_uses_nearest_boundary_and_preserves_exact_half_cents()
     assert "above" in test(replace(row, high=row.low), Decimal(115))
 
 
+@pytest.mark.parametrize("target,actual,description", [
+    ("135", "128", "Same side · Gap overestimated by $7.00"),
+    ("135", "130", "Same side · Gap overestimated by $5.00"),
+    ("135", "141", "Same side · Gap underestimated by $6.00"),
+    ("109.99", "109.995", "Same side · Gap overestimated by $0.005"),
+    ("100", "101", "Same side · Gap overestimated by $1.00"),
+    ("100", "90", "Same side · Gap underestimated by $10.00"),
+    ("105", "105", "Exact estimate"),
+    ("100", "110", "Inside guidance"),
+    ("130", "110", "Inside guidance"),
+    ("100", "125", "Inside guidance"),
+    ("130", "109", "Opposite side"),
+    ("100", "126", "Opposite side"),
+])
+def test_guidance_departure_distinguishes_the_side_from_the_size_and_boundary_error(target, actual, description):
+    result = guidance._boundary_test(_guide(), Decimal(target), Decimal(actual))
+    assert description in result
+    if (target, actual) == ("135", "128"):
+        assert "$4.00 farther" in result
+    if (target, actual) == ("135", "130"):
+        assert "Same absolute error" in result
+
+
+def test_reissued_guidance_starts_a_new_comparison_only_after_it_is_on_file(tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+    from test_holdings_expectations import ENTRY
+
+    _refresh(review, portfolio[1], review[1][KEY])
+    first = replace(_guide(), saved_at="2025-07-16T00:00:00Z")
+    withdrawal = replace(first, published="2025-08-01", saved_at="2025-08-01T14:00:00Z",
+                         low="", high="", withdrawn=True, source="https://example.org/withdrawal")
+    reissue = replace(first, published="2025-08-05", saved_at="2025-08-05T14:00:00Z",
+                      low="128", high="129", source="https://example.org/reissue")
+    records = [first, withdrawal, reissue]
+    guidance._validate(records)
+    entry = replace(ENTRY, basis=first.basis, usd="127", saved_at="2025-07-20T12:00:00Z")
+    monkeypatch.setattr(guidance, "saved_guidance", lambda root: (tuple(records), (1,)))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: (entry,))
+    app = _open(tmp_path)
+    _render(app)
+    html = next(h.proto.body for h in app.get("html") if "Revenue guidance at estimate lock" in h.proto.body)
+    assert "$2.00 above" in html and "$5.00 above" in html and "$1.00 above" in html
+    assert not any("Latest range vs" in t.value for t in app.text)
+    assert any("withdrawal interrupted" in c.value for c in app.caption)
+    assert {b.proto.url for b in app.get("link_button") if b.label.startswith("Guidance ")} == {
+        first.source, withdrawal.source, reissue.source}
+    records.append(replace(reissue, published="2025-08-15", saved_at="2025-08-16T14:00:00Z",
+                           low="129", high="131", source="https://example.org/update"))
+    entry = replace(entry, saved_at="2025-08-06T14:00:00Z")
+    _render(app)
+    assert any("Lower bound +$1.00" in t.value and "Upper bound +$2.00" in t.value for t in app.text)
+    assert not any("withdrawal interrupted" in c.value for c in app.caption)
+    records[-1] = replace(records[-1], saved_at="2025-09-30T00:00:00Z")
+    _render(app)
+    assert not any("Latest range vs" in t.value for t in app.text)
+    assert any("recorded on or after quarter end" in c.value for c in app.caption)
+
+
 def test_guidance_midpoint_does_not_confuse_range_expansion_with_precision():
     first = replace(_guide(), saved_at="2025-07-16T00:00:00Z")
     last = replace(first, published="2025-08-01", saved_at="2025-08-02T00:00:00Z", low="100", high="135")
@@ -236,6 +297,8 @@ def test_guidance_midpoint_does_not_confuse_range_expansion_with_precision():
     assert "without a closer midpoint" not in detail(low="125", high="134.99")
     assert "Midpoint absolute error $12.50 to $0.005" in detail(low="125", high="134.99")
     assert "Midpoint absolute error $12.50 to $0.00" in detail(low="130", high="130")
+    assert "Same bounds" in detail(low="110.00", high="125.0")
+    assert "Same bounds" not in detail(low="111", high="126")
     assert not detail(saved_at="2025-09-30T00:00:00Z")
     assert not detail(low="", high="", withdrawn=True)
     assert not guidance._revision_detail([first], Decimal("130"))
@@ -327,18 +390,55 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
     assert "Midpoint error saved" in html and "$0.00" in html and "−$5.00" in html
     assert any("without a closer midpoint" in t.value for t in app.text)
     assert any("1 of 2 comparable quarters" in c.value and "1 of 2 revised quarters" in c.value for c in app.caption)
+    assert any("Both ranges 0 · First only 1 · Latest only 1 · Neither 0" in c.value for c in app.caption)
+    assert any("2025-09-30 · Above the original ceiling" in c.value for c in app.caption)
+    assert any("2025-06-30 · Above the revised ceiling" in c.value for c in app.caption)
+
     def departures():
         return "".join(h.proto.body for h in app.get("html") if "Outside guidance at lock" in h.proto.body)
 
     comparison = departures()
     assert all(s in comparison for s in ("2025-06-30", "2025-09-30", "$125.00", "$121.00",
-                                          "Closer by $3.00", "Farther by $1.00"))
+                                          "Closer by $3.00", "Farther by $1.00", "Inside guidance",
+                                          "Same side · Gap underestimated by $2.00"))
     assert all(s not in comparison for s in ("2024-09-30", "2025-03-31", "$126.00", "$135.00"))
     assert any("1 closer · 1 farther · 0 tied" in w.value for w in app.caption)
     assert len([w for w in app.get("link_button") if w.label.startswith("Boundary source")]) == 2
+    assert any("Midpoint error fell in 0 of 2" in c.value for c in app.caption)
+    with monkeypatch.context() as other:
+        # A changed intermediate range was followed by a return to the original bounds.
+        rows = (*saved[0][:-1], replace(saved[0][-1], low="110.00", high="125.0"))
+        other.setattr(guidance, "saved_guidance", lambda root: (rows, saved[1]))
+        assert "Same bounds" in table() and departures() == comparison
+        assert any("0 of 2 comparable quarters" in c.value and "0 of 1 revised quarters" in c.value
+                   for c in app.caption)
+        assert any("Same bounds" in t.value for t in app.text)
+    earlier, later = forecasts_saved[0][-2:]
+    entries = [replace(earlier, reason="Retention rose. <script>inert</script>", alternative="Timing shifted."),
+               replace(later, saved_at="2025-07-15T22:00:00+00:00")]
+    monkeypatch.setattr(guidance, "expectations", lambda root: (tuple(entries), None))
+
+    def coverage():
+        table()
+        return " ".join(w.value for w in app.caption if "personal estimates" in w.value or "No guidance" in w.value)
+
+    status = coverage()
+    assert "1 of 2 quarters paired" in status and "1 outside" in status and "0 inside" in status
+    assert "No guidance before lock · 2025-09-30" in status
+    assert "$121.00" in departures() and "$125.00" not in departures()
+    assert any(entries[0].reason in t.value and entries[0].alternative in t.value for t in app.text)
+    assert not any(entries[0].reason in t.value for t in app.markdown)
+    entries[:] = [replace(later, usd="125"), replace(earlier, sec_cik="0000099999")]
+    status = coverage()
+    assert "1 of 2 quarters paired" in status and "0 outside" in status and "1 inside" in status
+    assert any("No matching estimate · 2025-06-30" in w.value for w in app.caption)
+    assert not departures() and not any(w.label.startswith("Boundary source") for w in app.get("link_button"))
+    entries.clear()
+    assert "0 of 2 quarters paired" in coverage() and not departures()
     checks[KEY]["filing_comparison_incomplete"] = True
     held = table()
     assert "Closer" not in held and "Farther" not in held and held.count("Check 10-Q") == 2
+    assert not any("First only" in c.value for c in app.caption)
     assert not any("Midpoint absolute error" in t.value for t in app.text)
     assert not departures() and not any("1 closer" in w.value for w in app.caption)
     assert forecasts.expectations(tmp_path) == forecasts_saved

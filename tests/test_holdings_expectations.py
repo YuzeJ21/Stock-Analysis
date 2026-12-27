@@ -45,7 +45,8 @@ def _app():
     state["hp-expectations"] = True
     render_expectations(st, state.issuers, state.snapshots, today=state.today, profile_key="local",
                         inventories=state.get("inventories", {}), project_root=Path(state.root),
-                        incomplete=state.get("incomplete", set()))
+                        incomplete=state.get("incomplete", set()), checks=state.get("checks"),
+                        confirmed=state.get("confirmed", False), coverage=state.get("coverage"))
 
 
 def _open(root, today, snapshots=None, issuers=(FICT,)):
@@ -313,6 +314,130 @@ def test_continue_a_quarter_in_the_same_session_without_retyping_dates_or_carryi
     assert review.expectations(tmp_path)[0] == (ENTRY, replace(ENTRY, basis="Revenues", usd="120"))
 
 
+def test_draft_compares_a_loss_to_no_change_with_exact_ties_and_strict_review_conditions():
+    from src.holdings_forecast_revision import year_ago_challenge
+
+    draft = replace(ENTRY, usd="-2", low_usd="-2.01", high_usd="-1", review_when="Below", review_usd="-2.01")
+    note = year_ago_challenge(draft, Decimal("-2.01"))
+    assert "above −$2.005" in note and "either estimate" in note
+    assert "Within my range" in note and "Review condition not met" in note
+    assert "Review condition met" in year_ago_challenge(draft, Decimal("-2.02"))
+    assert "tie at the lower bound" in year_ago_challenge(draft, Decimal("-2.02"))
+    assert "same as last year" in year_ago_challenge(draft, Decimal("-2"))
+    note = year_ago_challenge(replace(draft, review_when="", review_usd=""), Decimal("0"))
+    assert "below −$1.00" in note and "tie at the upper bound" in note
+    assert "USD 1 above my range" in note and "Review condition" not in note
+
+
+def test_written_forecast_checks_signed_amount_range_and_actual_without_supplying_a_cause():
+    from src.holdings_forecast_revision import year_ago_reasoning
+
+    row = replace(ENTRY, reason="Net income will grow YoY.", alternative="Net income will fall YoY.",
+                  usd="-8", low_usd="-9", high_usd="-7", review_when="Below", review_usd="-7")
+    prior = Decimal("-7")
+    note = year_ago_reasoning(row, prior)
+    assert "Assumption Up" in note and "Alternative Down" in note and "Estimate Down" in note
+    assert "excludes an increase" in note and "without triggering your review condition" in note
+    wider = replace(row, high_usd="-6.99", review_usd="-6.99")
+    note = year_ago_reasoning(wider, prior)
+    assert "excludes" not in note and "without triggering" not in note
+    note = year_ago_reasoning(row, prior, reported=Decimal("0"))
+    assert "Filed Up" in note and "only the assumption" in note and "without triggering" not in note
+    assert "neither" in year_ago_reasoning(row, prior, reported=prior)
+    same = replace(row, alternative="I expect net income to rise year over year.")
+    assert "cannot distinguish" in year_ago_reasoning(same, prior)
+    assert "cannot distinguish" in year_ago_reasoning(same, prior, reported=Decimal("-6"))
+    assert "excludes a decrease" in year_ago_reasoning(
+        replace(row, reason=row.alternative, alternative="", usd="1", low_usd="0", high_usd="3"), Decimal(0))
+    assert not year_ago_reasoning(replace(row, basis="ProfitLoss"), prior)
+    assert not year_ago_reasoning(replace(row, reason="Net income will grow.", alternative="Margins will fall YoY."), prior)
+
+
+def test_forecast_preview_keeps_written_direction_aligned_through_lock(tmp_path, monkeypatch):
+    import test_online_research_tools
+    import test_reported_earnings
+    from test_holdings_event_estimates import LOCKED, TARGET
+
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: LOCKED)
+    monkeypatch.setattr(test_online_research_tools, "NOW", LOCKED)
+    monkeypatch.setattr(test_reported_earnings, "NOW", LOCKED)
+    context = _context()
+    app = _open(tmp_path, LOCKED.date(), {KEY: _snapshot(context)})
+    app.session_state["inventories"] = {KEY: context["filing_inventory"]}
+    app.date_input[0].set_value(date.fromisoformat(TARGET.start))
+    app.date_input[1].set_value(date.fromisoformat(TARGET.end)).run()
+    app.text_input[0].set_value("12")
+    app.text_input[1].set_value("Net income will rise YoY.")
+    app.text_input[2].set_value("Net income will fall YoY.")
+
+    def submit(label):
+        next(b for b in app.button if b.label == label).click().run()
+        assert not app.exception
+
+    submit("Preview before locking")
+    assert any("Assumption Up" in t.value and "Estimate Down" in t.value and "disagree" in t.value for t in app.text)
+    app.text_input[1].set_value("Net income will fall YoY.")
+    submit("Save my expectation")
+    assert not _path(tmp_path).exists() and "Preview before locking" in _text(app)
+    submit("Preview before locking")
+    assert any("cannot distinguish" in t.value for t in app.text)
+    app.text_input[2].set_value("Net income will grow YoY.")
+    submit("Save my expectation")
+    assert not _path(tmp_path).exists()
+    submit("Preview before locking")
+    assert any("Assumption Down" in t.value and "Alternative Up" in t.value for t in app.text)
+    submit("Save my expectation")
+    locked, = review.expectations(tmp_path)[0]
+    assert locked.reason == "Net income will fall YoY." and locked.alternative == "Net income will grow YoY."
+
+
+def test_year_ago_amount_in_a_standalone_preview_must_still_match_at_lock(tmp_path, monkeypatch):
+    import test_online_research_tools
+    import test_reported_earnings
+    from test_holdings_earnings_review import _retained
+    from test_holdings_event_estimates import LOCKED, TARGET
+
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: LOCKED)
+    monkeypatch.setattr(test_online_research_tools, "NOW", LOCKED)
+    monkeypatch.setattr(test_reported_earnings, "NOW", LOCKED)
+    context = _context()
+    saved = _snapshot(context)
+    app = _open(tmp_path, LOCKED.date(), {KEY: saved})
+    app.session_state["inventories"] = {KEY: context["filing_inventory"]}
+    app.date_input[0].set_value(date.fromisoformat(TARGET.start))
+    app.date_input[1].set_value(date.fromisoformat(TARGET.end)).run()
+    app.text_input[0].set_value("14")
+
+    def submit(label):
+        next(b for b in app.button if b.label == label).click().run()
+        assert not app.exception
+
+    submit("Preview before locking")
+    assert any("+7.69%" in h.proto.body for h in app.get("html"))
+    assert any("above $13.50" in t.value and "last year" in t.value for t in app.text)
+    app.text_input[0].set_value("12")
+    submit("Save my expectation")
+    assert not _path(tmp_path).exists() and "Preview before locking" in _text(app)
+    assert app.text_input[0].value == "12"
+    submit("Preview before locking")
+    assert any("below $12.50" in t.value for t in app.text)
+    app.text_input[0].set_value("14")
+    submit("Preview before locking")
+    changed = _context()
+    changed["business_trend"]["reported_earnings"]["quarterly:2025-09-30"]["fields"]["net_income"]["value"] = 12
+    app.session_state["snapshots"] = {KEY: _retained(saved, changed)}
+    submit("Save my expectation")
+    assert not _path(tmp_path).exists() and "Preview before locking" in _text(app)
+    assert app.text_input[0].value == "14"
+    submit("Preview before locking")
+    assert not any("+7.69%" in h.proto.body for h in app.get("html"))
+    assert not any("closer than last year" in t.value for t in app.text)
+    submit("Save my expectation")
+    assert app.success and review.expectations(tmp_path)[0][0].usd == "14"
+
+
 def test_check_an_unsaved_estimate_with_a_locked_counterpart_and_prior_year(tmp_path, monkeypatch):
     import test_online_research_tools
     import test_reported_earnings
@@ -342,9 +467,11 @@ def test_check_an_unsaved_estimate_with_a_locked_counterpart_and_prior_year(tmp_
     table = preview()
     assert all(s in table for s in ("Draft", "156", "130", "Net income", "2026-06-15", "-100.00%", "-5 to 4"))
     assert any("Prior year 10.00%" in t.value and "−10.00 pp" in t.value for t in app.text)
+    assert any("below $6.50" in t.value and "USD 9 above my range" in t.value for t in app.text)
     assert any("000000123425000003/report.htm" in b.proto.url for b in app.get("link_button"))
     app.session_state["incomplete"] = {KEY}
     assert "-100.00%" not in preview()
+    assert not any("below $6.50" in t.value for t in app.text)
     assert any("My implied margin · 0.00%" in t.value and "Prior year" not in t.value for t in app.text)
     app.text_input[0].set_value("8")
     assert not preview() and app.warning
@@ -399,6 +526,132 @@ def test_draft_revenue_checks_the_latest_guidance_and_range_without_creating_a_l
     rows[:] = [replace(row, basis="SalesRevenueNet")]
     assert "Guidance at preview" not in preview()
     assert not any(b.proto.url == row.source for b in app.get("link_button"))
+
+
+@pytest.mark.parametrize("basis", ["Revenues", "NetIncomeLoss"])
+def test_forecast_preview_recalls_only_exact_period_operating_guidance_and_rechecks_withdrawals(
+        tmp_path, monkeypatch, basis):
+    from datetime import timedelta
+    from src import holdings_business_store as store
+    from test_holdings_business_store import _outlook
+    from test_holdings_event_estimates import LOCKED, TARGET
+    from test_holdings_profile import _load
+
+    tracked = _held(tmp_path)
+    sheet = _load(tmp_path, tracked)
+    clock = [LOCKED - timedelta(minutes=30)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+    monkeypatch.setattr(review, "_now", lambda: clock[0])
+
+    def append(draft):
+        clock[0] += timedelta(seconds=1)
+        store.save_measure_guidance(tmp_path, replace(draft, saved_at=clock[0].isoformat()),
+                                    profile_revision=sheet.revision, revision=store.load_measure_guidance(tmp_path)[1])
+
+    target = replace(_outlook(), start=TARGET.start, end=TARGET.end, published="2026-06-01",
+                     excerpt="Company target <script>inert</script>.", saved_at=clock[0].isoformat())
+    append(target)
+    append(replace(target, start="2026-07-02", metric="Other period", excerpt="Other period."))
+    app = _open(tmp_path, LOCKED.date())
+    next(s for s in app.selectbox if s.label == "US GAAP figure").select(basis).run()
+    app.date_input[0].set_value(date.fromisoformat(TARGET.start))
+    app.date_input[1].set_value(date.fromisoformat(TARGET.end))
+    app.text_input[0].set_value("99")
+    app.text_input[1].set_value("Customer funding holds up.")
+
+    def preview():
+        next(b for b in app.button if b.label == "Preview before locking").click().run()
+        assert not app.exception and not _path(tmp_path).exists()
+        return "".join(n.proto.body for n in app.get("html") if "Operating guidance at preview" in n.proto.body)
+
+    assert not preview()  # Provisional holdings never open the private operating history.
+    app.session_state["confirmed"] = True
+    clock[0] += timedelta(minutes=1)
+    table = preview()
+    assert "Net deposits" in table and "-20 to 0" in table and "Other period" not in table
+    assert any(target.excerpt in t.value for t in app.text)
+    assert not any(target.excerpt in m.value for m in app.markdown)
+    assert any(w.proto.url == target.source for w in app.get("link_button"))
+    append(replace(target, low="", high="", withdrawn=True, published="2026-06-12", excerpt="Outlook withdrawn."))
+    clock[0] += timedelta(minutes=1)
+    app.button[0].click().run()
+    assert not app.exception and not _path(tmp_path).exists() and "Guidance changed" in _text(app)
+    assert app.text_input[0].value == "99" and app.text_input[1].value == "Customer funding holds up."
+    assert "Withdrawn" in preview()
+    append(replace(target, start="2026-10-01", end="2026-12-31"))
+    clock[0] = LOCKED
+    app.button[0].click().run()
+    assert not app.exception and app.success
+    assert review.expectations(tmp_path)[0] == (replace(TARGET, basis=basis, usd="99", reason="Customer funding holds up."),)
+    assert len(store.load_measure_guidance(tmp_path)[0]) == 4
+
+
+@pytest.mark.parametrize("change", ["new", "withdrawn", "revised", "unrelated", "direct"])
+def test_save_rechecks_the_exact_previewed_guidance_under_the_private_lock(tmp_path, monkeypatch, change):
+    from datetime import timedelta
+    from src import holdings_guidance as guidance
+    from src.holdings_profile import load_position_profile
+    from test_holdings_event_estimates import LOCKED, TARGET
+
+    tracked = _held(tmp_path)
+    profile = load_position_profile("local", tracked, project_root=tmp_path)
+    clock = [LOCKED - timedelta(minutes=3)]
+    monkeypatch.setattr(review, "_now", lambda: clock[0])
+    monkeypatch.setattr(guidance, "_now", lambda: clock[0])
+    row = guidance.Guidance(*KEY, TARGET.start, TARGET.end, TARGET.basis, "2026-06-01", "140", "150", False,
+                            "Initial range.", "https://example.org/initial", clock[0].isoformat())
+    if change != "new":
+        guidance._save(tmp_path, profile.revision, None, row)
+    clock[0] += timedelta(minutes=1)
+    app = _open(tmp_path, LOCKED.date())
+    next(s for s in app.selectbox if s.label == "US GAAP figure").select(TARGET.basis).run()
+    app.date_input[0].set_value(date.fromisoformat(TARGET.start))
+    app.date_input[1].set_value(date.fromisoformat(TARGET.end))
+    app.text_input[0].set_value("156")
+    app.text_input[1].set_value("Unit growth.")
+
+    def submit(label="Save my expectation"):
+        next(b for b in app.button if b.label == label).click().run()
+        assert not app.exception
+
+    if change != "direct":
+        submit("Preview before locking")
+    if change == "unrelated":
+        # Editing the estimate or just the range invalidates a comparison with active guidance.
+        app.text_input[0].set_value("148")
+        submit()
+        assert not _path(tmp_path).exists() and "Preview before locking" in _text(app)
+        submit("Preview before locking")
+        assert any("Within range" in t.value for t in app.text)
+        app.text_input[-2].set_value("144")
+        app.text_input[-1].set_value("160")
+        submit()
+        assert not _path(tmp_path).exists() and "Preview before locking" in _text(app)
+        app.text_input[-2].set_value("")
+        app.text_input[-1].set_value("")
+        app.text_input[0].set_value("156.00")
+        submit("Preview before locking")
+        app.text_input[0].set_value("156")
+    clock[0] += timedelta(minutes=1)
+    update = replace(row, published="2026-06-14", wording="Updated guidance.", high="165")
+    if change == "withdrawn":
+        update = replace(update, low="", high="", withdrawn=True, wording="Withdrawn.")
+    elif change == "unrelated":
+        update = replace(update, start="2026-10-01", end="2026-12-31")
+    guidance._save(tmp_path, profile.revision, guidance.saved_guidance(tmp_path)[1], update)
+    saved = guidance.saved_guidance(tmp_path)
+    clock[0] = LOCKED
+    submit()
+    if change not in ("direct", "unrelated"):
+        assert not _path(tmp_path).exists() and "Guidance changed" in _text(app)
+        assert app.text_input[0].value == "156" and app.text_input[1].value == "Unit growth."
+        submit()
+        assert not _path(tmp_path).exists()
+        submit("Preview before locking")
+        assert any(update.wording in w.value for w in app.text)
+        submit()
+    assert app.success and review.expectations(tmp_path)[0] == (replace(TARGET, reason="Unit growth."),)
+    assert guidance.saved_guidance(tmp_path) == saved
 
 
 def test_no_open_dates_inferred_for_missing_sold_changed_or_expired_holdings(tmp_path, monkeypatch):

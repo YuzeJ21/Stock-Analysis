@@ -89,6 +89,18 @@ class PositionChange:
                 Decimal(str(self.before.shares)) if self.before else Decimal(0))
 
 
+def ambiguous_position_ids(identities):
+    """Find both sides of a symbol or issuer mismatch between individually valid position sheets."""
+    by_symbol, by_issuer, conflicts = {}, {}, set()
+    for identity in identities:
+        ticker, cik = identity
+        for group, key in ((by_symbol, ticker.replace(".", "-")), (by_issuer, cik)):
+            prior = group.setdefault(key, identity)
+            if prior != identity:
+                conflicts.update((prior, identity))
+    return conflicts
+
+
 def position_changes(before: PositionSnapshot, after: PositionSnapshot) -> tuple[PositionChange, ...]:
     """Compare recorded quantities and basis only. A missing row has zero recorded shares."""
     if not isinstance(before, PositionSnapshot) or not isinstance(after, PositionSnapshot) or before.as_of > after.as_of:

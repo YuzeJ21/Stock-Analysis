@@ -22,6 +22,13 @@ from src.verified_workbench_evidence import _private_evidence_available, _verifi
 
 
 @dataclass(frozen=True)
+class PriorOperations:
+    accession: str
+    revenue: float
+    operating_income: float
+
+
+@dataclass(frozen=True)
 class HoldingPeriod:
     kind: str
     start: str
@@ -47,6 +54,15 @@ class HoldingPeriod:
     prior_issue: str = ""
     prior_operating_margin_pct: float | None = None
     cash_bridge: CashBridge | None = None
+    prior_start: str | None = None
+    prior_operations: PriorOperations | None = None
+
+    @property
+    def comparison_window(self):
+        """Match both fiscal intervals before comparing changes across companies."""
+        if self.prior_source and self.prior_start and self.prior_end:
+            return self.form, self.start, self.end, self.prior_start, self.prior_end
+        return None
 
 
 def _earnings(context, period):
@@ -72,6 +88,72 @@ def _earnings(context, period):
 def _source_retained(period, saved, checked):
     """Recheck the filing that supplied a figure and the original period it describes."""
     return filing_versions_retained(saved, checked, period.kind, period.end, period.accession)
+
+
+def _eps_sources(saves):
+    """Skip expensive snapshot replay unless both kinds of evidence exist."""
+    candidates = {}
+    for save in saves:
+        context = save.get("context") if isinstance(save, Mapping) else None
+        if not isinstance(context, Mapping):
+            continue
+        trend = context.get("business_trend")
+        peer = context.get("peer_read_through")
+        amounts = isinstance(trend, Mapping) and bool(trend.get("reported_earnings"))
+        comparison = isinstance(peer, Mapping) and peer.get("status") == "research_comparison"
+        if amounts or comparison:
+            candidates[id(save)] = save, amounts, comparison
+    rows = candidates.values()
+    return rows if any(a for _, a, _ in rows) and any(p for _, _, p in rows) else ()
+
+
+def disputed_annual_eps(latest, retained, checked, cutoff):
+    """Cross-check two independently qualified EPS sources without filling gaps from another save."""
+    from src.holdings_valuation import _peer
+
+    scope = {k: latest[k] for k in ("ticker", "sec_cik", "profile_key")}
+    statements, multiples = {}, {}
+    invalid = (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, RecursionError)
+    for save, amounts, comparison in _eps_sources((latest, *retained)):
+        try:
+            context = save["context"]
+            observed = _timestamp(context["observed_at"])
+            if save is not latest:
+                if not observed <= _timestamp(save["saved_at"]) <= cutoff:
+                    continue
+                _validate_snapshot(save, scope=scope)
+            inventory = validated_filing_inventory(context["filing_inventory"], ticker=scope["ticker"],
+                                                   expected_cik=scope["sec_cik"], as_of=observed)
+            anchor = inventory["latest"]["annual"] if inventory else None
+            if (not anchor or anchor["form"] != "10-K" or anchor["amendment"]
+                    or not filing_versions_retained(inventory, checked, "annual", anchor["period_end"],
+                                                    anchor["accession"])):
+                continue
+            key = anchor["period_end"], anchor["accession"]
+        except invalid:
+            continue
+        if amounts:
+            try:
+                history = _verified_periods(context, as_of=observed, current_only=False)
+                for period in _verified_periods(context, as_of=observed, current_only=True):
+                    if (period.kind != "annual" or period.currency != "USD" or period.form != "10-K"
+                            or (period.end, period.accession) != key or period.filed != anchor["filed"]
+                            or period not in history):
+                        continue
+                    eps = _earnings(context, period).get("diluted_eps")
+                    if eps and eps["concept"] == "EarningsPerShareDiluted":
+                        statements.setdefault((*key, period.start), set()).add(eps["value"])
+            except invalid:
+                pass
+        if comparison:
+            try:
+                if view := _peer(context, inventory):
+                    subject = view["subject"]
+                    multiples.setdefault((*key, subject["period_start"]), set()).add(subject["eps"])
+            except invalid:
+                pass
+    return frozenset(k[:2] for k in statements.keys() & multiples.keys()
+                     if len(statements[k] | multiples[k]) > 1)
 
 
 def filing_versions_retained(saved, checked, kind, end, accession):
@@ -105,6 +187,22 @@ def _quarter_fields(context, quarter):
                              context["ticker"], context["sec_cik"])
 
 
+def _operating_disputes(period, other):
+    """A different original 10-K may repeat a prior year. Compare only equivalent facts."""
+    repeated = other.accession != period.accession
+    changed = period.duration != other.duration or period.currency != other.currency
+    if repeated and (changed or period.form != "10-K" or other.form != "10-K"):
+        return set()
+    conflicts = set()
+    for name in period.facts.keys() & other.facts.keys():
+        a, b = period.facts[name], other.facts[name]
+        if repeated and a.definition != b.definition:
+            continue
+        if changed or a != b:
+            conflicts.add(name)
+    return conflicts
+
+
 @dataclass(frozen=True)
 class QuarterSources:
     """One render only. Older saves can invalidate the latest figures but never supply missing ones."""
@@ -121,24 +219,28 @@ class QuarterSources:
                 observed, saved = _utc_timestamp(context["observed_at"]), _utc_timestamp(save["saved_at"])
                 if not observed or not saved or observed > saved:
                     continue
-                for q in _verified_periods(context, as_of=observed, current_only=False):
-                    if q.kind == "quarterly" and q.form in ("10-Q", "10-Q/A"):
-                        result.setdefault((q.end, q.accession), []).append(
-                            (saved, q, context["filing_inventory"], _quarter_fields(context, q)))
+                for period in _verified_periods(context, as_of=observed, current_only=False):
+                    if period.form in ("10-Q", "10-Q/A", "10-K", "10-K/A"):
+                        reader = _quarter_fields if period.kind == "quarterly" else _earnings
+                        result.setdefault((period.kind, period.end), []).append(
+                            (saved, period, context["filing_inventory"], reader(context, period)))
             except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
                 continue
         return result
 
     def disputed(self, period, context, checked, cutoff):
         conflicts = set()
-        current = period.facts | _quarter_fields(context, period)
-        for saved, other, inventory, earnings in self.observations.get((period.end, period.accession), ()):
+        reader = _quarter_fields if period.kind == "quarterly" else _earnings
+        current = reader(context, period)
+        for saved, other, inventory, earnings in self.observations.get((period.kind, period.end), ()):
             if saved > cutoff or not _source_retained(other, inventory, checked):
                 continue
-            earlier = other.facts | earnings
-            for field in current.keys() & earlier.keys():
+            conflicts.update(_operating_disputes(period, other))
+            if other.accession != period.accession:
+                continue
+            for field in current.keys() & earnings.keys():
                 if (other.start != period.start or other.currency != period.currency
-                        or earlier[field] != current[field]):
+                        or earnings[field] != current[field]):
                     conflicts.add(field)
         return frozenset(conflicts)
 
@@ -167,20 +269,25 @@ def checked_history(source, checked, today, *, cutoff=None):
     context = latest_snapshot(source)["context"]
     history = _verified_periods(context, as_of=_utc_timestamp(context["observed_at"]), current_only=False)
     disputes = {}
+    cutoff = cutoff or min(datetime.combine(today, time.max, tzinfo=timezone.utc), datetime.now(timezone.utc))
     if isinstance(source, QuarterSources):
-        cutoff = cutoff or min(datetime.combine(today, time.max, tzinfo=timezone.utc), datetime.now(timezone.utc))
         for period in history:
-            if period.kind == "quarterly" and (held := source.disputed(period, context, checked, cutoff)):
-                # A single filing can also supply the comparative quarter a year earlier.
+            if held := source.disputed(period, context, checked, cutoff):
+                # A single filing can also supply the comparative period a year earlier.
                 disputes[period.end, period.accession] = held
         history = [_without_disputes(p, disputes.get((p.end, p.accession))) for p in history]
+    if isinstance(context.get("business_trend"), Mapping) and context["business_trend"].get("reported_earnings"):
+        retained = source.retained if isinstance(source, QuarterSources) else ()
+        for key in disputed_annual_eps(latest_snapshot(source), retained, checked, cutoff):
+            disputes[key] = disputes.get(key, frozenset()) | {"diluted_eps"}
     return history, disputes
 
 
-def conflicting_facts(saves, checked, periods, cutoff):
+def conflicting_facts(saves, checked, periods, cutoff, *, annual_comparatives=False, independent_copies=False):
     """Compare the same filed facts across retained observations, even those without peer prices."""
     scope = dict(profile_key="local", ticker=checked["ticker"], sec_cik=checked["sec_cik"])
     expected = {(p.kind, p.accession, p.end): p for p in periods}
+    annual = {p.end: p for p in periods if annual_comparatives and p.form == "10-K"}
     conflicts = set()
     for save in saves:
         try:
@@ -190,12 +297,17 @@ def conflicting_facts(saves, checked, periods, cutoff):
                 continue
             for other in _verified_periods(context, as_of=observed, current_only=False):
                 target = expected.get((other.kind, other.accession, other.end))
-                if not target or not _source_retained(other, context["filing_inventory"], checked):
+                if not target and other.form == "10-K" and other.end in annual:
+                    target = annual[other.end]
+                if not target:
                     continue
-                for name in target.facts.keys() & other.facts.keys():
-                    if (other.start != target.start or other.currency != target.currency
-                            or other.facts[name] != target.facts[name]):
-                        conflicts.add((target.end, name))
+                # Two copies of one annual filing can disagree on the primary document.
+                # A separately verified copy can dispute a DCF input, never supply it.
+                saved = context["filing_inventory"]
+                same_filing = (independent_copies and other.kind == "annual" and other.accession == target.accession)
+                if not _source_retained(other, saved, saved if same_filing else checked):
+                    continue
+                conflicts.update((target.end, name) for name in _operating_disputes(target, other))
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError, IndexError, RecursionError):
             continue
     return conflicts
@@ -225,6 +337,8 @@ def reconcile_period(period, snapshot, checked, history, now):
     elif (period.prior_end, "operating_income") in conflicts:
         period = replace(period, prior_operating_margin_pct=None,
                          prior_issue="Saved copies disagree about prior operating income.")
+    if period.prior_operating_margin_pct is None:
+        period = replace(period, prior_operations=None)
     if any(end in (period.end, period.prior_end) and field in ("revenue", "cash_from_operations", "capital_expenditures")
            for end, field in conflicts):
         period = replace(period, cash_bridge=None)
@@ -256,7 +370,7 @@ def _period_row(context, period, history, checked, conflicts=()):
         return metrics[key].value if key in metrics else None
 
     matches = [p for p in history if _same_year_interval(p, period)]
-    growth = prior_end = prior_url = prior_margin = cash = None
+    growth = prior_start = prior_end = prior_url = prior_margin = cash = operations = None
     prior_issue = ""
     if len(matches) == 1:
         prior = matches[0]
@@ -269,7 +383,7 @@ def _period_row(context, period, history, checked, conflicts=()):
         elif "revenue" in metrics and old and current and old.definition == current.definition and old.value > 0:
             change = 100 * (current.value / old.value - 1)
             if isfinite(change):
-                growth, prior_end, prior_url = change, prior.end, prior.source_url
+                growth, prior_start, prior_end, prior_url = change, prior.start, prior.end, prior.source_url
                 margin = metrics.get("operating_income_ratio")
                 previous = _metrics((prior,))
                 cash = cash_bridge(previous, metrics)
@@ -277,6 +391,7 @@ def _period_row(context, period, history, checked, conflicts=()):
                 if (margin and earlier and earlier.definitions == margin.definitions
                         and isfinite(margin.value - earlier.value)):
                     prior_margin = earlier.value
+                    operations = PriorOperations(prior.accession, old.value, previous["operating_income"].value)
                     if cash:
                         first = _earlier_cash(prior, previous, history, context["filing_inventory"], checked)
                         cash = replace(cash, earlier=first)
@@ -286,7 +401,7 @@ def _period_row(context, period, history, checked, conflicts=()):
         metrics["revenue"].label if "revenue" in metrics else "Revenue", growth, prior_end, prior_url,
         value("operating_income"), value("operating_income_ratio"), value("cash_from_operations"),
         value("capital_expenditures"), value("cash_generation"), earnings.get("net_income", {}).get("value"),
-        earnings.get("diluted_eps", {}).get("value"), prior_issue, prior_margin, cash,
+        earnings.get("diluted_eps", {}).get("value"), prior_issue, prior_margin, cash, prior_start, operations,
     )
 
 
@@ -333,8 +448,9 @@ def _review(issuer, snapshot, profile_key, today, inventory):
                 if _source_retained(candidates[0], saved, checked):
                     conflicts = disputes.get((candidates[0].end, candidates[0].accession), ())
                     if conflicts:
-                        fields = ", ".join(sorted(f.replace("_", " ") for f in conflicts))
-                        holds.append(f"{label} · Retained copies disagree about {fields}.")
+                        fields = ", ".join(sorted("diluted EPS" if f == "diluted_eps" else f.replace("_", " ")
+                                                  for f in conflicts))
+                        holds.append(f"{label} · Saved sources disagree about {fields}.")
                     rows.append(_period_row(context, candidates[0], history, checked, conflicts))
                 else:
                     holds.append(f"{label} filing versions changed or are incomplete. Refresh statements.")

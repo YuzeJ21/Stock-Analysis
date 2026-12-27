@@ -34,6 +34,89 @@ def _append(root, profile, draft=READING, revision=None):
     return store.save_reading(root, draft, profile_revision=profile.revision, revision=revision)
 
 
+def _outlook():
+    return store.MeasureGuidance(*READING.identity, READING.metric, READING.definition, READING.unit, READING.timing,
+                                 "2026-04-01", "2026-06-30", "-20", "0", False, "2026-04-12",
+                                 "Deposits expected between minus twenty and zero.", READING.source, NOW.isoformat())
+
+
+def test_measure_guidance_uses_exact_units_public_dates_and_ordered_revisions():
+    first = _outlook()
+    assert first.series == READING.series and first.identity == READING.identity
+    point = replace(first, published="2026-04-13", low="0")
+    withdrawn = replace(point, low="", high="", withdrawn=True, published="2026-04-14")
+    other = replace(first, metric="Customers", unit="Count", low="10", high="20")
+    store._validate_guidance([first, other, point, withdrawn, replace(point, published="2026-05-01")])
+    for fields in (dict(high="-21"), dict(high="1e7"), dict(unit="Count"), dict(unit="Count", low="0.25"),
+                   dict(published=first.end, saved_at="2026-07-01T00:00:00Z"), dict(published="2026-05-16"),
+                   dict(withdrawn=True), dict(withdrawn=1), dict(source="https://example.org/x?q=private"),
+                   dict(start="2026-01-01"), dict(unit="Shares"), dict(low=""), dict(excerpt="")):
+        with pytest.raises(ValueError):
+            replace(first, **fields)
+    for rows in ([withdrawn], [first, withdrawn, replace(withdrawn, published="2026-05-01")], [point, first],
+                 [first, replace(point, published=first.published)], [first, replace(point, start="2026-04-02")],
+                 [first, replace(point, unit="USD")], [first, replace(point, timing="Quarter end")],
+                 [first, replace(point, definition="After refunds.")]):
+        with pytest.raises(ValueError):
+            store._validate_guidance(rows)
+
+
+def test_guidance_is_private_append_only_and_separate_from_readings(tmp_path, owner, monkeypatch):
+    tracked, profile, clock, path = owner
+    first = _outlook()
+    _append(tmp_path, profile)
+    original = path.read_bytes()
+    guidance = path.with_name(store._GUIDANCE_FILE)
+
+    def load():
+        return store.load_measure_guidance(tmp_path)
+
+    def save(row, revision=None, sheet=profile):
+        return store.save_measure_guidance(tmp_path, row, profile_revision=sheet.revision, revision=revision)
+
+    assert load() == ((), None)
+    with pytest.raises(ValueError):
+        save(READING)
+    with pytest.raises(ValueError):
+        _append(tmp_path, profile, first, store.load_readings(tmp_path)[1])
+    with pytest.raises(ValueError):
+        save(replace(first, sec_cik="0000002222"))
+    saved = save(first)
+    assert saved.saved_at == clock[0].isoformat() and guidance.stat().st_mode & 0o777 == 0o600
+    clock[0] += timedelta(seconds=1)
+    revised = replace(first, published="2026-05-01", high="10")
+    with pytest.raises(ValueError):
+        save(revised)
+    updated = save(revised, load()[1])
+    assert load()[0] == (saved, updated) and path.read_bytes() == original
+    clock[0] += timedelta(seconds=1)
+    sheet = _save(tmp_path, tracked, profile.positions, confirmed=False)
+    with pytest.raises(ValueError):
+        save(replace(first, published="2026-05-02"), load()[1], sheet)
+    intact = guidance.read_bytes()
+    monkeypatch.setenv("COMMERCIAL_RESEARCH_MODE", "true")
+    with pytest.raises(ValueError):
+        load()
+    with pytest.raises(ValueError):
+        save(first)
+    assert guidance.read_bytes() == intact and path.read_bytes() == original
+
+
+def test_new_reading_rechecks_the_guidance_used_for_dates_under_the_same_lock(tmp_path, owner):
+    _, profile, clock, path = owner
+    first = replace(_outlook(), start=READING.start, end=READING.end, published="2026-01-15")
+    saved = store.save_measure_guidance(tmp_path, first, profile_revision=profile.revision, revision=None)
+    clock[0] += timedelta(seconds=1)
+    revised = store.save_measure_guidance(tmp_path, replace(first, high="5", published="2026-03-14"),
+                                          profile_revision=profile.revision,
+                                          revision=store.load_measure_guidance(tmp_path)[1])
+    with pytest.raises(ValueError):
+        store.save_reading(tmp_path, READING, profile_revision=profile.revision, revision=None, guide=saved)
+    assert not path.exists()
+    record = store.save_reading(tmp_path, READING, profile_revision=profile.revision, revision=None, guide=revised)
+    assert store.load_readings(tmp_path)[0] == (record,)
+
+
 def test_validate_reported_units_quarter_dates_and_public_source():
     assert READING.series == ("Net deposits", "Cash received less withdrawals.", "USD millions", "During quarter")
     assert replace(READING, unit="Count", timing="Quarter end", amount="0", published=READING.end).amount == "0"

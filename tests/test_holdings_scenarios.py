@@ -62,6 +62,42 @@ def test_concentration_keeps_ties_explicit_and_limits_out_of_provisional_and_emp
     assert not scenario_concentration(before, {"AAA": Decimal(3)}, True, limits)
 
 
+def test_scenario_limit_crossing_uses_reranked_leaders_and_the_alert_rounding_boundary():
+    before = dict(AAA=Decimal(40), BBB=Decimal("30.005"), CCC=Decimal("29.995"))
+    after = dict(before, AAA=Decimal(20), BBB=Decimal("50.005"))
+    limits = {"largest": "40"}
+    html = scenario_concentration(before, after, True, limits)
+    assert "Scenario limit crossings" in html and "Newly above 40.00%" in html
+    # A weight of exactly 40.005% rounds to the saved limit.
+    assert "50.00% · BBB · 40.00%" in html and "50.01% · BBB · 40.01%" in html
+    assert "Within → above" in html
+    reverse = scenario_concentration(after, before, True, limits)
+    assert "Above → within" in reverse
+    assert "49.99% · BBB · 40.01%" in reverse and "50.00% · BBB · 40.00%" in reverse
+    assert "Scenario limit crossings" not in scenario_concentration(before, after, False, limits)
+    assert "Scenario limit crossings" not in scenario_concentration(before, after, True, {"largest": "55"})
+
+
+def test_scenario_limit_can_clear_then_return_between_two_above_endpoints():
+    before = dict(AAA=Decimal(60), BBB=Decimal(30), CCC=Decimal(10))
+    after = dict(before, AAA=Decimal(30), BBB=Decimal(60))
+    html = scenario_concentration(before, after, True, {"largest": "50", "top_two": "80"})
+    assert "Above at both ends 50.00%" in html and "Still above" not in html
+    assert html.count("Above → within") == html.count("Within → above") == 1
+    assert "33.31% · AAA · 50.01%" in html and "33.32% · AAA · 50.00%" in html
+    assert "66.68% · BBB · 50.00%" in html and "66.69% · BBB · 50.01%" in html
+    assert "Scenario limit crossings" not in scenario_concentration(before, after, True, {"largest": "44"})
+
+
+def test_scenario_top_two_can_meet_the_limit_on_only_one_step_with_a_tie():
+    before = dict(AAA=Decimal(4000), BBB=Decimal(5900), CCC=Decimal(100))
+    after = dict(before, BBB=Decimal(100), CCC=Decimal(5900))
+    html = scenario_concentration(before, after, True, {"top_two": "70"})
+    assert html.count("Above → within") == html.count("Within → above") == 1
+    assert html.count("50.00% · AAA + 1 of BBB, CCC (tied) · 70.00%") == 2
+    assert "49.99% · AAA + BBB · 70.01%" in html and "50.01% · AAA + CCC · 70.01%" in html
+
+
 @pytest.mark.parametrize("entry", ["", "   ", "NaN", "-100.01", "4.005", "15%", "1,000", "1e3", "inf", None])
 def test_blank_invalid_or_ambiguous_moves_never_count_as_zero(entry):
     with pytest.raises(ValueError):

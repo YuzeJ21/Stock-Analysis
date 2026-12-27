@@ -6,31 +6,38 @@ from math import isclose, isfinite
 from src import holdings_review as view
 from src.company_sec_online_preview import _iso_date
 from src.holdings_analytics import analyze_holdings
-from src.holdings_concentration import stock_exposure, stock_values, stock_weights
+from src.holdings_concentration import leading_weight, stock_exposure, stock_values, stock_weights
 from src.holdings_profile import positions_enabled
 from src.holdings_scenarios import (
     _hold, _scenario_key, scenario_concentration, scenario_dollars, scenario_rate, scenario_weight,
 )
 from src.holdings_valuation_bridge import (
-    _consistent_references, _dated, _ordinary_share, _retained, same_eps_split_history,
+    _consistent_references, _dated, _ordinary_share, _retained, closing_price_conflict, same_eps_split_history,
 )
-from src.holdings_valuation_monitor import _point
+from src.holdings_valuation import EPS_CONFLICT
+from src.holdings_valuation_monitor import _point, _point_review
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_filing_context import same_filing_metadata
 
 
-def _eligible(issuer, saves, check, inventory, today, incomplete):
+def _eligible(issuer, saves, check, inventory, today, incomplete, *, alert_only=False):
     """The Monitor close can corroborate a saved annual P/E, never establish one."""
     if (incomplete or not inventory or check.get("filing_status") != "checked"
             or check.get("filing_comparison_incomplete")):
         return None, "Refresh the filing check in Overview."
-    if not saves or not (latest := _point(issuer, saves[0], today, inventory)):
+    if not saves:
         return None, "Refresh financials with industry comparisons."
+    latest, disputes = _point_review(issuer, saves[0], today, inventory, saves)
+    if not latest:
+        return None, EPS_CONFLICT if disputes else "Refresh financials with industry comparisons."
     day, subject, anchor = latest
     context = saves[0]["context"]
     try:
+        # Only a P/E alert can recheck the threshold independently against both raw prices.
+        matching_close = (isclose(subject["price"], check["close"], rel_tol=1e-7) if alert_only else
+                          subject["price"] == check["close"] and not closing_price_conflict(subject, context))
         if (not 0 <= (today - day).days <= CURRENT_MAX_AGE_DAYS or subject["price_date"] != check["close_date"]
-                or not isclose(subject["price"], check["close"], rel_tol=1e-7)):
+                or not matching_close):
             return None, "Refresh the valuation and Monitor on the same close."
         if (not _retained(context["filing_inventory"], anchor) or not _retained(inventory, anchor)
                 or not _ordinary_share(context, subject) or not _consistent_references(context, subject, anchor)
@@ -51,7 +58,8 @@ def _eligible(issuer, saves, check, inventory, today, incomplete):
             prior_day, prior, filing = earlier
             same_basis = (same_filing_metadata(filing, anchor) and prior["eps"] == subject["eps"]
                           and prior["period_start"] == subject["period_start"])
-            if (prior_day > day or (prior_day == day and (not same_basis or prior["price"] != subject["price"]))
+            if (prior_day > day or (prior_day == day and (not same_basis or prior["price"] != subject["price"]
+                                                          or closing_price_conflict(prior, old["context"])))
                     or (filing["accession"] == anchor["accession"] and not same_basis)):
                 return None, "Resolve inconsistent saved closes or annual earnings."
             # A legacy close may lack coverage. A documented split after this EPS
@@ -142,7 +150,74 @@ def _break_even(cases, confirmed):
         return view._wrap(f'<h4>{title}</h4><div class="hp-cards">' + "".join(cards) + f"</div><small>{note}</small>")
 
 
-def _output(cases, complete, confirmed, limits):
+def _individual_limits(baskets, count, limit, label):
+    """Undo one input at a time, keeping the other input for that stock in effect."""
+    combined = baskets["Combined"]
+    before = sum(baskets["Start"].values())
+    leaders, weight = leading_weight(combined, count)
+    for name, current in combined.items():
+        for field, case in (("EPS", "P/E only"), ("P/E", "EPS only")):
+            value = baskets[case][name]
+            if value == current:
+                continue
+            alternate = combined | {name: value}
+            new_leaders, revised = leading_weight(alternate, count)
+            if (revised > limit) == (weight > limit):
+                continue
+            direction = "Above → within" if weight > limit else "Within → above"
+            change = (sum(alternate.values()) - before) * 100 / before
+            yield (f"{name} · {field}", label, f"{leaders} · {weight:.2f}%", f"{new_leaders} · {revised:.2f}%",
+                   direction, scenario_rate(change))
+
+
+def _concentration_cases(cases, pe_only, limits):
+    """Rerank every basket. The P/E-only case uses starting EPS, unlike the sequential dollar bridge."""
+    if not limits or len(cases) < 2 or not pe_only or pe_only.keys() != cases.keys():
+        return ""
+    baskets = {
+        "Start": {name: r["before"] for name, r in cases.items()},
+        "EPS only": {name: r["before"] + r["earnings"] for name, r in cases.items()},
+        "P/E only": {name: r["value"] for name, r in pe_only.items()},
+        "Combined": {name: r["value"] for name, r in cases.items()},
+    }
+    rows, changes = [], []
+    for key, count, label in (("largest", 1, "Largest"), ("top_two", 2, "Top two")):
+        if key not in limits:
+            continue
+        limit = Decimal(limits[key])
+        above, readings = [], []
+        for case, values in baskets.items():
+            names, weight = leading_weight(values, count)
+            readings.append(f"{names} · {weight:.2f}%")
+            if weight > limit:
+                above.append(case)
+        status = ", ".join(above) or "None"
+        if above == ["Combined"]:
+            status = "Combined only"
+        elif len(above) == len(baskets):
+            status = "All four"
+        rule = f"{label} · {limit:.2f}%"
+        rows.append((rule, *readings, status))
+        changes.extend(_individual_limits(baskets, count, limit, rule))
+    if not rows:
+        return ""
+    fields = ("Saved limit", *baskets, "Cases above limit")
+    detail = ""
+    if changes:
+        columns = ("Held at start", "Saved limit", "Combined", "With one input fixed", "Limit status", "Stock return")
+        detail = ('<h4>Which single assumption changes the result?</h4>'
+                  '<small>Each row restores one stock’s EPS or P/E to its starting level and keeps every other '
+                  'assumption. Only changes that reverse a limit result appear. Return covers all stocks in '
+                  'that alternative case.</small>'
+                  + view._table("Limit changes with one valuation input held fixed", columns, changes))
+    return ('<details><summary>Which assumptions change concentration?</summary>'
+            '<small>EPS only keeps starting multiples. P/E only keeps starting earnings. '
+            'Each case ranks all holdings again at fixed shares. Compare the cases separately. '
+            'Their weight changes cannot be added together.</small>'
+            + view._table("Concentration under separate valuation assumptions", fields, rows) + detail + '</details>')
+
+
+def _output(cases, complete, confirmed, limits, pe_only=None):
     with localcontext() as ctx:
         ctx.prec = 128
         totals = {key: sum(row[key] for row in cases.values())
@@ -174,6 +249,8 @@ def _output(cases, complete, confirmed, limits):
                     "Contributions add to the price return before rounding.</small>")
             note += scenario_concentration({k: row["before"] for k, row in cases.items()},
                                            {k: row["value"] for k, row in cases.items()}, confirmed, limits)
+            if confirmed:
+                note += _concentration_cases(cases, pe_only, limits)
         return view._wrap(f'<h4>{label}</h4><div class="hp-cards">' + "".join(cards) + "</div>"
                           + view._table("Hypothetical annual EPS and P/E", columns, rows) + note)
 
@@ -222,7 +299,7 @@ def render_portfolio_valuation(st, issuers, profile, checks, history, *, invento
         prefix = "hp-val-" + _scenario_key(result, profile.confirmed, (profile.revision, versions))
         if not missing:
             st.caption("Enter all P/E changes to see the portfolio break-even rate. You can leave EPS changes blank.")
-        keys, cases, pe_only, errors = [], {}, [], []
+        keys, cases, pe_only, errors = [], {}, {}, []
         for row, sub in eligible:
             name = row["ticker"]
             keys.extend((f"{prefix}-{name}-eps", f"{prefix}-{name}-pe"))
@@ -237,7 +314,7 @@ def render_portfolio_valuation(st, issuers, profile, checks, history, *, invento
             try:
                 left.caption(_flat_price(row["close"], sub["eps"], turns))
                 if not missing:
-                    pe_only.append(_effects(row["close"], row["shares"], sub["eps"], 0, turns))
+                    pe_only[name] = _effects(row["close"], row["shares"], sub["eps"], 0, turns)
                 if growth is not None:
                     cases[name] = _effects(row["close"], row["shares"], sub["eps"], growth, turns)
             except ValueError as exc:
@@ -248,6 +325,6 @@ def render_portfolio_valuation(st, issuers, profile, checks, history, *, invento
         for message in errors:
             st.warning(message)
         if len(pe_only) == len(issuers):
-            st.html(_break_even(pe_only, profile.confirmed))
+            st.html(_break_even(pe_only.values(), profile.confirmed))
         if len(cases) == len(eligible):
-            st.html(_output(cases, not missing, profile.confirmed, limits))
+            st.html(_output(cases, not missing, profile.confirmed, limits, pe_only))

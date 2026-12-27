@@ -1,11 +1,12 @@
 """Private, append-only EPS hurdle assumptions bound to an immutable research save."""
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import re
 
 from src.company_research_notes import valid_notes_cik
-from src.company_sec_online_preview import _utc_timestamp
+from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holdings_portfolio_valuation import _numbers
 from src.holdings_private_history import publish_history, read_history
 from src.holdings_profile import _profile, positions_enabled
@@ -23,6 +24,11 @@ _BAD = "Cannot verify private valuation assumptions"
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def anniversary(day, years):
+    year = day.year + years
+    return day.replace(year=year, day=min(day.day, monthrange(year, day.month)[1]))
 
 
 @dataclass(frozen=True)
@@ -126,6 +132,11 @@ def save_hurdle(root, profile_revision, monitor_revision, revision, key, snapsho
         if (not current or not record.matches(current[0]) or (rows and _utc_timestamp(rows[-1].saved_at) >= now)
                 or any(r.identity == key and r.snapshot_sha256 == record.snapshot_sha256
                        and r.inputs == inputs and r.operating == operating for r in rows)):
+            raise ValueError(_BAD)
+        # Use the pinned filing under the same lock as the save, even across UTC midnight.
+        subject = current[0]["context"].get("peer_read_through") or {}
+        base = _iso_date((subject.get("subject") or {}).get("period_end"))
+        if not base or now.date() >= anniversary(base, record.years):
             raise ValueError(_BAD)
         updated = (*rows, record)
         publish_history(fd, _FILE, _schema(updated), updated)

@@ -32,6 +32,42 @@ def sales_pair(pair):
     return issuer, before, after
 
 
+@pytest.mark.parametrize("damage", ["revenue", "duplicate", "income", "other-source", "none"])
+def test_inspected_comparative_disagreement_holds_only_the_affected_annual_comparison(sales_pair, damage):
+    from hashlib import sha256
+
+    from src.sec_operating_drivers import _extract
+    from test_sec_inline_filing import _xml
+    from test_sec_operating_drivers import _context, _fact
+
+    issuer, before, after = sales_pair
+    anchor = after["filing_inventory"]["latest"]["annual"]
+    source = anchor["source_url"] if damage != "other-source" else "https://example.org/other"
+    prior = _context("prior", None, "2024-01-01", "2024-12-31", issuer.sec_cik)
+    earlier = "0.127" if damage in {"revenue", "other-source"} else "0.120"
+    facts = (_fact("g:Revenues", "cur", "0.150", "latest-sales")
+             + _fact("g:Revenues", "prior", earlier, "prior-sales")
+             + _fact("g:OperatingIncomeLoss", "cur", "0.020", "latest-income"))
+    if damage == "duplicate":
+        facts += _fact("g:Revenues", "prior", "0.123", "different-sales")
+    if damage == "income":
+        facts += _fact("g:OperatingIncomeLoss", "prior", "0.008", "prior-income")
+    xml = (_xml(annual=True).replace("0000001234", issuer.sec_cik).replace("20-F", "10-K").replace("TWD", "USD")
+           .replace("</head>", prior + "</head>").replace("</body>", facts + "</body>")).encode()
+    packet = dict(sec_cik=issuer.sec_cik, period_kind="annual", unit="USD", source_url=source,
+                  observed_at=after["observed_at"], payload_sha256=sha256(xml).hexdigest(),
+                  periods=[dict(kind="annual", period_start="2025-01-01", period_end="2025-12-31")])
+    inspected = _extract(xml, packet)
+    assert any(row.concept[1] == "Revenues" and row.value == 150 for row, _ in inspected.rows)
+    assert sales_base(after, inspected=inspected) == 150
+    progress = sales_progress(before, after, after["filing_inventory"], inspected=inspected)
+    if damage in {"revenue", "duplicate"}:
+        assert progress is None
+    else:
+        assert progress.growth_pct == 25
+        assert (progress.current_margin_pct is None) == (damage == "income")
+
+
 def test_sales_progress_requires_both_originals_and_an_unchanged_comparative(sales_pair):
     _, before, after = sales_pair
     original = deepcopy(sales_pair)
@@ -46,6 +82,116 @@ def test_sales_progress_requires_both_originals_and_an_unchanged_comparative(sal
 
 def _annual_row(context, end):
     return next(p for p in context["business_trend"]["periods"] if p["kind"] == "annual" and p["period_end"] == end)
+
+
+def _capture_dcf(context, margin=None):
+    from src.online_research_context_store import _digest
+    from src.online_research_tools import run_online_scenario
+    from test_holdings_valuation import parameters
+
+    context = deepcopy(context)
+    if margin is not None:
+        result = run_online_scenario(context, parameters() | {"fcf_margin": margin})
+        context.update(scenario=result, assumptions=result["assumptions"])
+    saved = _snapshot(context)
+    saved["saved_at"] = saved["observed_at"]
+    saved.pop("snapshot_sha256")
+    saved["snapshot_sha256"] = _digest(saved)
+    return saved
+
+
+@pytest.mark.parametrize("location", ["selected", "retained", "reverse"])
+def test_dcf_withholds_cross_year_effects_when_a_later_10k_disputes_the_earlier_revenue(sales_pair, location):
+    from src.holdings_valuation_history import valuation_comparison
+    from test_holdings_valuation_history import TODAY
+
+    issuer, before, after = sales_pair
+    a, b = _capture_dcf(before, .20), _capture_dcf(after, .30)
+    changed = deepcopy(after)
+    _annual_row(changed, "2024-12-31")["fields"]["revenue"]["value"] += 1
+    retained = []
+    if location == "retained":
+        changed.update(source_revision="another-copy", peer_read_through={"status": "not_requested"})
+        retained.append(_capture_dcf(changed))
+    else:
+        b = _capture_dcf(changed, .30)
+    if location == "reverse":
+        a, b = b, a
+    report = valuation_comparison(issuer, a, b, today=TODAY, saves=retained)
+    assert report["enterprise_change"] is None and "input_effect" not in report
+    assert "2024-12-31" in report["enterprise_reason"]
+    assert all(report[side]["annual"] and report[side]["peer"] for side in ("earlier", "latest"))
+
+
+def test_dcf_revenue_effect_needs_distinct_filings_and_a_consistent_annual_base(sales_pair):
+    from src.holdings_valuation_history import valuation_comparison
+    from test_holdings_valuation_history import TODAY
+
+    issuer, before, after = sales_pair
+    a, b = _capture_dcf(before, .20), _capture_dcf(after, .30)
+    assert a["context"]["scenario_base"]["revenue"] == 120 and b["context"]["scenario_base"]["revenue"] == 150
+    report = valuation_comparison(issuer, a, b, today=TODAY)
+    assert report["revenue_effect"] == pytest.approx(.25 * report["before_ev"])
+    assert report["input_effect"] == pytest.approx(.625 * report["before_ev"])
+    assert report["after_ev"] == pytest.approx(1.875 * report["before_ev"])
+    middle = deepcopy(after)
+    middle.update(source_revision="intermediate", peer_read_through={"status": "not_requested"})
+    fields = _annual_row(middle, "2025-12-31")["fields"]
+    fields["operating_income"]["value"] += 1
+    unchanged = valuation_comparison(issuer, a, b, today=TODAY, saves=[_capture_dcf(middle)])
+    assert unchanged["enterprise_change"] == report["enterprise_change"]
+    fields["revenue"]["value"] += 1
+    conflict = valuation_comparison(issuer, a, b, today=TODAY, saves=[_capture_dcf(middle)])
+    assert conflict["enterprise_change"] is None and conflict["earlier"]["annual"]
+    assert not conflict["latest"]["annual"] and not conflict["latest"]["inputs"]
+    assert conflict["latest"]["peer"] == report["latest"]["peer"] and report["latest"]["peer"]
+    assert "conflicting annual revenue" in conflict["latest"]["annual_reason"]
+
+
+def test_required_margin_at_fixed_ev_separates_more_revenue_from_a_changed_owner_margin(sales_pair):
+    from streamlit.testing.v1 import AppTest
+    from test_holdings_valuation_history import _panel
+
+    issuer, before, after = sales_pair
+    first, last = _capture_dcf(before, .20), _capture_dcf(after, .30)
+    app = AppTest.from_function(_panel, default_timeout=15)
+    app.session_state["issuer"] = issuer
+    app.session_state["saved"] = [last, first]
+    app.run()
+    assert not app.exception
+    next(c for c in app.checkbox if "Compare required FCFF margins" in c.label).check().run()
+    field = next(w for w in app.number_input if w.label == "Enterprise value to test (full USD)")
+    assert field.value is None
+    field.set_value(first["context"]["scenario"]["enterprise_value"]).run()
+    assert not app.exception
+    table = next(m.value for m in app.markdown if "FCFF margins required at" in m.value)
+    assert all(value in table for value in ("20%", "16%", "30%", "−14.00 pp"))
+    assert any("Required margin change · −4.00 pp" in c.value and "Revenue effect · −4.00 pp" in c.value
+               and "Other inputs · 0.00 pp" in c.value for c in app.caption)
+
+
+def test_disputed_sales_in_a_different_original_hold_only_the_year_ago_comparison(sales_pair):
+    from src.holdings_fundamentals import financial_periods
+    from src.holdings_kpi_review import threshold_evidence
+    from test_holdings_earnings_review import _retained
+    from test_holdings_valuation import PEER_NOW
+
+    issuer, before, after = sales_pair
+    inventory = after["filing_inventory"]
+
+    def compare():
+        source = _retained(_snapshot(after), before)
+        reading, prior = threshold_evidence(issuer, "revenue", ("Year above", "125"),
+                                            source, inventory, PEER_NOW.date())
+        rows = financial_periods(issuer, source, today=PEER_NOW.date(), inventory=inventory)
+        return reading, prior, next(row for row in rows if row.kind == "annual")
+
+    reading, prior, row = compare()
+    assert reading[0] and prior[0] == "2024-12-31" and row.revenue_yoy_pct == 25
+    _annual_row(before, "2024-12-31")["fields"]["revenue"]["value"] += 1
+    reading, prior, row = compare()
+    assert reading[0] and prior is None and row.revenue == 150 and row.revenue_yoy_pct is None
+    assert row.operating_margin_pct == pytest.approx(100 * 20 / 150)
 
 
 @pytest.mark.parametrize("damage", ["missing", "comparative", "definition", "units", "zero"])

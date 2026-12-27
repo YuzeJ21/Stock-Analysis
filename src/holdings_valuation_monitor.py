@@ -8,10 +8,10 @@ from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holdings_alert_rules import validate
 from src.holdings_events import _MARKET
 from src.holdings_sessions import close_time
-from src.holdings_valuation import valuation_row
+from src.holdings_valuation import EPS_CONFLICT, valuation_row
 from src.holdings_valuation_bridge import (
     _consistent_references, _dated, _ordinary_share, _retained, annual_pair_conflict, compare_annual_pe, fixed_price_eps,
-    same_eps_split_history,
+    closing_price_conflict, same_eps_split_history,
 )
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_filing_context import same_filing_metadata, validated_filing_inventory
@@ -19,14 +19,19 @@ from src.verified_workbench_evidence import _private_evidence_available
 
 
 def _point(issuer, save, today, inventory=None):
-    row = valuation_row(issuer, save, profile_key="local", today=today, inventory=inventory)
+    return _point_review(issuer, save, today, inventory)[0]
+
+
+def _point_review(issuer, save, today, inventory, history=()):
+    row = valuation_row(issuer, save, profile_key="local", today=today, inventory=inventory, history=history)
+    disputes = row.get("eps_conflicts", frozenset())
     if not row["peer"]:
-        return None
+        return None, disputes
     context, subject = save["context"], row["peer"]["subject"]
     filing = context["filing_inventory"]["latest"]["annual"]
     if not filing or filing["amendment"] or subject["accession"] != filing["accession"]:
-        return None
-    return _iso_date(subject["price_date"]), subject, filing
+        return None, disputes
+    return (_iso_date(subject["price_date"]), subject, filing), disputes
 
 
 def _monitor_row(issuer, saves, *, today, inventory):
@@ -44,19 +49,25 @@ def _monitor_data(issuer, saves, *, today, inventory):
         inventory, ticker=issuer.ticker, expected_cik=issuer.sec_cik, as_of=cutoff, allow_historical=True
     ):
         return dict(result, Review="Check filing evidence"), []
-    latest = _point(issuer, saves[0], today, inventory)
+    latest, disputes = _point_review(issuer, saves[0], today, inventory, saves)
     if not latest:
-        return dict(result, Review="Refresh filings and industry comparisons"), []
+        return dict(result, Review=EPS_CONFLICT if disputes else "Refresh filings and industry comparisons"), []
     day, subject, filing = latest
     if (today - day).days > CURRENT_MAX_AGE_DAYS:
         return dict(result, Review=f"Refresh stale close · {day}"), []
+    if issue := closing_price_conflict(subject, saves[0]["context"]):
+        return dict(result, Review=issue), []
     points = [(subject, filing, saves[0]["context"])]
     multiple = subject["multiple"]
     closes = {day: multiple}
     split_gap = False
+    quote_conflicts = set()
     conflicts = set()
     for save in saves[1:10]:
-        candidate = _point(issuer, save, today)
+        candidate, prior_disputes = _point_review(issuer, save, today, None)
+        if prior_disputes & disputes or (candidate and (candidate[1]["period_end"], candidate[1]["accession"]) in disputes):
+            result.update({"Latest close": str(day), "Annual P/E": f"{multiple:.2f}×"})
+            return dict(result, Review=EPS_CONFLICT), []
         if not candidate:
             continue
         earlier, other, anchor = candidate
@@ -70,17 +81,23 @@ def _monitor_data(issuer, saves, *, today, inventory):
             continue
         if earlier in closes and closes[earlier] != other["multiple"]:
             return dict(result, Review=f"Conflicting closes · {earlier}"), []
+        if closing_price_conflict(other, save["context"]):
+            quote_conflicts.add(earlier)
         if not same_eps_split_history(other, subject):
             split_gap = True
         closes[earlier] = other["multiple"]
 
     if day in conflicts:
         return dict(result, Review=f"Conflicting annual figures · {day}"), []
+    if day in quote_conflicts:
+        return dict(result, Review=f"Conflicting closing prices for {day}"), []
     del closes[day]
     result.update({"Latest close": str(day), "Annual P/E": f"{multiple:.2f}×"})
     # Use trading dates, since older quotes can be saved after newer ones.
     if conflicts and (not closes or max(conflicts) >= min(closes)):
         return dict(result, Review=f"Conflicting annual figures · {max(conflicts)}"), []
+    if quote_conflicts:
+        return dict(result, Review=f"Conflicting closing prices for {max(quote_conflicts)}"), []
     if split_gap:
         return dict(result, Review="Check split history before comparing saved P/E"), points
     if not closes:
@@ -156,7 +173,7 @@ def _quarter_change(points, inventory, status):
     return left, right, quarter
 
 
-def _render_quarters(st, quarters):
+def _render_quarters(st, quarters, *, company_label="Holding"):
     title = "Annual P/E around 10-Q acceptance"
     st.markdown(f"#### {title}")
     rows = []
@@ -166,7 +183,7 @@ def _render_quarters(st, quarters):
         rows.append((name, f"{stamp:%Y-%m-%d %H:%M:%S}", view.exact_usd(Decimal(str(right["eps"]))),
                      f"{left['price_date']} · {left['multiple']:.2f}×",
                      f"{right['price_date']} · {right['multiple']:.2f}×", f"{change:+.2f}×".replace("-", "−")))
-    columns = ("Holding", "SEC accepted · ET", "Annual EPS", "Prior close", "Latest close", "Price effect")
+    columns = (company_label, "SEC accepted · ET", "Annual EPS", "Prior close", "Latest close", "Price effect")
     st.html(view._wrap(view._table(title, columns, rows)))
     st.caption("Both closes use the same annual diluted EPS. The change reflects price alone between the nearest "
                "verified saved close before acceptance and the latest close afterward. The announcement may have "
@@ -177,7 +194,7 @@ def _render_quarters(st, quarters):
             st.link_button(f"{name} · {right['period_end']} 10-K", right["filing_ref"], key=f"hp-q-basis-{name}")
 
 
-def _render_fixed_price(st, comparisons):
+def _render_fixed_price(st, comparisons, *, company_label="Holding"):
     def quoted(day, amount):
         return f"{day} · {view.exact_usd(Decimal(str(amount)))}"
 
@@ -192,7 +209,7 @@ def _render_fixed_price(st, comparisons):
                      quoted(result.prior_end, result.prior_eps), quoted(subject["period_end"], subject["eps"]),
                      view.pct(result.growth * 100), f"{result.prior_pe:.2f}×", f"{result.current_pe:.2f}×", effect))
         links.append(view._link(subject["filing_ref"], f"{name} · 10-K filed {subject['filed']}"))
-    columns = ("Holding", "Fixed USD close", "Prior EPS", "Latest EPS", "EPS growth",
+    columns = (company_label, "Fixed USD close", "Prior EPS", "Latest EPS", "EPS growth",
                "P/E at prior EPS", "P/E at latest EPS", "EPS effect")
     st.markdown(f"#### {title}")
     st.html(view._wrap(view._table(title, columns, rows) + "<small>" + " · ".join(links) + "</small>"))

@@ -7,6 +7,7 @@ from math import fsum, log, sqrt
 import re
 
 from src.company_sec_online_preview import _utc_timestamp
+from src.holdings_release_claims import QUARTER_OVER_QUARTER, RATE_SUBJECTS, YEAR_OVER_YEAR, paired_amount_rate
 
 
 _IGNORE = frozenset("""
@@ -14,7 +15,7 @@ _IGNORE = frozenset("""
     before above below than into more less when then not due did does are may about under over our its which
     year years quarter quarterly company growth increase increased higher decrease decreased lower change
     rise rises rose rising fall falls fell falling decline declined drop dropped grow grew growing down never cannot
-    reported results estimate expect expected check guidance usd million billion
+    reported results estimate expect expected check guidance usd million billion yoy qoq sequentially
 """.split())
 
 
@@ -49,42 +50,196 @@ _MOVEMENT = re.compile(
     r"|(?P<past>grew|rose|increased|fell|declined|decreased|dropped))\b"
 )
 _RISING = {"grow", "rise", "increase", "grew", "rose", "increased"}
+_MOVEMENT_SIZE = re.compile(r"\s+(?:by\s+)?(?P<sign>[-+−]?)\s*(?P<size>zero\b|\d+(?:\.\d+)?|\.\d+)")
 
 
-def _movement(text, term):
-    """Find an unambiguous wording cue directly attached to this term, without inferring any amounts."""
+_WINDOWS = (YEAR_OVER_YEAR, QUARTER_OVER_QUARTER)
+_PERIOD_MARKERS = {window: re.compile(rf"\b{window}\b") for window in _WINDOWS}
+
+
+def _movement(text, term, *, window=None):
+    """Keep the direction and explicit comparison period together for this subject."""
     cues = set()
-    for clause in re.split(r"[.!?;:\n]", text.casefold()):
+    # Retain question marks and decimal fractions. Keep labels such as "Guidance:"
+    # attached to the clause so that qualifiers cannot become separate evidence.
+    for clause in re.split(r"\.(?!\d)|[!;\n]|(?<=[?？])", text.casefold()):
+        if clause.endswith(("?", "？")):
+            continue
         if re.search(r"\b(if|unless|might|would|could|may|expected|expect|forecast|guidance)\b",
                      clause.removesuffix(" as expected")):
             continue
         for match in _MOVEMENT.finditer(clause):
             if match["subject"] != term or re.search(r"\b(no|not|never|without)\b", clause[:match.start()]):
                 continue
+            periods = [name for name, marker in _PERIOD_MARKERS.items() if marker.search(clause)]
+            if len(periods) > 1:
+                return None
+            period = periods[0] if periods else None
+            if window and period and period != window:
+                continue
+            if amount := _MOVEMENT_SIZE.match(clause, match.end()):
+                # Denying a particular increase does not rule out a smaller one.
+                if (match["negated"] or amount["sign"] in ("-", "−") or amount["size"] == "zero"
+                        or not amount["size"].strip("0.")):
+                    continue
             verb = match["past"] or match["base"]
-            cues.add((verb in _RISING, bool(match["negated"])))
+            cues.add(((verb in _RISING, bool(match["negated"])), period))
     return next(iter(cues)) if len(cues) == 1 else None
 
 
+_QUARTER_LABEL = re.compile(
+    r"\b(?:q([1-4])|([1-4])q)(?:\s*(?:fy\s*|['’])?((?:19|20)?\d{2}))?\b"
+    r"|\b(first|second|third|fourth)[ -](?:fiscal )?quarter\b")
+_YEAR_LABEL = re.compile(r"\b(?:fy\s*((?:19|20)?\d{2})|((?:19|20)\d{2}))\b(?!\s*%)")
+
+
+def _period_labels(text):
+    """Check the entire note, including headings. Never translate a fiscal label into a calendar date."""
+    text = text.casefold()
+    ordinals = {"first": "1", "second": "2", "third": "3", "fourth": "4"}
+    years = {short or full for short, full in _YEAR_LABEL.findall(text)}
+    quarters = set()
+    for after, before, year, ordinal in _QUARTER_LABEL.findall(text):
+        quarters.add(after or before or ordinals[ordinal])
+        if year:
+            years.add(year)
+    if len(quarters) > 1 or len(years) > 1:
+        return None
+    return next(iter(quarters), ""), next(iter(years), "")
+
+
 def _contrast(ranked):
-    """Seek one additional passage. Opposite wording can refer to different periods or segments."""
+    """Seek one additional passage without pitting different named periods against each other."""
     if not ranked:
         return None
     first, terms = ranked[0]
+    labels = _period_labels(first[1])
+    if labels is None:
+        return None
     initial = {t: _movement(first[1], t) for t in terms}
     for note, words in ranked[1:]:
+        if _period_labels(note[1]) != labels:
+            continue
         contrasts = []
         for term in words:
             before = initial.get(term)
             after = _movement(note[1], term) if before else None
             if not after:
                 continue
-            if ((before[0] == after[0] and before[1] != after[1])
-                    or (before[0] != after[0] and not before[1] and not after[1])):
+            if before[1] == after[1] and _opposite(before[0], after[0]):
                 contrasts.append(term)
         if contrasts:
             return note, contrasts
     return None
+
+
+def _opposite(before, after):
+    return ((before[0] == after[0] and before[1] != after[1])
+            or (before[0] != after[0] and not before[1] and not after[1]))
+
+
+_VERB = r"(grow|rise|increase|fall|decline|decrease|drop)"
+
+
+def _prediction(query, *, thesis_test=False):
+    """Use one grammar for the review labels and the comparison itself."""
+    wording = " ".join(query.casefold().split()).removesuffix(".")
+    phrase = r"([^\W\d_]+(?: [^\W\d_]+){0,4})"
+    period = rf"(?: ({YEAR_OVER_YEAR}|{QUARTER_OVER_QUARTER}))?"
+    if thesis_test:
+        match = re.fullmatch(r"(?:revisit if )?" + phrase + " " + _VERB + "s?" + period, wording)
+    else:
+        match = (re.fullmatch(phrase + " will " + _VERB + period, wording)
+                 or re.fullmatch("i expect " + phrase + " to " + _VERB + period, wording))
+    if not match:
+        return None
+    subject, expected, period = match.groups()
+    if not _terms(subject) or re.search(r"\b(if|unless|no|not|only|without|never|or|and|may|might|would|could|"
+                                       r"guidance|forecast|expected|some|all)\b", subject):
+        return None
+    window = next((name for name, marker in _PERIOD_MARKERS.items() if marker.fullmatch(period or "")), None)
+    return subject, expected, window
+
+
+def forecast_yoy_direction(basis, query):
+    """Only a forecast of the entire filed measure against the same quarter last year."""
+    prediction = _prediction(query)
+    if prediction and prediction[0] == RATE_SUBJECTS.get(basis) and prediction[2] == YEAR_OVER_YEAR:
+        return "Up" if prediction[1] in _RISING else "Down"
+    return None
+
+
+def annual_predictions(entry):
+    return (forecast_yoy_direction(entry.basis, entry.reason),
+            forecast_yoy_direction(entry.basis, entry.alternative))
+
+
+def dollar_direction(before, after):
+    """Compare signed amounts directly, including flat years and losses."""
+    return "Up" if after > before else "Down" if after < before else "Flat"
+
+
+def comparison_period(query):
+    prediction = _prediction(query)
+    if not prediction or not prediction[2]:
+        return ""
+    return "YoY" if prediction[2] == YEAR_OVER_YEAR else "QoQ"
+
+
+def forecast_wording(query, notes, *, measure=None, basis=None):
+    """Compare explicit directions on one full subject. A negation need not assert the reverse."""
+    return _directions(query, notes, measure=measure, basis=basis)
+
+
+def _test_directions(condition, notes):
+    """A saved invalidation test is a condition, not a forecast. Require a complete, standalone observation."""
+    return _directions(condition, notes, thesis_test=True)
+
+
+def _directions(query, notes, *, measure=None, basis=None, thesis_test=False):
+    prediction = _prediction(query, thesis_test=thesis_test)
+    if not prediction:
+        return {}
+    subject, expected, window = prediction
+    if measure is not None and subject != " ".join(measure.casefold().split()):
+        return {}
+    term = subject.split()[-1]
+    suffix = rf" {window}" if window else ("" if thesis_test else rf"(?: {YEAR_OVER_YEAR})?")
+    statement = re.compile(re.escape(subject) + r" (?:grew|rose|increased|fell|declined|decreased|dropped|"
+                           r"(?P<denial>did not) " + _VERB + r")(?: (?:by )?(?P<amount>\d+(?:\.\d+)?)%)?"
+                           + suffix + r"\.?")
+    directions = {}
+    predicted = expected in _RISING, False
+    for note, _ in _rank(subject, notes):
+        if (window != QUARTER_OVER_QUARTER and subject == RATE_SUBJECTS.get(basis)
+                and (claim := paired_amount_rate(basis, note[1]))):
+            directions[note] = "Same" if (claim[1] > 0) == predicted[0] else "Contrary"
+            continue
+        text = " ".join(note[1].casefold().split())
+        # The release date alone cannot verify which fiscal quarter a passage heading names.
+        if _period_labels(text) != ("", ""):
+            continue
+        # Keep the full subject and reject questions, qualifiers and conflicting directions.
+        sentences = (text,) if thesis_test else re.split(r"(?<=\.) ", text)
+        matches = [m for s in sentences if (m := statement.fullmatch(s))]
+        # Missing a specific growth rate leaves the direction open.
+        if not matches or any(m["amount"] and (m["denial"] or not m["amount"].strip("0.")) for m in matches):
+            continue
+        cue = _movement(text, term, window=window)
+        if not cue:
+            continue
+        actual = cue[0]
+        if actual == predicted:
+            directions[note] = "Same"
+        elif actual and _opposite(predicted, actual):
+            directions[note] = "Contrary"
+    return directions
+
+
+def _forecast_contrast(query, notes, *, basis=None):
+    """Surface the highest-ranked contrary passage even without two opposing release notes."""
+    directions = forecast_wording(query, notes, basis=basis)
+    return next((note for note, direction in directions.items() if direction == "Contrary"), None)
 
 
 def _opposing_notes(ranked):
@@ -186,21 +341,28 @@ class ThesisSearch:
     cutoff: date | None = None
     ranked: tuple = ()
     issue: str = ""
+    condition: str = ""
 
 
-def thesis_search(issuer, follow, summary, raw, check, status, now, revision):
-    """Find leads for one owner-defined invalidation condition. This cannot change a review."""
-    from src.holding_disclosures import original_period_filing
+def active_condition(issuer, follow, now):
     from src.holdings_intelligence import _recorded, latest_thesis_item
-    from src.holdings_post_earnings import _checked_inventory
     from src.verified_workbench_evidence import _private_evidence_available
 
     journal = follow.journal
     if (not journal or not journal.current_thesis or follow.note_status == "unavailable"
-            or journal.profile_key != "local" or journal.ticker != issuer.ticker or not _private_evidence_available()):
-        return ThesisSearch()
-    thesis = journal.current_thesis
-    condition = latest_thesis_item(thesis, journal.invalidation_conditions, now)
+            or journal.profile_key != "local" or journal.ticker != issuer.ticker or not _private_evidence_available()
+            or (journal.latest_thesis_review and _recorded(journal.latest_thesis_review) > now)):
+        return None
+    return latest_thesis_item(journal.current_thesis, journal.invalidation_conditions, now)
+
+
+def thesis_search(issuer, follow, summary, raw, check, status, now, revision, *, filing=""):
+    """Find leads for one owner-defined invalidation condition. This cannot change a review."""
+    from src.holding_disclosures import original_period_filing
+    from src.holdings_intelligence import _recorded
+    from src.holdings_post_earnings import _checked_inventory
+
+    condition = active_condition(issuer, follow, now)
     if not condition:
         return ThesisSearch()
     if summary.get("eps_conflict"):
@@ -213,21 +375,20 @@ def thesis_search(issuer, follow, summary, raw, check, status, now, revision):
             or any(r["period_end"] >= end for r in checked["periods"]["annual"])
             or summary["released"] > _utc_timestamp(checked["observed_at"]).date()):
         return ThesisSearch(issue="Check the latest SEC filing and release period before searching this thesis test.")
-    review = journal.latest_thesis_review
-    if review and _recorded(review) > now:
-        return ThesisSearch()
+    thesis, review = follow.journal.current_thesis, follow.journal.latest_thesis_review
     cutoff = max(_recorded(condition), _recorded(review) if review else _recorded(thesis)).date()
     notes = [r for r in summary["facts"] if cutoff < r[0] <= now.date() and r[0] >= summary["released"]]
     if not notes:
         return ThesisSearch(issue=f"No eligible release notes dated after your test or review on {cutoff} UTC.")
+    periods = tuple(row["end"] for row in summary["history"])
     scope = (revision, issuer.ticker, issuer.sec_cik, thesis, condition, review, checked["packet_digest"],
-             summary["status"], summary["released"], notes)
+             summary["status"], summary["released"], summary["prior_end"], summary["basis"], periods, filing, notes)
     key = "hp-thesis-test-" + sha256(repr(scope).encode()).hexdigest()[:24]
     ranked = _rank(condition.summary, notes, exclude=("revisit", "thesis", "test"))
-    return ThesisSearch(key, cutoff, tuple(ranked))
+    return ThesisSearch(key, cutoff, tuple(ranked), condition=condition.summary)
 
 
-def render_thesis_search(st, issuer, search, summary):
+def render_thesis_search(st, issuer, search, summary, *, comparison=None):
     if search.issue:
         st.caption(search.issue)
     if not search.key:
@@ -240,15 +401,45 @@ def render_thesis_search(st, issuer, search, summary):
         return
     st.caption(f"Notes after {cutoff} UTC · Release {summary['released']} · 10-Q ended {summary['end']}. "
                "These are local transcriptions. Matching the filing does not verify each passage.")
-    for index, ((day, text, url), words) in enumerate((ranked[0], *_opposing_notes(ranked))):
+    directions = _test_directions(search.condition, [note for note, _ in ranked])
+    checks = comparison.passage_checks(summary, ranked, directions) if comparison else {}
+    leads = dict((ranked[0], *_opposing_notes(ranked)))
+    lexical_count = len(leads)
+    for direction in ("Same", "Contrary"):
+        for note, words in ranked:
+            if directions.get(note) == direction:
+                leads.setdefault(note, words)
+                break
+    if checks:
+        for note, words in ranked:
+            if note in checks:
+                leads.setdefault(note, words)
+        st.caption("Check the marked notes against both filings. Do they refer to the same business "
+                   "and accounting definition? A rounding tie leaves the comparison open.")
+    elif comparison and not comparison.aligned(summary):
+        st.caption("Check the comparison period and revenue definition before comparing notes with the filings.")
+    if directions:
+        st.caption("These labels compare wording with your saved condition. They do not decide whether it was met.")
+    for index, (note, words) in enumerate(leads.items()):
+        day, text, url = note
         label = "Contrasting wording to check" if index else "Closest wording"
+        if direction := directions.get(note):
+            cue = "Same direction as test" if direction == "Same" else "Contrasts with test"
+            label = f"{label} · {cue}" if index < lexical_count else cue
+        elif index >= lexical_count and note in checks:
+            label = "Figure to check"
         st.text(f"{label} · {', '.join(words)} · {day}\n{text}", width="stretch")
+        if note in checks:
+            st.caption(checks[note])
         st.link_button(f"{issuer.ticker} · Thesis test source · {day}", url, key=f"{key}-{index}")
+    if len(set(directions.values())) > 1:
+        st.caption("The passages disagree on the test direction. Which dated figure could resolve the difference?")
     st.caption("Check the period, segment and definitions before judging the test. "
                "Only a review you save in Notes changes your thesis history.")
 
 
-def render_explanation_search(st, figure, summary, anchor, now, evidence):
+def render_explanation_search(st, figure, summary, anchor, now, evidence, *, operating=None, year_ago=None,
+                              guidance_review=None):
     """Only invoked next to an estimate matched to the current holding and checked original 10-Q."""
     entry = figure.entry
     if (not summary or not entry.reason or not entry.alternative or summary.get("eps_conflict")
@@ -267,9 +458,11 @@ def render_explanation_search(st, figure, summary, anchor, now, evidence):
                "Searches notes dated from publication onward for words unique to each explanation. "
                "Rarer matches rank higher. A note can include guidance or contradict your reasoning.")
     shared = _terms(entry.reason) & _terms(entry.alternative)
-    results = {}
+    results, prompts = {}, {}
     shared_contrasts = ()
     for label, query in (("Original assumption", entry.reason), ("Alternative", entry.alternative)):
+        if contrary := _forecast_contrast(query, notes, basis=entry.basis):
+            prompts.setdefault(contrary, []).append(f"{label} at lock · {query}")
         ranked = _rank(query, notes, exclude=shared)
         distinct = _terms(query) - shared
         missing = distinct.difference(*(words for _, words in ranked))
@@ -291,13 +484,25 @@ def render_explanation_search(st, figure, summary, anchor, now, evidence):
             shared_contrasts = _opposing_notes(ranked)
             for counter, terms in shared_contrasts:
                 results[counter] = [f"Shared wording only · Contrasting wording to check · {', '.join(terms)}"]
+    for note in prompts:
+        results.setdefault(note, [])
     for index, ((day, text, url), labels) in enumerate(results.items()):
+        if claims := prompts.get((day, text, url)):
+            st.text("\n".join([*claims, "Different direction in the release wording · Check the passage below."]),
+                    width="stretch")
         st.text("\n".join(labels + [text]), width="stretch")
         st.link_button(f"{entry.ticker} · Note source · {day}", url, key=f"{key}-{index}")
         if len(labels) > 1:
             st.caption("Both explanations point to the same note. Count it only once.")
     _shared_question(st, entry.ticker, shared_contrasts)
+    if prompts:
+        st.caption("Does the passage cover the same period, business and measure as your forecast? "
+                   "A wording difference leaves the outcome and cause open for review.")
     if results:
         st.caption("Which observation would distinguish these explanations? A missing word is not evidence "
                    "against a claim. Contrasting wording can refer to different segments or periods. "
                    "Check the source before recording a judgment.")
+    from src.holdings_passage_review import render_passage_review
+    render_passage_review(st, figure, notes, key, anchor, operating=operating, year_ago=year_ago,
+                          prior_end=summary.get("prior_end"), release_basis=summary.get("basis"),
+                          guidance=guidance_review[1] if guidance_review and guidance_review[0] == figure else None)

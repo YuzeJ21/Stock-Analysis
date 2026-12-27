@@ -20,6 +20,63 @@ def _daily(app):
     return _html(app).split('<section aria-label="Daily research">')[-1].split("</section>")[0]
 
 
+def test_quarter_priority_groups_operating_declines_and_only_names_peers_for_the_same_filing():
+    from types import SimpleNamespace
+    from src.company_sec_online_preview import REVENUE_LABELS
+    from src.holdings_daily import _quarter_priority, _shared_trigger
+    from src.holdings_expectations import ExpectationReview
+    from src.holdings_post_earnings import DailyResult, _operating_changes
+
+    review = ExpectationReview("2025-09-30", source_url="https://example.org/filing", accepted_at=_NOW)
+    hit = SimpleNamespace(identity=KEY, accepted=_NOW, source=review.source_url)
+
+    def link(peer, **changes):
+        trigger = SimpleNamespace(**(vars(hit) | changes))
+        return SimpleNamespace(names=(KEY[0], peer), thresholds=(trigger,))
+
+    groups = [link("PEER"), link("PEER"), link("OTHER"), link("OLD", accepted=_NOW - timedelta(days=1)),
+              link("YEAR", source="https://example.org/annual"), link("ELSE", identity=("ELSE", "0000006789"))]
+    hint = _shared_trigger(KEY, review, groups)
+    assert hint.split(" · ")[-1] == "2025-09-30 link with PEER, OTHER"
+    assert "PEER" not in _shared_trigger(KEY, None, groups)
+    period = SimpleNamespace(revenue_label="Revenue", revenue_yoy_pct=-5.0, operating_margin_pct=4.5,
+                             prior_operating_margin_pct=5.0)
+    target = DailyResult(review.end, "receipt", *_operating_changes(period))
+    priority, details = _quarter_priority(review, target)
+    assert priority == (False, 1)
+    assert details == ["Quarter ended 2025-09-30", "Revenue −5.00% YoY", "Operating margin −0.50 pp YoY"]
+    period.revenue_label = REVENUE_LABELS["SalesRevenueGoodsNet"]
+    period.operating_margin_pct = 4.996
+    assert _operating_changes(period) == (None, 0)
+    assert _quarter_priority(review, replace(target, revenue_yoy=-0.004, margin_change=0)) == ((False, 0), [])
+
+
+def test_daily_rules_annotate_the_matching_measure_without_turning_an_upside_miss_into_a_shortfall():
+    from decimal import Decimal
+    from src.holdings_daily import _quarter_priority
+    from src.holdings_expectations import ExpectationReview, MatchedEstimate
+    from src.holdings_post_earnings import DailyResult
+    from test_holdings_expectations import ENTRY
+
+    income = replace(ENTRY, review_when="Below", review_usd="0", low_usd="0", high_usd="12")
+    sales = replace(ENTRY, basis="Revenues", review_when="Below", review_usd="8", low_usd="9", high_usd="11")
+    review = ExpectationReview(ENTRY.end, figures=(MatchedEstimate(income, Decimal("-1")),
+                                                  MatchedEstimate(sales, Decimal("12"))))
+    target = DailyResult(ENTRY.end, "receipt", None, None)
+    priority, reasons = _quarter_priority(review, target)
+    assert priority == (True, 1)
+    assert "Net income below threshold (below range)" in " ".join(reasons)
+    assert "Revenue above range · Review condition unmet" in reasons
+    assert "Checks coincide" not in reasons
+    matched = replace(review, figures=(MatchedEstimate(income, Decimal(0)), MatchedEstimate(sales, Decimal(9))))
+    assert _quarter_priority(matched, target) == ((False, 0), [])
+    open_review = replace(target, assessments=(("Revenue", "Open"), ("Net income", "Confirmed")))
+    priority, details = _quarter_priority(matched, open_review)
+    assert priority == (False, 0) and details == [
+        f"Quarter ended {ENTRY.end}", "Assessment open · Revenue", "Assessment confirmed · Net income"]
+    assert _quarter_priority(matched, replace(target, assessments=(("Revenue", "Confirmed"),))) == ((False, 0), [])
+
+
 def _calendar(root, sheet):
     rev = None
     for pos, offset in zip(sheet.positions, (0, 6, 7, 30), strict=True):
@@ -129,6 +186,335 @@ def test_same_holding_counts_once_across_signals_and_opens_detail_without_writes
     assert journal.read_bytes() == original
 
 
+def _shared_kpi(tmp_path, sheet, portfolio, monkeypatch):
+    from datetime import datetime
+    from src import holdings_hypothesis_store as store, online_research_context_store as research_store
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_review_ui import _Clock
+    from test_holdings_watchlist_fit import _research
+
+    tracked, checks = portfolio
+    profile = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    ids = tuple(p.identity for p in profile.positions)
+    first, second, third, _ = ids
+    snapshot, inventory = _research(first, _context(), _NOW.isoformat())
+    monkeypatch.setattr(research_store, "datetime", _Clock)
+    snapshot = research_store.save_research_context(snapshot["context"], profile_key="local", ticker=first[0],
+                                                    sec_cik=first[1], project_root=tmp_path)
+    checks[first]["filing_success_at"] = _NOW.isoformat()
+    retained = []
+
+    def research(warn, issuers, scope, *, history=None):
+        if history is not None:
+            history[first] = [snapshot, *retained]
+        return {first: snapshot}, {first: inventory}, set()
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", research)
+    notes = {first: _summary("Capital spending declined."), second: _summary("Data center sales increased."),
+             third: _summary("Data center orders were flat.")}
+    day = datetime.fromisoformat(THESIS.recorded_at).date()
+    for note in notes.values():
+        note["released"] = day
+        note["facts"] = [(day, text, url) for _, text, url in note["facts"]]
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **k: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, ids, notes)
+    journal = notes_paths(CompanyNotesScope("local", *first), project_root=tmp_path).journal
+    append_journal_entry(journal, THESIS)
+    accepted = datetime.fromisoformat(inventory["latest"]["annual"]["accepted_at"])
+    for peer, event, when in ((second, "Earlier capacity assumption", accepted - timedelta(days=1)),
+                              (third, "Later spending assumption", accepted)):
+        monkeypatch.setattr(store, "_now", lambda when=when: when)
+        links = tuple(store.HypothesisLink(*k, "Capacity constraint", "Backlog contracts", evidence[k])
+                      for k in (first, peer))
+        store.save_hypothesis(tmp_path, question, event, links, profile_revision=profile.revision,
+                              revision=store.load_hypotheses(tmp_path)[1])
+    monkeypatch.setattr(store, "_now", lambda: _NOW)
+
+    def rule(amount):
+        holdings_kpi_review._save(tmp_path, ids, {first: "operating_income_ratio"},
+                                  holdings_kpi_review.preferences(tmp_path)[2], rules={first: ("Year below", amount)})
+
+    rule("14")
+    return profile, inventory, retained, rule, journal
+
+
+def test_later_checked_kpi_opens_the_original_link_and_rechecks_the_rule_before_showing_it(
+        tmp_path, sheet, portfolio, monkeypatch):
+    from src import holdings_hypothesis_store as store
+    from test_holdings_review_ui import _section
+    from test_holdings_watchlist_fit import _research
+
+    profile, inventory, retained, rule, journal = _shared_kpi(tmp_path, sheet, portfolio, monkeypatch)
+    first, second = (p.identity for p in profile.positions[:2])
+    _, checks = portfolio
+    records = store.load_hypotheses(tmp_path), journal.read_bytes()
+    app = _open(tmp_path)
+    assert "Shared assumption · Later filing met my KPI threshold" in _daily(app)
+    assert "KPI threshold met" not in _daily(app) and "1 of 4 holdings" in _daily(app)
+    assert "Review shared assumption · FICT, MOCK" == app.button(key="hp-daily-hypothesis").label
+    assert not any(s.label == "Assumptions to revisit" for s in app.selectbox)
+    app.button(key="hp-daily-intelligence").click().run()
+    assert any("after your thesis or review" in c.value and "2026-03-01" in c.value for c in app.caption)
+    rule("15")  # Still a hit, but no longer the rule that prompted the click.
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("Shared assumptions changed" in w.value for w in app.warning)
+    assert not any(t.value == "Earlier capacity assumption" for t in app.text)
+    _section(app, "Overview")
+    checks[second]["price_status"] = "stale"
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any(t.value == "Earlier capacity assumption" for t in app.text)
+    assert not any(t.value == "Later spending assumption" for t in app.text)
+    assert any("FICT" in t.value and "year below 15" in t.value and "13.333333" in t.value for t in app.text)
+    assert any("KPI source" in b.label and b.proto.url == inventory["latest"]["annual"]["source_url"]
+               for b in app.get("link_button"))
+    assert not any(b.label.startswith("I reviewed the links and KPI") for b in app.checkbox)
+    checks[second]["price_status"] = "checked"
+    app.session_state["hp-drivers"] = True
+    app.run()
+    consent = next(b for b in app.checkbox if b.label.startswith("I reviewed the links and KPI"))
+    assert "Stock weights linked to KPI prompts" not in _html(app)
+    consent.check()
+    app.session_state["hp-drivers"] = True
+    app.run()
+    assert not app.exception and "Stock weights linked to KPI prompts" in _html(app)
+    refreshed = checks[second]
+    refreshed["close"] += 1
+    refreshed["closes"][-1] = (refreshed["close_date"], refreshed["close"])
+    app.session_state["hp-drivers"] = True
+    app.run()
+    assert not app.exception and "Stock weights linked to KPI prompts" not in _html(app)
+    assert any(t.value == "Earlier capacity assumption" for t in app.text)
+    next(b for b in app.checkbox if b.label.startswith("I reviewed the links and KPI")).check()
+    app.session_state["hp-drivers"] = True
+    app.run()
+    assert "Stock weights linked to KPI prompts" in _html(app)
+    rule("16")
+    app.session_state["hp-drivers"] = True
+    app.run()
+    assert not app.exception and "Stock weights linked to KPI prompts" not in _html(app)
+    assert any("year below 16" in t.value for t in app.text)
+    _section(app, "Overview")
+    for stamp in ((_NOW - timedelta(minutes=1)).isoformat(), (_NOW - timedelta(days=2)).isoformat()):
+        checks[first]["filing_success_at"] = stamp
+        app.run()
+        assert not app.exception and not any(b.key == "hp-daily-hypothesis" for b in app.button)
+    checks[first]["filing_success_at"] = _NOW.isoformat()
+    other = _context()
+    current = next(p for p in other["business_trend"]["periods"] if p["period_end"] == "2025-12-31")
+    current["fields"]["operating_income"]["value"] = 50
+    retained.append(_research(first, other, _NOW.isoformat())[0])
+    app.run()
+    assert not app.exception and "FICT KPI unavailable" in _daily(app)
+    assert not any(b.key == "hp-daily-hypothesis" for b in app.button)
+    retained.clear()
+    rule("13")
+    app.run()
+    assert not app.exception and not any(b.key == "hp-daily-hypothesis" for b in app.button)
+    assert records == (store.load_hypotheses(tmp_path), journal.read_bytes())
+
+
+def test_record_a_kpi_interpretation_for_one_link_with_a_fresh_click_and_reopen_it_on_change(
+        tmp_path, sheet, portfolio, monkeypatch):
+    from src import holdings_hypothesis_store as store, holdings_test_review_store as memory
+    from test_holdings_review_ui import _capture_reports, _section
+    from test_holdings_profile import _path
+
+    tracked, checks = portfolio
+    profile, _, _, rule, journal = _shared_kpi(tmp_path, sheet, portfolio, monkeypatch)
+    original = store.load_hypotheses(tmp_path), journal.read_bytes()
+    monkeypatch.setattr(memory, "_now", lambda: _NOW)
+    checks[profile.positions[1].identity]["price_status"] = "stale"
+    reports = _capture_reports(monkeypatch)
+    app = _open(tmp_path)
+    app.button(key="hp-daily-hypothesis").click().run()
+    note = "Lower margin may reflect different segments. <script>private</script>"
+
+    def run():
+        app.session_state["hp-drivers"] = True
+        app.run()
+        assert not app.exception
+
+    def prepare():
+        next(t for t in app.text_input if t.label == "What does the FICT KPI mean for this assumption?").input(note)
+        run()
+        assert next(b for b in app.button if b.label == "Record FICT KPI review").disabled
+        next(c for c in app.checkbox if c.label == "I checked the FICT KPI against the filing and my test").check()
+        run()
+        button = next(b for b in app.button if b.label == "Record FICT KPI review")
+        assert not button.disabled
+        return button
+
+    button = prepare()
+    rule("15")
+    button.click()
+    run()
+    assert memory.load_test_reviews(tmp_path, kpi=True) == ((), None)
+    prepare().click()
+    run()
+    reviews, _ = memory.load_test_reviews(tmp_path, kpi=True)
+    assert len(reviews) == 1 and reviews[0].interpretation == note and "year below 15" in reviews[0].reading
+    assert memory.load_test_reviews(tmp_path) == ((), None)
+    run()
+    assert any(note in t.value and "KPI reviewed" in t.value for t in app.text)
+    assert not any(b.label == "Record FICT KPI review" for b in app.button)
+    _section(app, "Overview")
+    assert "Shared assumption" not in _daily(app) and "KPI threshold met" in _daily(app)
+    assert reports and all("Lower margin may" not in data for data in [*reports, _html(app)])
+    rule("16")
+    app.run()
+    assert "Shared assumption · Later filing met my KPI threshold" in _daily(app)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert any("Previous KPI review" in t.value and "year below 15" in t.value and note in t.value for t in app.text)
+    assert any("year below 16" in t.value for t in app.text) and note not in _html(app)
+    assert next(b for b in app.button if b.label == "Record FICT KPI review").disabled
+    _section(app, "Overview")
+    rule("15")
+    path = _path(tmp_path).with_name(memory._KPI_FILE)
+    path.write_bytes(b"broken")
+    app.run()
+    assert "Shared assumption · Later filing met my KPI threshold" in _daily(app)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert any("Cannot verify earlier KPI reviews" in item.value for item in app.warning)
+    assert path.read_bytes() == b"broken" and not any(b.label == "Record FICT KPI review" for b in app.button)
+    assert original == (store.load_hypotheses(tmp_path), journal.read_bytes())
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_estimate_draft_rechecks_the_shared_kpi_review_and_never_copies_the_interpretation(
+        tmp_path, sheet, portfolio, monkeypatch):
+    from datetime import date
+    from src import holdings_expectations as forecasts, holdings_test_review_store as memory
+    from src.holdings_hypothesis_store import load_hypotheses
+    from test_holdings_review_ui import _section
+
+    tracked, checks = portfolio
+    profile, inventory, _, rule, _ = _shared_kpi(tmp_path, sheet, portfolio, monkeypatch)
+    monkeypatch.setattr(memory, "_now", lambda: _NOW)
+    monkeypatch.setattr(forecasts, "_now", lambda: _NOW)
+    first = profile.positions[0].identity
+    snapshot = memory.list_research_contexts(profile_key="local", ticker=first[0], sec_cik=first[1],
+                                             project_root=tmp_path)[0]
+    hit = holdings_kpi_review.recheck_thresholds(tmp_path, tracked[:1], {first: snapshot}, {first: inventory},
+                                                checks, {first: "Checked"}, _NOW)[first]
+    rows, revision = load_hypotheses(tmp_path)
+    note = "Look for a change in utilization before assuming margin recovery."
+    memory.save_kpi_review(tmp_path, rows[0], hit, note, evidence_sha256=memory.kpi_digest(rows[0], hit),
+                           profile_revision=profile.revision, history_revision=revision,
+                           monitor_revision=None, revision=None)
+    records = memory.load_test_reviews(tmp_path, kpi=True)
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def run():
+        app.session_state["hp-expectations"] = True
+        app.run()
+        assert not app.exception
+
+    def control(group, label):
+        return next(w for w in group if w.label == label)
+
+    run()
+    control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31))
+    run()
+    label = "Revisit my FICT KPI review before forecasting"
+    assert not any(note in w.value for w in app.text)
+    control(app.checkbox, label).check()
+    run()
+    assert any(note in w.value and "Backlog contracts" in w.value and "Earlier capacity assumption" in w.value
+               for w in app.text)
+    assert any(b.proto.url == hit.source and "KPI review" in b.label for b in app.get("link_button"))
+    assert not control(app.text_input, "What has to be true for this estimate? (optional)").value
+    control(app.text_input, "My expectation in full USD").set_value("22")
+    rule("16")
+    control(app.button, "Save my expectation").click()
+    run()
+    assert forecasts.expectations(tmp_path)[0] == () and any("KPI review changed" in w.value for w in app.warning)
+    assert not any(note in w.value for w in app.text)
+    assert control(app.text_input, "My expectation in full USD").value == "22"
+    rule("14")
+    run()
+    assert not control(app.checkbox, label).value
+    app.selectbox(key="hp-expectation-issuer").select(profile.positions[1].identity)
+    run()
+    control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31))
+    run()
+    assert not any(c.label == label for c in app.checkbox)
+    app.selectbox(key="hp-expectation-issuer").select(first)
+    run()
+    control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31))
+    run()
+    control(app.checkbox, label).check()
+    run()
+    control(app.text_input, "My expectation in full USD").set_value("25")
+    control(app.button, "Save my expectation").click()
+    run()
+    locked, = forecasts.expectations(tmp_path)[0]
+    assert locked.usd == "25" and not locked.reason and not locked.lesson_ref and not locked.alternative
+    assert note not in repr(locked)
+    assert memory.load_test_reviews(tmp_path, kpi=True) == records
+
+
+def test_overlap_counts_each_trigger_once_and_excludes_hypotheses_without_a_later_hit(
+        tmp_path, sheet, portfolio, monkeypatch):
+    from src import holdings_hypothesis_store as store
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_review_ui import _section
+
+    tracked, checks = portfolio
+    profile = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    first, second, third, fourth = [p.identity for p in profile.positions]
+    notes = {k: _summary("Data center sales increased.") for k in checks}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes.keys(), notes)
+    for n, names in enumerate(((first, second), (first, third), (third, fourth))):
+        when = _NOW - timedelta(days=5 - n)
+        monkeypatch.setattr(store, "_now", lambda when=when: when)
+        links = tuple(store.HypothesisLink(*k, "Sales", "Fewer orders", evidence[k]) for k in names)
+        store.save_hypothesis(tmp_path, question, f"Demand case {n}", links, profile_revision=profile.revision,
+                              revision=store.load_hypotheses(tmp_path)[1])
+    monkeypatch.setattr(store, "_now", lambda: _NOW)
+    rows = store.load_hypotheses(tmp_path)
+    hit = holdings_kpi_review.CheckedThreshold(first, _NOW - timedelta(days=2), "Sales above 100",
+                                               "https://example.org/filing", None, "a", "b", "c" * 64, _NOW, (1,))
+    hits = {first: hit}
+    monkeypatch.setattr(holdings_kpi_review, "recheck_thresholds", lambda *args: hits)
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def render():
+        app.session_state["hp-drivers"] = True
+        app.run()
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Stock weights linked to KPI prompts" in h.proto.body)
+
+    def approve():
+        next(w for w in app.checkbox if w.label == "I reviewed the selected links and current disclosures").check()
+        return render()
+
+    render()
+    app.checkbox(key="hp-business-overlap").check()
+    render()
+    next(w for w in app.multiselect if w.label == "Assumptions to compare").set_value([0, 1, 2])
+    assert not render() and sum("KPI source" in w.label for w in app.get("link_button")) == 1
+    table = approve()
+    assert all(v in table for v in ("FICT", "$121.00", "8.58%", "MOCK, SAMP", "$685.00", "48.58%"))
+    assert "TEST" not in table
+    hits[second] = replace(hit, identity=second)
+    assert not render()
+    table = approve()
+    assert all(v in table for v in ("FICT, MOCK", "$383.00", "27.16%", "SAMP", "$423.00"))
+    checks[fourth]["price_status"] = "stale"
+    assert not render()
+    assert store.load_hypotheses(tmp_path) == rows
+
+
 def test_changed_shared_assumption_opens_exact_saved_reasoning_with_fresh_review(tmp_path, sheet, portfolio,
                                                                               monkeypatch):
     from src.holdings_hypothesis_store import HypothesisLink, load_hypotheses, save_hypothesis
@@ -193,15 +579,85 @@ def test_changed_shared_assumption_opens_exact_saved_reasoning_with_fresh_review
     notes[second] = _summary("Data center revenue grew.")
     app.run()
     assert "Shared assumption" not in _daily(app)
+
+    def reopen():
+        app.session_state["hp-drivers"] = True
+        app.run()
+        assert not app.exception
+
+    _section(app, "Financials")
+    reopen()
+    app.selectbox(key="hp-driver-question").select(question)
+    reopen()
+    app.checkbox(key="hp-driver-shared").check()
+    reopen()
+    assert any("reasoning match version #1" in c.value for c in app.caption)
+    assert any("Changed disclosures · MOCK" in w.value for w in app.warning)
+    next(w for w in app.checkbox if w.label == "Compare saved reasoning").check()
+    reopen()
+    assert any("Comparing #1" in c.value and "with #3" in c.value for c in app.caption)
+    assert not any("Different idea" in t.value for t in app.text)
+    _section(app, "Overview")
     # Only the first issuer differs from the most recent version of both ideas.
     notes[second] = _summary("Data center revenue unchanged.")
     notes[first] = _summary("Capital spending may rise.")
     app.run()
     assert "1 of 4 holdings to review" in _daily(app) and _daily(app).count("Shared assumption") == 1
     assert len(app.selectbox(key="hp-daily-assumptions").options) == 2
-    app.selectbox(key="hp-daily-assumptions").select(1).run()
+    app.selectbox(key="hp-daily-assumptions").select_index(1).run()
     app.button(key="hp-daily-hypothesis").click().run()
     assert not app.exception and any(w.value == "Different idea" for w in app.text)
+
+
+def test_same_day_prompt_stays_with_one_assumption_as_other_leads_clear(tmp_path, sheet, portfolio, monkeypatch):
+    from datetime import date
+    from src import holdings_hypothesis_store as store
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_review_ui import _capture_reports
+
+    tracked, _ = portfolio
+    sheet = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    first, second = [p.identity for p in sheet.positions[:2]]
+    notes = {first: _summary("Capital spending grew."), second: _summary("Data center orders grew.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    downloads = _capture_reports(monkeypatch)
+    question = "Infrastructure spending across holdings"
+    digests = _displayed_evidence(question, notes, notes)
+    tests = ("Bookings recover.", "Shipments decline.", "Discounts widen.")
+    saves = []
+    for index, test in enumerate(tests):
+        stamp = _NOW.replace(month=5, day=1, hour=12, minute=1, second=2, microsecond=index)
+        monkeypatch.setattr(store, "_now", lambda stamp=stamp: stamp)
+        links = (store.HypothesisLink(*first, "Private role", f"Personal check. {test}", digests[first]),
+                 store.HypothesisLink(*second, "Private role", "New customers.", digests[second]))
+        saves.append(store.save_hypothesis(tmp_path, question, f"Private event {index}", links,
+                                           profile_revision=sheet.revision, revision=store.load_hypotheses(tmp_path)[1]))
+        notes[first]["facts"].append((date(2026, 6, 1), test, f"https://example.org/later-{index}"))
+    monkeypatch.setattr(store, "_now", lambda: _NOW)
+    app = _open(tmp_path)
+    key = "hp-daily-assumptions"
+    menu = app.selectbox(key=key)
+    assert len(set(menu.options)) == 3
+    menu.select_index(1).run()
+    chosen = app.selectbox(key=key).options[1]
+    notes[first]["facts"].pop()
+    app.run()
+    assert not app.exception and app.selectbox(key=key).index == 0
+    assert app.selectbox(key=key).value == saves[1].saved_at
+    assert "12:01:02.000001 UTC" in chosen and "FICT wording match" in chosen
+    assert downloads and all(test not in chosen and test not in _daily(app) for test in tests)
+    for surface in [chosen, _daily(app), *downloads]:
+        for private in ("Private event", "Private role", "Personal check."):
+            assert private not in surface
+    notes[first]["facts"].pop()
+    app.run()
+    assert not app.exception and app.selectbox(key=key).value is None
+    assert not any(b.key == "hp-daily-hypothesis" for b in app.button)
+    app.selectbox(key=key).select_index(0).run()
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any(t.value == "Private event 0" for t in app.text)
+    assert tuple(saves) == store.load_hypotheses(tmp_path)[0]
 
 
 def test_missing_topic_or_disclosure_keeps_the_original_test_visible_only_while_held(tmp_path, sheet, portfolio,

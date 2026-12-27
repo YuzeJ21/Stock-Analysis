@@ -410,6 +410,22 @@ def test_monitor_never_uses_an_unverified_or_conflicting_filing_pair(pair, fault
         assert any("FICT" in c.value and "unavailable" in c.value for c in app.caption)
 
 
+@pytest.mark.parametrize("location", ["before", "after", "duplicate"])
+def test_disagreeing_prices_on_either_date_hold_annual_effects_even_with_the_same_display_price(pair, location):
+    issuer, before, after = pair
+    disputed = deepcopy(before) if location == "duplicate" else (before if location == "before" else after)
+    disputed["price_context"]["close"] += .0000001
+    app = _monitor(pair)
+    if location == "duplicate":
+        app.session_state.saves.append(_snapshot(disputed))
+    assert not _annual(app)
+    report = valuation_comparison(issuer, _snapshot(before), _snapshot(after), today=TODAY,
+                                  saves=app.session_state.saves)
+    assert report["earlier"]["peer"] and report["latest"]["peer"]
+    assert report["annual_change"] is None and "closing prices" in report["pe_reason"]
+    assert disputed["price_context"]["last_price_date"] in report["pe_reason"]
+
+
 def test_two_effects_reconcile_and_leave_the_saved_observations_untouched(pair):
     untouched = deepcopy(pair)
     change = _change(pair)

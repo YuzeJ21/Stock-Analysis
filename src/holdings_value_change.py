@@ -5,7 +5,7 @@ from decimal import Decimal, localcontext
 
 from src.company_sec_online_preview import _iso_date
 from src.holdings_analytics import _checked_prices, checked_session_prices, opening_paths
-from src.holdings_profile import Position, PositionSnapshot, position_windows
+from src.holdings_profile import Position, PositionSnapshot, ambiguous_position_ids, position_windows
 from src.holdings_review import money
 from src.holdings_scenarios import _hold
 from src.holdings_sessions import adjacent_session, supported_year, trading_day, trailing_sessions
@@ -68,11 +68,7 @@ def previous_mix(history, result, checks, now):
     for stock in opening.positions:
         if stock.identity in current:
             continue
-        # A renamed or reassigned security needs review. Exited names also need
-        # a completed, matching close even though they are absent from the current mix.
-        if any(cik == stock.sec_cik or ticker.replace(".", "-") == stock.ticker.replace(".", "-")
-               for ticker, cik in current):
-            return None
+        # Exited names need a completed matching close even though they are absent from the current mix.
         prices, issue = checked_session_prices(stock, checks.get(stock.identity), opening.as_of, now)
         if issue or tuple(prices.index[-2:]) != dates:
             return None
@@ -121,12 +117,16 @@ def compare_values(before, after, checks, *, today):
     opening = {p.identity: p for p in before.positions}
     closing = {p.identity: p for p in after.positions}
     rows, missing = [], []
+    disputed = ambiguous_position_ids(opening.keys() | closing.keys())
     if not start or not end:
         reason = "The required close is outside the supported US calendar."
         return dict(start=start, end=end, rows=[], missing=[(key, reason) for key in opening | closing], totals=None)
     with localcontext() as precision:
         precision.prec = 96
         for identity, position in (opening | closing).items():
+            if identity in disputed:
+                missing.append((identity, "Check the ticker and SEC issuer across both position dates."))
+                continue
             initial = opening.get(identity)
             final = closing.get(identity)
             quotes, problem = _checked_prices(position, checks.get(identity), today,
