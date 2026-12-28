@@ -290,25 +290,33 @@ def later_test_matches(row, summaries, today):
     return matches
 
 
-def _linked_test_labels(st, link, ranked, released, saved):
+def _linked_test_labels(st, link, ranked, summary, saved, comparison):
     """Compare wording only for an explicit time window and a later release."""
     prediction = _prediction(link.test, thesis_test=True)
     if not prediction or not prediction[2]:
         return {}
     directions = _test_directions(link.test, [note for note, _ in ranked])
-    if not directions:
+    if not directions and not comparison:
         return {}
-    if released <= saved:
+    if summary["released"] <= saved:
         st.caption(f"{link.ticker} · The release predates or shares the day you saved this test. "
                    "A later note date cannot establish a new result.")
         return {}
     if len(set(directions.values())) > 1:
         st.caption(f"{link.ticker} · Passages disagree on the test direction. Check the original figures and scope.")
-    return {note: " · Same direction as test" if value == "Same" else " · Contrasts with test"
-            for note, value in directions.items()}
+    labels = {note: " · Same direction as test" if value == "Same" else " · Contrasts with test"
+              for note, value in directions.items()}
+    if comparison:
+        checks = comparison.passage_checks(summary, ranked, directions)
+        if checks:
+            st.caption(f"{link.ticker} · Check the marked passages against both 10-Qs above. "
+                       "A passage can match your test even when the filed numbers differ.")
+        for note, issue in checks.items():
+            labels[note] = f"{labels.get(note, '')} · {issue}"
+    return labels
 
 
-def render_hypothesis_search(st, row, summaries, now):
+def render_hypothesis_search(st, row, summaries, now, *, filings=None):
     """Compare the words of each disproof test with its own company's later notes."""
     saved = _utc_timestamp(row.saved_at).date()
     today = now.date()
@@ -344,7 +352,8 @@ def render_hypothesis_search(st, row, summaries, now):
             label = "Shared wording only"
         if ranked:
             shared_only = label == "Shared wording only"
-            cues = {} if shared_only else _linked_test_labels(st, link, ranked, summary["released"], saved)
+            comparison = filings.get(link.identity) if filings else None
+            cues = {} if shared_only else _linked_test_labels(st, link, ranked, summary, saved, comparison)
             labeled |= bool(cues)
             (day, text, url), words = ranked[0]
             st.text(f"{name} · {label}{cues.get(ranked[0][0], '')} · {', '.join(words)}\n"

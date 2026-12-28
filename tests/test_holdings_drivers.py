@@ -791,8 +791,9 @@ def test_linked_losses_include_flat_days_and_count_a_shared_holding_once():
     assert not _offset_losses(DAYS[-21:], history, {**links, ("D", "4"): {1, 2}})
 
 
-def test_saved_hypotheses_count_shared_positions_once_across_questions_and_recheck_basis(tmp_path):
+def test_saved_hypotheses_count_shared_positions_once_across_questions_and_recheck_basis(tmp_path, monkeypatch):
     from datetime import datetime, time, timezone
+    from src import holdings_hypothesis_store
     from src.holdings_drivers import _displayed_evidence
     from src.holdings_hypothesis_store import HypothesisLink, load_hypotheses, save_hypothesis
     from test_holdings_analytics import A, B, DAYS, TODAY, _check
@@ -808,8 +809,12 @@ def test_saved_hypotheses_count_shared_positions_once_across_questions_and_reche
              c.identity: _summary("Inventory fell."), d.identity: _summary("Capital spending grew.")}
     investment = "Infrastructure spending across holdings"
     demand = "Data center demand"
+    saved_at = datetime.combine(TODAY, time(21), timezone.utc)
+    monkeypatch.setattr(holdings_hypothesis_store, "_now", lambda: saved_at)
 
     def save(question, label, positions, role):
+        nonlocal saved_at
+        saved_at += timedelta(seconds=1)
         evidence = _displayed_evidence(question, notes.keys(), notes)
         links = tuple(HypothesisLink(*p.identity, role, "Check volumes.", evidence[p.identity]) for p in positions)
         save_hypothesis(tmp_path, question, label, links, profile_revision=profile.revision,

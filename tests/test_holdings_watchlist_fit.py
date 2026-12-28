@@ -136,6 +136,174 @@ def test_shared_assumption_compares_checked_business_results_without_prices_or_f
     assert not render() and not prompt()
 
 
+def _linked_quarters(facts, filings):
+    from test_holdings_post_earnings import _after_close
+
+    _after_close(facts, filings)
+    filings[:] = [row for row in filings if row["form"] == "10-Q"]
+
+
+def test_linked_holdings_check_their_own_saved_tests_on_original_quarters_only(tmp_path, portfolio, monkeypatch):
+    from datetime import date
+
+    tracked, checks = portfolio
+    start = load_position_profile("local", tracked, project_root=tmp_path)
+    profile = save_positions("local", tracked, start.positions[:2], project_root=tmp_path, as_of=_DAYS[0])
+    first, second = [p.identity for p in profile.positions]
+    notes = {first: _summary("Capital spending grew."), second: _summary("Data center demand grew.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, (first, second), notes)
+    links = tuple(store.HypothesisLink(*k, "Equipment demand.", f"Revisit if revenue {verb} YoY.", evidence[k])
+                  for k, verb in ((first, "rises"), (second, "falls")))
+    monkeypatch.setattr(store, "_now", lambda: datetime(2025, 6, 15, tzinfo=timezone.utc))
+    store.save_hypothesis(tmp_path, question, "Orders change.", links, profile_revision=profile.revision,
+                          revision=None)
+    original = store.load_hypotheses(tmp_path)
+    stamp = _NOW.isoformat()
+    records = {k: _research(k, _context(_linked_quarters), stamp) for k in notes}
+    for k in records:
+        checks[k].update(last_split=None, filing_success_at=stamp, price_status="stale")
+        notes[k].update(end=date(2025, 9, 30), prior_end=date(2024, 9, 30), basis="Revenue",
+                        released=date(2025, 11, 3), accession=records[k][1]["latest"]["quarterly"]["accession"])
+        notes[k]["facts"].append((date(2025, 11, 4), "Revenue fell YoY.", f"https://example.org/{k[0]}"))
+    notes[first]["facts"].append((date(2025, 11, 4), "Revenue rose 12% YoY.", "https://example.org/revenue"))
+
+    def research(warn, issuers, scope, *, history=None):
+        return ({k: s for k, (s, _) in records.items()}, {k: i for k, (_, i) in records.items()}, set())
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", research)
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def results():
+        _open_shortlist(app)
+        return [t.value for t in app.text if "Filed comparison" in t.value]
+
+    assert not results()
+    app.selectbox(key="hp-driver-question").select(question)
+    assert not results()
+    app.checkbox(key="hp-driver-shared").check()
+    assert not results()
+    next(c for c in app.checkbox if c.label == "Check later notes against these tests").check()
+    assert not results() and any("Same direction as test" in t.value for t in app.text)
+    assert not any("Direction differs from the 10-Q comparison" in t.value for t in app.text)
+    draft = "Check whether this is a segment figure."
+    label = f"My interpretation of the {second[0]} passages"
+    next(w for w in app.text_input if w.label == label).set_value(draft)
+    results()
+    approval = f"I checked the {second[0]} passage against its source"
+    next(c for c in app.checkbox if c.label == approval).check()
+    results()
+    assert not next(b for b in app.button if b.label == f"Record {second[0]} review").disabled
+    next(c for c in app.checkbox if c.label == "Compare the latest filings for these links").check()
+    rows = results()
+    assert next(w for w in app.text_input if w.label == label).value == draft
+    assert not next(c for c in app.checkbox if c.label == approval).value
+    assert next(b for b in app.button if b.label == f"Record {second[0]} review").disabled
+    assert len(rows) == 2 and all("Revenue rose YoY" in row for row in rows)
+    assert any(first[0] in row and "Same direction" in row and "rises YoY" in row for row in rows)
+    assert any(second[0] in row and "Opposite direction" in row and "falls YoY" in row for row in rows)
+
+    def conflicts():
+        return [t.value for t in app.text if "Direction differs from the 10-Q comparison" in t.value]
+
+    assert len(conflicts()) == 2 and any(second[0] in row and "Same direction as test" in row for row in conflicts())
+    assert any(first[0] in t.value and "Calculated +30.00% YoY" in t.value for t in app.text)
+    for key in records:
+        assert any(f"/data/{int(key[1])}/" in b.proto.url and "2024-09-30" in b.label
+                   for b in app.get("link_button"))
+    checks[first]["filing_comparison_incomplete"] = True
+    remaining = results()
+    assert len(remaining) == 1 and second[0] in remaining[0]
+    assert len(conflicts()) == 1 and second[0] in conflicts()[0]
+    notes[second]["prior_end"] = date(2024, 9, 29)
+    assert results() == remaining and not conflicts()
+    notes[second]["prior_end"] = date(2024, 9, 30)
+    notes[second]["basis"] = "Net revenue"
+    assert results() == remaining and not conflicts()
+    notes[second]["basis"] = "Revenue"
+    notes[second]["accession"] = notes[first]["accession"]
+    results()
+    next(c for c in app.checkbox if c.label == "Check later notes against these tests").check()
+    assert results() == remaining and not conflicts()
+    checks[first]["filing_comparison_incomplete"] = False
+    records[first] = _research(first, _context(), stamp)
+    assert results() == remaining  # A newer annual blocks the 10-Q.
+    notes[second] = _summary("Data center demand fell.")
+    assert not results() and store.load_hypotheses(tmp_path) == original
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_disproof_exposure_counts_shared_companies_once_and_keeps_all_stocks_in_the_denominator(
+        tmp_path, portfolio, monkeypatch):
+    from src import holdings_watchlist_fit
+    from src.holdings_sessions import close_time
+    from test_holdings_risk_mix import _weight_rows
+
+    tracked, checks = portfolio
+    start = load_position_profile("local", tracked, project_root=tmp_path)
+    profile = save_positions("local", tracked, start.positions, project_root=tmp_path, as_of=_DAYS[0])
+    first, second, third, fourth = [p.identity for p in profile.positions]
+    notes = {k: _summary("Capital spending grew.") for k in (first, second, third)}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes, notes)
+    clock = [datetime(2025, 6, 15, tzinfo=timezone.utc)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+    for key, verb in ((second, "rises"), (third, "falls")):
+        links = (store.HypothesisLink(*first, "Customer.", "Revenue rises YoY.", evidence[first]),
+                 store.HypothesisLink(*key, "Supplier.", f"Revenue {verb} YoY.", evidence[key]))
+        store.save_hypothesis(tmp_path, question, f"Orders shift at {key[0]}.", links,
+                              profile_revision=profile.revision, revision=store.load_hypotheses(tmp_path)[1])
+        clock[0] += timedelta(minutes=1)
+    stamp = _NOW.isoformat()
+    records = {k: _research(k, _context(_linked_quarters), stamp) for k in notes}
+    for check in checks.values():
+        check.update(last_split=None, filing_success_at=stamp)
+
+    def research(warn, issuers, scope, *, history=None):
+        return ({k: s for k, (s, _) in records.items()}, {k: i for k, (_, i) in records.items()}, set())
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", research)
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def results():
+        _open_shortlist(app)
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Exposure to filed disproof directions")
+
+    assert not results()
+    app.checkbox(key="hp-business-overlap").check()
+    assert not results()
+    next(w for w in app.multiselect if w.label == "Assumptions to compare").set_value([0, 1])
+    assert not results()
+    next(w for w in app.checkbox if w.label == "I reviewed the selected links and current disclosures").check()
+    assert not results()
+    next(w for w in app.checkbox if w.label == "Check the selected tests against original 10-Qs").check()
+    assert results() == [["At least one assumption", "FICT, MOCK", "$383.00", "27.16%"],
+                         ["Two or more assumptions", "FICT", "$121.00", "8.58%"]]
+    assert any("4 of 4" in w.value and "before close" in w.value for w in app.caption)
+    assert any("FICT · #1, #2" in w.value and "same revenue change" in w.value for w in app.caption)
+    latest = holdings_watchlist_fit.latest_statement
+
+    def at_close(*args, **kwargs):
+        (period, _), issue = latest(*args, **kwargs)
+        return (period, close_time(_NOW.date())), issue
+
+    with monkeypatch.context() as mod:
+        mod.setattr(holdings_watchlist_fit, "latest_statement", at_close)
+        assert not results()
+        assert any("0 of 4" in w.value and "before close" in w.value for w in app.caption)
+    checks[first]["filing_comparison_incomplete"] = True
+    assert results() == [["At least one assumption", "MOCK", "$262.00", "18.58%"],
+                         ["Two or more assumptions", "None", "$0.00", "0.00%"]]
+    assert any("2 of 4" in w.value and "before close" in w.value for w in app.caption)
+    assert not any("same revenue change" in w.value for w in app.caption)
+    checks[fourth]["price_status"] = "stale"
+    assert not results()
+
+
 def test_compare_unheld_company_with_current_saved_links_then_change_sheet(tmp_path, portfolio, monkeypatch):
     tracked, checks = portfolio
     start = load_position_profile("local", tracked, project_root=tmp_path)

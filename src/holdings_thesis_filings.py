@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from decimal import Decimal, localcontext
 from hashlib import sha256
 
-from src.company_sec_online_preview import REVENUE_LABELS
+from src.company_sec_online_preview import REVENUE_LABELS, _utc_timestamp
 from src.holding_disclosures import original_period_filing
 from src.holdings_expectations import _direct_quarter, comparable_year_ago
 from src.holdings_explanation_search import _prediction, _RISING, active_condition
@@ -160,7 +160,24 @@ def filed_test(issuer, follow, snapshot, checked, now):
     if not checked or not snapshot:
         return None
     condition = active_condition(issuer, follow, now)
-    prediction = _prediction(condition.summary, thesis_test=True) if condition else None
+    if not condition:
+        return None
+    review = follow.journal.latest_thesis_review
+    scope = follow.journal.current_thesis, condition, review
+    return _dated_test(issuer, condition.summary, _recorded(condition), snapshot, checked, now, scope, review)
+
+
+def linked_filed_test(issuer, hypothesis, snapshot, checked, now):
+    """Use the test from this exact saved business link, independently of the single-company journal."""
+    link = next((item for item in hypothesis.links if item.identity == (issuer.ticker, issuer.sec_cik)), None)
+    if not link or not checked or not snapshot:
+        return None
+    recorded = _utc_timestamp(hypothesis.saved_at)
+    return _dated_test(issuer, link.test, recorded, snapshot, checked, now, (hypothesis, link))
+
+
+def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review=None):
+    prediction = _prediction(wording, thesis_test=True)
     if (not prediction or prediction[2] not in (YEAR_OVER_YEAR, QUARTER_OVER_QUARTER)
             or prediction[0] not in ("revenue", "net sales", "operating margin", "net income")):
         return None
@@ -168,9 +185,8 @@ def filed_test(issuer, follow, snapshot, checked, now):
     if not current:
         return None
     end = current.period.end
-    recorded = _recorded(condition)
-    review = follow.journal.latest_thesis_review
-    if (recorded.date().isoformat() >= end or (review and _recorded(review) >= current.accepted_at)
+    if (recorded.date().isoformat() >= end or recorded >= current.accepted_at
+            or (review and _recorded(review) >= current.accepted_at)
             or original_period_filing(checked, end) != checked["latest"]["quarterly"]
             or any(r["period_end"] >= end for r in checked["periods"]["annual"] + checked.get("metadata_gaps", []))):
         return None
@@ -198,7 +214,7 @@ def filed_test(issuer, follow, snapshot, checked, now):
         before, after = (_value(report, subject, basis) for report in (prior, current))
     if before is None or after is None:
         return None
-    scope = (issuer.ticker, issuer.sec_cik, follow.journal.current_thesis, condition, review,
+    scope = (issuer.ticker, issuer.sec_cik, *scope,
              checked["packet_digest"], latest_snapshot(snapshot)["snapshot_sha256"])
     receipt = sha256(repr(scope).encode()).hexdigest()
     sources = tuple((r.period.end, r.period.source_url) for r in (prior, current))

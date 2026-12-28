@@ -417,6 +417,29 @@ def test_thesis_compares_only_matching_sales_definitions_and_keeps_generic_notes
     assert "Net income fell YoY" in compare(including, "net income").result
 
 
+def test_shared_test_requires_issuer_window_and_a_public_baseline_before_the_link(portfolio, review):
+    from src.holdings_hypothesis_store import Hypothesis, HypothesisLink
+    from src.holdings_thesis_filings import linked_filed_test
+    from test_holdings_fundamentals import FICT
+
+    saved, checked = _filed_pair(portfolio, review)
+    original = HypothesisLink(*KEY, "Supplier.", "Revenue falls sequentially.", "a" * 64)
+    other = HypothesisLink("ZZZZ", "0000009988", "Buyer.", "Revenue rises YoY.", "b" * 64)
+
+    def check(link=original, day="2025-08-01T12:00:01Z"):
+        row = Hypothesis("Demand", "Orders shift.", (link, other), day)
+        return linked_filed_test(FICT, row, saved, checked, _NOW)
+
+    assert check().direction == "Opposite direction"
+    assert [date for date, _ in check().sources] == ["2025-06-30", "2025-09-30"]
+    assert not check(day="2025-08-01T12:00:00Z")
+    assert not check(day="2025-09-30T01:00:00Z")
+    assert not check(replace(original, sec_cik="0000000056"))
+    assert not check(replace(original, test="Revenue falls."))
+    assert not check(replace(original, test="Cloud revenue falls YoY."))
+    assert not check(replace(original, test="Revenue falls 10% YoY."))
+
+
 def test_sequential_condition_requires_an_adjacent_original_filed_before_the_test(tmp_path, portfolio, review):
     from src.holdings_thesis_filings import filed_test
     from src.research_thesis_journal import load_journal_entries

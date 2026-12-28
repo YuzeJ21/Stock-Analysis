@@ -58,6 +58,7 @@ class WatchlistResearch:
     saves: tuple = ()
     inventory: dict | None = None
     thesis_test: FiledTest | None = None
+    link_test: FiledTest | None = None
 
 
 def _comparison_changes(period):

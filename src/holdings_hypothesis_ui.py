@@ -150,6 +150,68 @@ def _threshold_weights(st, groups, result):
                "as the denominator and cannot establish business impact.")
 
 
+def _overlap_tests(st, selected, watchlist, result, now, consent):
+    """Each disproof test belongs to a link. Each holding contributes value once per group."""
+    from src import holdings_review as view
+    from src.company_sec_online_preview import _iso_date
+    from src.holdings_concentration import stock_exposure, stock_values
+    from src.holdings_scenarios import scenario_dollars, scenario_weight
+    from src.holdings_sessions import close_time, trading_day
+
+    day = _iso_date(result["as_of"])
+    if not day or not trading_day(day) or close_time(day) > now:
+        return
+    if not st.checkbox("Check the selected tests against original 10-Qs", key="hp-overlap-tests-" + consent):
+        return
+    positions = [(p["ticker"], p["sec_cik"]) for p in result["positions"]]
+    rows, sources, hits, measures = [], {}, {}, {}
+    verified = 0
+    for index, row in selected:
+        for link in row.links:
+            key = link.identity
+            record = watchlist[key][2](hypothesis=row) if key in watchlist and key in positions else None
+            test = record.link_test if record else None
+            name = f"#{index + 1}", link.ticker
+            if not test:
+                rows.append((*name, "—", "—", "No comparable test"))
+                continue
+            if record.statement[1] >= close_time(day):
+                rows.append((*name, "—", "—", "Accepted at or after close"))
+                continue
+            verified += 1
+            rows.append((*name, test.sources[0][0], test.sources[1][0], test.result))
+            for end, url in test.sources:
+                sources[link.ticker, end] = url
+            if test.direction == "Same direction":
+                hits.setdefault(key, set()).add(index)
+                fact = key, test.subject, test.revenue_basis, test.window, test.sources, test.before, test.after
+                measures.setdefault(fact, set()).add(index)
+    fields = ("Assumption", "Holding", "Baseline end", "Quarter end", "Filed change vs my test")
+    st.html(view._wrap(view._table("Filed changes against the selected tests", fields, rows)))
+    st.caption(f"{verified} of {len(rows)} linked tests have comparable filings accepted before close on {day}. "
+               "A missing comparison leaves the test open. Each company uses its own fiscal dates.")
+    if not verified:
+        return
+    with st.expander("Inspect the original 10-Qs behind these tests"):
+        for (ticker, end), url in sources.items():
+            st.link_button(f"{ticker} · 10-Q · {end}", url, key=f"hp-overlap-source-{ticker}-{end}")
+    values = stock_values(result["positions"])
+    weights = []
+    for minimum, label in ((1, "At least one assumption"), (2, "Two or more assumptions")):
+        names = [key[0] for key in positions if len(hits.get(key, ())) >= minimum]
+        amount, weight = stock_exposure(values, names)
+        weights.append((label, ", ".join(names) or "None", scenario_dollars(amount), scenario_weight(weight)))
+    fields = ("Same direction as my disproof test", "Holdings", "Stock value", "Portfolio weight")
+    st.html(view._wrap(view._table("Exposure to filed disproof directions", fields, weights)))
+    st.caption("Each row counts a holding once against all stocks. The second row is part of the first. "
+               "These weights cannot estimate a loss.")
+    for (key, subject, *_), indexes in measures.items():
+        if len(indexes) > 1:
+            numbers = ", ".join(f"#{i + 1}" for i in sorted(indexes))
+            st.caption(f"{key[0]} · {numbers} rely on the same {subject} change in the same two filings. "
+                       "Count this as one observation when weighing the evidence.")
+
+
 def render_overlap(st, root, profile, checks, now, evidence_for, *, thresholds, watchlist=(), limits=None, summaries=None,
                    linked_forecasts=None):
     """Compare membership across owner-selected questions, counting each stock once per row."""
@@ -220,6 +282,8 @@ def render_overlap(st, root, profile, checks, now, evidence_for, *, thresholds, 
                "These weights measure shared holdings. The direction and size of any business effect remain unknown.")
     if prompts:
         _threshold_weights(st, prompts, result)
+    if overlap and watchlist:
+        _overlap_tests(st, zip(indexes, selected, strict=True), watchlist, result, now, consent)
     baskets = render_linked_weights(st, profile.history, groups, checks, now, result, memberships=memberships,
                                     drawdown_limit=(limits or {}).get("drawdown"))
     render_overlap_losses(st, profile, memberships, checks, now, result["as_of"])
@@ -330,7 +394,7 @@ def show_missing_tests(st, root, focus, summaries):
                "these links. Exposure and scenario controls for this hypothesis are withheld.")
 
 
-def _test_reviews(st, root, profile, row, displayed, summaries, now, history_revision, current):
+def _test_reviews(st, root, profile, row, displayed, summaries, now, history_revision, current, filings):
     try:
         reviews, revision = load_test_reviews(root)
     except (ValueError, OSError, RecursionError):
@@ -357,7 +421,7 @@ def _test_reviews(st, root, profile, row, displayed, summaries, now, history_rev
             note = st.text_input(f"My interpretation of the {link.ticker} passages", max_chars=240, key=prefix,
                                  help="What changed your view, and what is still uncertain?").strip()
             # Keep a sibling issuer's draft, but renew confirmation after any concurrent review.
-            receipt = prefix + sha256(repr((revision, note)).encode()).hexdigest()[:24]
+            receipt = prefix + sha256(repr((revision, note, filings.get(identity))).encode()).hexdigest()[:24]
             checked = st.checkbox(f"I checked {source_check}", key=receipt + "-confirm", disabled=not note)
             st.caption("Recording clears only this wording prompt until the passages or release change. "
                        "Your saved assumption and disclosure checks stay separate.")
@@ -470,18 +534,19 @@ def render_draft_review(st, root, profile, issuer, summaries, snapshots, invento
     return receipt, hit
 
 
-def _linked_statements(st, row, watchlist, scope):
+def _linked_statements(st, row, watchlist, scope, summaries):
     """Compare the latest verified filings independently of estimates, weights and price history."""
     from src import holdings_review as view
     from src.holdings_cash_quality import render_linked_cash
     from src.holdings_post_earnings import _operating_changes
 
     if not watchlist or not st.checkbox("Compare the latest filings for these links", key=scope):
-        return
+        return {}
     saved = _utc_timestamp(row.saved_at)
     rows, periods, sources, gaps, later = [], {}, [], [], []
+    comparisons, aligned = {}, {}
     for link in row.links:
-        record = watchlist[link.identity][2]() if link.identity in watchlist else None
+        record = watchlist[link.identity][2](hypothesis=row) if link.identity in watchlist else None
         if not record or not record.statement:
             rows.append((link.ticker, "Check needed", *("—",) * 6))
             if record:
@@ -493,6 +558,13 @@ def _linked_statements(st, row, watchlist, scope):
         rows.append((link.ticker, period.form, period.start, period.end, accepted.strftime("%Y-%m-%d %H:%M"),
                      timing, view.pct(revenue), view.pct(margin, unit=" pp")))
         sources.append((link.ticker, period))
+        if record.link_test:
+            comparisons[link.ticker] = link.test, record.link_test
+            summary = summaries.get(link.identity)
+            if (summary and not summary.get("eps_conflict") and summary["accession"] == period.accession
+                    and saved.date() < summary["released"] <= _utc_timestamp(record.inventory["observed_at"]).date()
+                    and record.link_test.aligned(summary)):
+                aligned[link.identity] = record.link_test
         if period.prior_issue:
             gaps.append(f"{link.ticker} · {period.prior_issue}")
         if accepted > saved and period.comparison_window:
@@ -502,6 +574,13 @@ def _linked_statements(st, row, watchlist, scope):
     st.html(view._wrap(view._table("Results for the saved business links", columns, rows)))
     st.caption("Timing compares SEC acceptance with when you saved the link. A later filing can cover an earlier "
                "period. Each change uses the same company’s comparable year-ago figures.")
+    if comparisons:
+        st.caption(f"Checked {len(comparisons)} of {len(row.links)} company tests against original 10-Qs. "
+                   "The earlier filing predates the link and the later quarter ended after it. "
+                   "The direction alone cannot establish the cause or decide whether to keep the link.")
+        for ticker, (test, comparison) in comparisons.items():
+            st.text(f"{ticker} · Filed comparison · {comparison.sources[-1][0]}\n{test}\n{comparison.result}",
+                    width="stretch")
     for (form, _, end, _, _), figures in periods.items():
         for index, metric in ((1, "Revenue"), (2, "Operating margin")):
             values = [(item[0], round(item[index], 2)) for item in figures if item[index] is not None]
@@ -521,6 +600,11 @@ def _linked_statements(st, row, watchlist, scope):
             if period.prior_source:
                 st.link_button(f"{ticker} · Year ago · {period.prior_end}", period.prior_source,
                                key=scope + "-previous-" + ticker)
+            if ticker in comparisons:
+                end, url = comparisons[ticker][1].sources[0]
+                if (end, url) != (period.prior_end, period.prior_source):
+                    st.link_button(f"{ticker} · Test baseline · {end}", url, key=scope + "-baseline-" + ticker)
+    return aligned
 
 
 def hypothesis_history(st, root, question, evidence, prefix, summaries, now, *, profile, thresholds, result, focus=None,
@@ -564,16 +648,17 @@ def hypothesis_history(st, root, question, evidence, prefix, summaries, now, *, 
                 if result and st.checkbox("I reviewed the links and KPI evidence for these weights",
                                           key="hp-kpi-weights-" + consent):
                     _threshold_weights(st, groups, result)
+            filings = {}
             if current and not changed and _utc_timestamp(row.saved_at) <= now:
-                _linked_statements(st, row, watchlist, key + f"-statements-{index}")
+                filings = _linked_statements(st, row, watchlist, key + f"-statements-{index}", summaries)
             _kpi_reviews(st, root, profile, row, hits, revision)
             if focus and focus.wording and row.saved_at == focus.saved_at:
                 names = ", ".join(k[0] for k in focus.wording)
                 st.caption(f"{names} · Later wording matches your test. Check the original text for context "
                            "and direction before drawing a conclusion.")
-            displayed = render_hypothesis_search(st, row, summaries, now)
+            displayed = render_hypothesis_search(st, row, summaries, now, filings=filings)
             if displayed is not None:
-                _test_reviews(st, root, profile, row, displayed, summaries, now, revision, current)
+                _test_reviews(st, root, profile, row, displayed, summaries, now, revision, current, filings)
             if result and st.button("Start from saved hypothesis", key=prefix + key + "-start-" + row.saved_at):
                 if not _start(st.session_state, prefix, row, evidence):
                     st.info("Clear the current description and uncheck every holding before starting a new draft.")

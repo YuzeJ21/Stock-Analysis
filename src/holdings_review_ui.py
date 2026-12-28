@@ -99,7 +99,7 @@ def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions
     from src.holdings_dashboard import _filing_status
     from src.holdings_watchlist_fit import WatchlistResearch, latest_statement
 
-    def load(issuer, evidence, follow):
+    def load(issuer, evidence, follow, *, hypothesis=None):
         key = issuer.ticker, issuer.sec_cik
         check = checks.get(key, {})
         status = _filing_status(check, issuer, evidence, now, incomplete=key in incomplete, update=updates.get(key))
@@ -117,16 +117,21 @@ def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions
         saves = tuple(history.get(key, ()))
         statement, issue = latest_statement(issuer, saved.get(key), packets.get(key), check, status, now,
                                             history=saves)
-        comparison = None
-        if key not in held and statement and statement[0].form == "10-Q" and follow.journal:
+        comparison = link_test = None
+        linked = key in held and hypothesis is not None
+        if statement and statement[0].form == "10-Q" and (linked or (key not in held and follow.journal)):
             from src.holdings_post_earnings import _checked_inventory
-            from src.holdings_thesis_filings import filed_test
+            from src.holdings_thesis_filings import filed_test, linked_filed_test
 
             checked = _checked_inventory(issuer, packets.get(key), check, status, now)
-            comparison = filed_test(issuer, follow, quarter_sources(saved, history).get(key), checked, now)
+            source = quarter_sources(saved, history).get(key)
+            comparison = (linked_filed_test(issuer, hypothesis, source, checked, now) if linked
+                          else filed_test(issuer, follow, source, checked, now))
             if comparison and comparison.sources[-1] != (statement[0].end, statement[0].source_url):
                 comparison = None
-        return WatchlistResearch(statement, issue, saves, packets.get(key), comparison)
+            if linked:
+                link_test, comparison = comparison, None
+        return WatchlistResearch(statement, issue, saves, packets.get(key), comparison, link_test)
 
     return {(i.ticker, i.sec_cik): (i, follow, partial(load, i, evidence, follow))
             for i, evidence, follow in rows if i == evidence.issuer}
