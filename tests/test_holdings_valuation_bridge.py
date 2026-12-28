@@ -8,7 +8,7 @@ from streamlit.testing.v1 import AppTest
 from src.holdings_valuation_history import valuation_comparison
 from src.online_filing_context import build_filing_inventory
 from src.online_peer_earnings import annual_eps_context
-from src.online_research_context_store import _snapshot
+from src.online_research_context_store import _digest, _snapshot
 from test_holdings_valuation import _with_references
 from test_holdings_valuation_history import TODAY, _panel
 from test_online_filing_context import _filing, _profile
@@ -61,9 +61,17 @@ def pair():
     return issuer, earlier, later
 
 
+def _saved(context, when=None):
+    snapshot = _snapshot(context)
+    snapshot["saved_at"] = when or snapshot["observed_at"]
+    del snapshot["snapshot_sha256"]
+    snapshot["snapshot_sha256"] = _digest(snapshot)
+    return snapshot
+
+
 def _change(pair, inventory=None):
     issuer, earlier, later = pair
-    report = valuation_comparison(issuer, _snapshot(earlier), _snapshot(later), today=TODAY, inventory=inventory)
+    report = valuation_comparison(issuer, _saved(earlier), _saved(later), today=TODAY, inventory=inventory)
     assert report["earlier"]["peer"] and report["latest"]["peer"]
     assert report["pe_change"] is None  # Reserved for price-only changes on the same filing.
     return report["annual_change"]
@@ -78,14 +86,14 @@ def _monitor_panel():
     key = issuer.ticker, issuer.sec_cik
     render_valuation_monitor(st, [issuer], {key: st.session_state.saves}, inventories={key: st.session_state.inventory},
                              coverage={key: st.session_state.status}, today=PEER_NOW.date(), profile_key="local",
-                             bands=st.session_state.get("bands"))
+                             bands=st.session_state.get("bands"), checks=st.session_state.get("checks"))
 
 
 def _monitor(pair):
     issuer, earlier, later = pair
     app = AppTest.from_function(_monitor_panel, default_timeout=20)
     app.session_state.issuer = issuer
-    app.session_state.saves = [_snapshot(later), _snapshot(earlier)]
+    app.session_state.saves = [_saved(later), _saved(earlier)]
     app.session_state.inventory = later["filing_inventory"]
     app.session_state.status = "Checked"
     return app
@@ -126,11 +134,39 @@ def _quarterly_monitor(*, fault=None):
     if fault == "changed EPS":
         previous = _save(context, 25, eps=2, day="2026-10-29")
     app = _monitor((issuer, previous["context"], latest))
-    app.session_state.saves.insert(1, old)
+    app.session_state.saves.insert(1, _saved(old["context"]))
     app.session_state.inventory = inventory
     if fault == "stale":
         app.session_state.status = "Over 24h old"
     return app
+
+
+def test_annual_effect_requires_a_timely_save_of_the_selected_close(pair):
+    issuer, earlier, later = pair
+    accepted = later["filing_inventory"]["latest"]["annual"]["accepted_at"]
+    late, timely = _saved(earlier, accepted), _saved(earlier)
+    app = _monitor(pair)
+    app.session_state.saves[-1] = late
+    assert not _annual(app) and app.dataframe[0].value.loc[0, "Annual P/E"] == "30.00×"
+    assert any("saved before" in c.value for c in app.caption)
+    app.session_state.saves.append(timely)
+    assert "+5.00×" in _annual(app)
+    # History compares the owner's exact two saves, even if a timely copy exists elsewhere.
+    report = valuation_comparison(issuer, late, _saved(later), today=TODAY, saves=[timely])
+    assert "saved before" in report["annual_change"].reason and report["annual_change"].total is None
+    assert report["earlier"]["peer"] and report["latest"]["peer"]
+
+
+def test_held_quarter_uses_first_timely_copy_of_nearest_close_only():
+    app = _quarterly_monitor()
+    prior = app.session_state.saves[-1]["context"]
+    app.session_state.saves[-1] = _saved(prior, "2026-10-29T18:10:00-04:00")
+    _annual(app)
+    assert not any("Annual P/E around 10-Q" in h.proto.body for h in app.get("html"))
+    assert app.dataframe[0].value.loc[0, "Change vs prior"] == "+5.00×"
+    app.session_state.saves.append(_saved(prior, "2026-10-29T18:09:59-04:00"))
+    _annual(app)
+    assert any("Annual P/E around 10-Q" in h.proto.body and "+5.00×" in h.proto.body for h in app.get("html"))
 
 
 def test_quarterly_pe_holds_the_annual_basis_fixed_and_uses_the_nearest_pre_acceptance_save():
@@ -268,7 +304,7 @@ def test_selecting_a_historical_pair_does_not_bypass_another_save_of_the_same_fi
         subject["earnings_context"] = {}
     app = AppTest.from_function(_panel, default_timeout=15)
     app.session_state.issuer = issuer
-    app.session_state.saved = [_snapshot(later), _snapshot(earlier), _snapshot(other)]
+    app.session_state.saved = [_saved(later), _saved(earlier), _saved(other)]
     app.run()
     assert not app.exception
     text = " ".join(m.value for m in app.markdown)
@@ -294,6 +330,93 @@ def test_monitor_separates_new_filing_effects_from_price_only_ranges(pair):
     assert not app.get("link_button") and pair == original
 
 
+def test_held_monitor_and_selected_saves_recheck_split_since_the_earlier_eps(pair):
+    issuer, earlier, later = pair
+    identity = issuer.ticker, issuer.sec_cik
+    app = _monitor(pair)
+    check = {"last_split": "2025-05-01"}
+    app.session_state["checks"] = {identity: check}
+    assert not _annual(app)
+    assert any("split on 2025-05-01" in c.value for c in app.caption)
+    assert app.dataframe[0].value.loc[0, "Annual P/E"] == "30.00×"
+    check["last_split"] = "2026-02-10"
+    assert not _annual(app) and not app.dataframe
+    check["last_split"] = "2024-12-31"
+    assert "+5.00×" in _annual(app)
+    check["last_split"] = "2025-05-01"
+    app.session_state["checks"] = {("OTHER", issuer.sec_cik): check}
+    assert "+5.00×" in _annual(app)
+
+    history = AppTest.from_function(_panel, default_timeout=15)
+    history.session_state.issuer = issuer
+    history.session_state.saved = [_saved(later), _saved(earlier)]
+    history.session_state.checks = {identity: check}
+    history.run()
+    assert not history.exception and any("split on 2025-05-01" in c.value for c in history.caption)
+    text = " ".join(m.value for m in history.markdown)
+    assert "+12.50×" not in text and "25.00×" in text and "30.00×" in text
+    # A later event cannot invalidate a historical comparison that predates it.
+    check["last_split"] = "2026-11-01"
+    history.run()
+    assert not history.exception and any("+12.50×" in m.value for m in history.markdown)
+
+
+def test_held_price_conflicts_check_exact_monitor_values_without_sourcing_a_missing_close(pair):
+    from test_holdings_pe_alerts import _inputs
+    from test_holdings_valuation import PEER_NOW
+
+    issuer, earlier, latest = pair
+    app = _monitor(pair)
+    check = _inputs((issuer, latest))["check"]
+    key = issuer.ticker, issuer.sec_cik
+    app.session_state["checks"] = {key: check}
+    original = _annual(app)
+    assert "+5.00×" in original
+    # The display rounds to 20.00, yet the retained prices disagree.
+    check["closes"].insert(0, ("2025-10-30", 20.0000001))
+    assert not _annual(app) and app.dataframe[0].value.loc[0, "Annual P/E"] == "30.00×"
+    assert any("disagree on 2025-10-30" in c.value for c in app.caption)
+    history = valuation_comparison(issuer, _saved(earlier), _saved(latest), today=PEER_NOW.date(),
+                                   inventory=latest["filing_inventory"], check=check)
+    assert history["annual_change"] is None and "2025-10-30" in history["pe_reason"]
+    # A retained checked price can expose a historical disagreement after it expires.
+    stale = dict(check, price_status="stale", original_price_status="checked")
+    history = valuation_comparison(issuer, _saved(earlier), _saved(latest), today=TODAY,
+                                   inventory=latest["filing_inventory"], check=stale)
+    assert "2025-10-30" in history["pe_reason"]
+    check["currency"] = "CAD"
+    assert _annual(app) == original
+    check["currency"] = "USD"
+    check["closes"][0] = ("2025-10-30", 20.)
+    assert _annual(app) == original
+    check.update(close=31., closes=[("2026-10-30", 31.)])
+    assert not _annual(app) and not app.dataframe
+    assert any("disagree on 2026-10-30" in c.value for c in app.caption)
+
+
+def test_monitor_range_conflicts_leave_independently_verified_quarter_dates_available():
+    from test_holdings_pe_alerts import _inputs
+
+    app = _quarterly_monitor()
+    issuer = app.session_state.issuer
+    check = _inputs((issuer, app.session_state.saves[0]["context"]))["check"]
+    app.session_state["checks"] = {(issuer.ticker, issuer.sec_cik): check}
+    check["closes"][:0] = [("2026-10-28", 22.), ("2026-10-29", 25.)]
+
+    def has_quarter():
+        _annual(app)
+        return any("Annual P/E around 10-Q" in h.proto.body for h in app.get("html"))
+
+    assert has_quarter()
+    row = app.dataframe[0].value.iloc[0]
+    assert row["Earlier P/E"] == row["Change vs prior"] == "—" and "2026-10-28" in row["Review"]
+    check["closes"][1] = ("2026-10-29", 24.)
+    assert not has_quarter()
+    assert "2026-10-29" in app.dataframe[0].value.loc[0, "Review"]
+    check["closes"][:2] = [("2026-10-28", 21.), ("2026-10-29", 25.)]
+    assert has_quarter() and app.dataframe[0].value.loc[0, "Change vs prior"] == "+5.00×"
+
+
 def test_split_reported_only_on_an_intervening_close_blocks_annual_attribution(pair):
     from test_holdings_pe_alerts import _save
 
@@ -308,21 +431,42 @@ def test_split_reported_only_on_an_intervening_close_blocks_annual_attribution(p
 
 
 def test_price_change_per_share_uses_the_same_filings_and_disappears_when_the_check_lapses(pair):
+    from test_holdings_risk_mix import _weight_rows
+
     original = deepcopy(pair)
     app = _monitor(pair)
+
+    def hurdle():
+        return _weight_rows("".join(n.proto.body for n in app.get("html")), "EPS at the earlier P/E")
 
     def prices():
         return "".join(n.proto.body for n in app.get("html") if "Price changes across annual filings" in n.proto.body)
 
-    assert _annual(app) and not prices()
+    assert _annual(app) and not prices() and not hurdle()
     app.checkbox(key="hp-annual-price-change").check().run()
     assert not app.exception
     html = prices()
     assert all(s in html for s in ("FICT", "2025-10-30", "$20.00", "2026-10-30", "$30.00",
                                    "At prior P/E", "$25.00", "+$10.00"))
     assert html.count("+$5.00") == 2 and pair == original
+    assert hurdle() == [["FICT", "+50.00%", "+25.00%", "−25.00 pp", "$1.20", "$1.00", "−$0.20", "Higher"]]
     app.session_state.status = "Over 24h old"
-    assert not _annual(app) and not prices() and not app.checkbox
+    assert not _annual(app) and not prices() and not hurdle() and not app.checkbox
+
+
+def test_flat_multiple_eps_uses_raw_ratios_for_falling_prices_equal_multiples_and_small_shortfalls():
+    from src.holdings_valuation_monitor import _flat_multiple_row
+
+    # EPS fell less than price, so P/E compressed even with a drop in reported earnings.
+    assert _flat_multiple_row("MOCK", dict(price=20, eps=2), dict(price=10, eps=1.5)) == (
+        "MOCK", "−50.00%", "−25.00%", "+25.00 pp", "$1.00", "$1.50", "+$0.50", "Lower")
+    # A repeating unrounded multiple must not create an apparent shortfall.
+    assert _flat_multiple_row("MOCK", dict(price=10, eps=3), dict(price=20, eps=6))[3:] == (
+        "0.00 pp", "$6.00", "$6.00", "$0.00", "Unchanged")
+    assert _flat_multiple_row("MOCK", dict(price=10, eps=3), dict(price=20, eps=5.99999))[3:] == (
+        "down <0.005 pp", "$6.00", "$6.00", "down <$0.005", "Higher")
+    assert _flat_multiple_row("MOCK", dict(price=10, eps=3), dict(price=20, eps=6.005))[-2:] == (
+        "+$0.005", "Lower")
 
 
 def test_falling_multiple_can_fully_offset_eps_growth_without_a_price_gain():
@@ -511,7 +655,7 @@ def test_history_shows_the_exact_inputs_and_keeps_them_when_attribution_is_unava
     issuer, earlier, later = pair
     app = AppTest.from_function(_panel, default_timeout=15)
     app.session_state["issuer"] = issuer
-    app.session_state["saved"] = [_snapshot(later), _snapshot(earlier)]
+    app.session_state["saved"] = [_saved(later), _saved(earlier)]
     app.run()
     assert not app.exception
     text = " ".join(m.value for m in app.markdown)
@@ -519,7 +663,7 @@ def test_history_shows_the_exact_inputs_and_keeps_them_when_attribution_is_unava
     assert [b.proto.url for b in app.get("link_button")] == [
         s["peer_read_through"]["subject"]["filing_ref"] for s in (earlier, later)]
     del later["peer_read_through"]["subject"]["last_split"]
-    app.session_state["saved"] = [_snapshot(later), _snapshot(earlier)]
+    app.session_state["saved"] = [_saved(later), _saved(earlier)]
     app.run()
     assert not app.exception
     text = " ".join(m.value for m in app.markdown)

@@ -5,13 +5,48 @@ from hashlib import sha256
 
 from src import holdings_review as view
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
-from src.holdings_explanation_search import annual_predictions, dollar_direction
+from src.holdings_explanation_search import annual_predictions, dollar_direction, sequential_predictions
 from src.holdings_review import exact_usd
 
 
 def year_ago_reasoning(entry, prior, *, reported=None):
+    return _direction_reasoning(entry, prior, reported, annual_predictions(entry), "YoY")
+
+
+def sequential_reasoning(entry, prior, *, reported=None):
+    return _direction_reasoning(entry, prior, reported, sequential_predictions(entry), "QoQ")
+
+
+def _unflagged_alternative(entry, prior, reported, predictions):
+    """Intersect a closed range and a silent review rule with an open directional prediction."""
+    assumption, alternative = predictions
+    if not (assumption and alternative and assumption != alternative and entry.low_usd and entry.review_when):
+        return ""
+    low, high, threshold = map(Decimal, (entry.low_usd, entry.high_usd, entry.review_usd))
+    if entry.review_when == "Below":
+        low = max(low, threshold)
+    else:
+        high = min(high, threshold)
+    if (low > high or (alternative == "Up" and high <= prior) or (alternative == "Down" and low >= prior)):
+        return ""
+    if reported is not None and not (low <= reported <= high and dollar_direction(prior, reported) == alternative):
+        return ""
+    if low == high:
+        interval = f"only {exact_usd(low)}"
+    elif alternative == "Up" and low <= prior:
+        interval = f"above {exact_usd(prior)} through {exact_usd(high)}"
+    elif alternative == "Down" and high >= prior:
+        interval = f"{exact_usd(low)} up to but excluding {exact_usd(prior)}"
+    else:
+        interval = f"{exact_usd(low)} through {exact_usd(high)}"
+    outcome = ("Filed inside this interval." if reported is not None
+               else "Would you want to revisit your assumption for a result inside this interval?")
+    return f"Alternative without review trigger · Within your range, {interval} fits the other direction. {outcome}"
+
+
+def _direction_reasoning(entry, prior, reported, predictions, window):
     """Test explicit predictions against signed dollars without judging the explanation itself."""
-    assumption, alternative = annual_predictions(entry)
+    assumption, alternative = predictions
     if not (assumption or alternative):
         return ""
 
@@ -19,7 +54,7 @@ def year_ago_reasoning(entry, prior, *, reported=None):
     actual = dollar_direction(prior, reported) if reported is not None else None
     checks = (("Assumption", assumption), ("Alternative", alternative), ("Estimate", estimate), ("Filed", actual))
     summary = " · ".join(f"{label} {value}" for label, value in checks if value)
-    notes = [f"YoY from {exact_usd(prior)} · {summary}."]
+    notes = [f"{window} from {exact_usd(prior)} · {summary}."]
     if assumption and assumption != estimate:
         notes.append("The assumption and dollar estimate disagree on direction.")
     if assumption == alternative:
@@ -42,6 +77,8 @@ def year_ago_reasoning(entry, prior, *, reported=None):
                 notes.append("Your range excludes a decrease.")
         if entry.test_result(prior) is False:
             notes.append("An unchanged result would miss the prediction without triggering your review condition.")
+    if interval := _unflagged_alternative(entry, prior, reported, predictions):
+        notes.append(interval)
     return " ".join(notes)
 
 
@@ -149,11 +186,16 @@ def render_year_ago(st, comparisons, estimates, baselines, lessons):
 
 
 def _revision_crossings(st, choices):
-    """Use a single boundary fixed at lock, independent of the reported result."""
-    from src.holdings_guidance import crossed_boundary
+    """Count one-boundary moves separately from reversals across the entire range at lock."""
+    from src.holdings_guidance import crossed_boundary, guidance_reversal
 
-    groups, details = {}, {}
+    groups, reversals, details = {}, {}, {}
     for index, (figure, _, revision, guide) in enumerate(choices):
+        if reversal := guidance_reversal(guide, revision.earlier, revision.updated):
+            closer, detail = reversal.result(figure.reported)
+            reversals.setdefault(reversal.direction, []).append((figure.entry.ticker, closer))
+            details[index] = f"Guidance at lock · {guide.interval} · {detail}"
+            continue
         crossing = crossed_boundary(guide, revision.earlier, revision.updated)
         if not crossing:
             continue
@@ -166,18 +208,22 @@ def _revision_crossings(st, choices):
         tickers, wins = zip(*results, strict=True)
         st.caption(f"Moved {side} guidance after a lesson · {sum(wins)} of {len(wins)} closer than both the earlier "
                    f"amount and the crossed boundary · {', '.join(tickers)}")
-    if details:
-        st.caption("Only moves between inside and outside the guidance recorded before lock count. Endpoints count "
+    if groups:
+        st.caption("These moves cross one bound of the guidance recorded before lock. Endpoints count "
                    "as inside. Revisit a revision to compare all three errors against reported revenue.")
+    for direction, results in reversals.items():
+        tickers, wins = zip(*results, strict=True)
+        st.caption(f"{direction.capitalize()} guidance · {sum(wins)} of {len(wins)} closer than the recalled "
+                   f"amount and both bounds · {', '.join(tickers)}. Revisit the revision to see all four errors.")
     return details
 
 
 def render_portfolio_revisions(st, comparisons, estimates, lessons, guidance):
     """Score each linked point estimate once against the same verified result at both amounts."""
-    from src.holdings_expectations import _lesson_counts, _lesson_repeat
+    from src.holdings_expectations import _lesson_counts, _lesson_repeat, _render_lesson_conditions
 
     rows, savings, sources = [], [], {}
-    repeats, choices = {}, []
+    repeats, choices, conditions = {}, [], []
     guides = {figure: guide for figure, _, guide, _ in guidance.values()}
     missing = unverified = 0
     for key, gaps in comparisons.items():
@@ -185,10 +231,13 @@ def render_portfolio_revisions(st, comparisons, estimates, lessons, guidance):
             entry = figure.entry
             if not entry.lesson_ref:
                 continue
+            source = lessons.get(entry)
+            if source:
+                conditions.append((source, figure, estimates[key].source_url))
             if not entry.before_lesson_usd:
                 missing += 1
                 continue
-            if not (source := lessons.get(entry)):
+            if not source:
                 unverified += 1
                 continue
             previous, assessment, url = source
@@ -210,6 +259,7 @@ def render_portfolio_revisions(st, comparisons, estimates, lessons, guidance):
     st.markdown("**Did my revisions get closer to the reported figures?**")
     st.caption(f"{len(rows)} of {count} lesson-linked forecasts compared · {missing} missing earlier amount · "
                f"{unverified} unverified. Only checked results in this selection count.")
+    _render_lesson_conditions(st, conditions, "portfolio")
     if not rows:
         return
     st.caption(f"{sum(d > 0 for d in savings)} closer · {savings.count(0)} tied · "
@@ -317,18 +367,26 @@ def render_review_examples(st, draft, guidance):
                    "An endpoint counts as inside. A one-sided rule may intentionally ignore some misses.")
 
 
+def scaled_revenue_amount(estimate, target, reported):
+    """Apply the earlier reported-to-estimated ratio before rounding the hypothetical result to cents."""
+    if target is None or target <= 0 or estimate <= 0 or reported < 0:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (estimate * reported / target).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+
+
 def _scaled_revenue_row(draft, end, target, gap):
-    """Apply the unrounded ratio, then evaluate the displayed whole-cent outcome."""
-    if target is None or target <= 0 or Decimal(draft.usd) <= 0:
+    if target is None:
         return None
     with localcontext() as ctx:
         # A small positive base can produce more than 28 digits, including in range distances.
         ctx.prec = 60
         reported = target + gap
-        if reported < 0:
+        amount = scaled_revenue_amount(Decimal(draft.usd), target, reported)
+        if amount is None:
             return None
         rate = 100 * gap / target
-        amount = (Decimal(draft.usd) * reported / target).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
         checks, missed, hit = _replay_checks(draft, amount)
         cells = [end, exact_usd(target), exact_usd(reported), view.pct(rate), exact_usd(amount), *checks]
         return cells, missed, hit

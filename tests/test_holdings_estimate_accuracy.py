@@ -174,6 +174,47 @@ def test_draft_outside_guidance_revisits_only_previous_estimates_on_the_same_sid
     assert not app.exception and app.success and review.expectations(tmp_path)[0][-1].usd == "150"
 
 
+def test_in_range_draft_recalls_only_the_same_side_of_the_original_midpoint(tmp_path, monkeypatch):
+    from src import holdings_guidance as guidance
+    from test_holdings_guidance import _guide
+
+    _seed(tmp_path, monkeypatch, [replace(SECOND, basis="Revenues", usd="119"),
+                                 replace(ENTRY, basis="Revenues", usd="130")])
+    original = _path(tmp_path).read_bytes()
+    old = replace(_guide(), start=SECOND.start, end=SECOND.end, low="118", high="122",
+                  published="2025-03-09", saved_at="2025-03-10T12:00:00Z")
+    guide = replace(_guide(), low="126", high="130", published="2025-06-10", saved_at="2025-06-11T12:00:00Z")
+    revision = replace(guide, low="130", high="141", published="2025-07-20", saved_at="2025-07-21T12:00:00Z")
+    future = replace(_guide(), start=FUTURE.start, end=FUTURE.end, low="130", high="140",
+                     published="2026-10-29", saved_at="2026-10-29T12:00:00Z")
+    records = [old, guide, revision, future]
+    monkeypatch.setattr(guidance, "saved_guidance", lambda root: (tuple(records), None))
+    ctx = _context()
+    inv = ctx["filing_inventory"]
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["checks"] = {KEY: dict(filing_status="checked", filing_success_at=inv["observed_at"])}
+    app.session_state["inventories"] = {KEY: inv}
+    next(w for w in app.selectbox if w.label == "US GAAP figure").select("Revenues").run()
+    app.date_input[0].set_value(date.fromisoformat(FUTURE.start))
+    app.date_input[1].set_value(date.fromisoformat(FUTURE.end)).run()
+
+    def preview(amount):
+        app.text_input[0].set_value(amount)
+        next(b for b in app.button if b.label == "Preview before locking").click().run()
+        assert not app.exception and _path(tmp_path).read_bytes() == original
+        return _summary(app, "Similar estimates inside guidance")
+
+    assert preview("140") == [[ENTRY.end, "Before", "Above", "$130.00", "$128.00", "$130.00", "Closer by $2.00"]]
+    assert any("above $137.50" in t.value for t in app.text)
+    assert preview("134") == [[SECOND.end, "Before", "Below", "$119.00", "$120.00", "$120.00", "Farther by $1.00"]]
+    assert not preview("135") and not preview("141")
+    records[0] = replace(old, saved_at=SECOND.saved_at)
+    assert not preview("134")
+    records.append(replace(future, published="2026-10-30", saved_at="2026-10-30T12:00:00Z",
+                           withdrawn=True, low="", high=""))
+    assert not preview("140")
+
+
 def test_draft_range_recalls_original_widths_and_rechecks_coverage_without_current_guidance(tmp_path, monkeypatch):
     from src import holdings_guidance as guidance
     from test_holdings_guidance import _guide
@@ -283,6 +324,11 @@ def test_repeat_context_separates_filing_timing_and_requires_mutually_comparable
     assert "before the later lock" in review._repeat_context(earlier, ENTRY, locked - timedelta(seconds=1))
     assert "same time as the later lock" in review._repeat_context(earlier, ENTRY, locked)
     assert "after the later lock" in review._repeat_context(earlier, ENTRY, locked + timedelta(seconds=1))
+    figure = review.MatchedEstimate(earlier, Decimal("0"))
+    linked = replace(ENTRY, lesson_ref="a" * 64, lesson_change="Revisited pricing")
+    note, reason = review._repeat_lesson(figure, linked, locked, (figure, ""))
+    assert "could not be verified" in note and not reason
+    assert review._repeat_lesson(figure, ENTRY, locked, None) == ("", "")
 
 
 def test_next_draft_rechecks_recent_errors_even_when_history_is_filtered(tmp_path, monkeypatch):
@@ -372,6 +418,63 @@ def test_repeat_revenue_misses_can_grow_in_dollars_but_shrink_relative_to_each_l
     assert not comparisons() and _path(tmp_path).read_bytes() == original
 
 
+def test_repeated_range_hit_can_come_from_moving_the_bounds_without_reducing_error(tmp_path, monkeypatch):
+    rows = [replace(FIRST, usd="95", basis="Revenues", low_usd="93", high_usd="99",
+                    saved_at="2025-03-01T12:00:00Z"),
+            replace(SECOND, usd="115", basis="Revenues", low_usd="114", high_usd="120",
+                    saved_at="2025-04-01T12:00:00Z")]
+    _held(tmp_path)
+    monkeypatch.setattr(review, "expectations", lambda root: (tuple(rows), None))
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    ctx = _context()
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    app.session_state["coverage"] = {KEY: "Checked"}
+    app.session_state["checks"] = {KEY: dict(filing_status="checked", filing_success_at=ctx["observed_at"])}
+
+    def comparisons():
+        app.run()
+        assert not app.exception
+        return [w.value for w in app.caption if "Earlier range offsets" in w.value]
+
+    assert not comparisons()  # No opportunity to see the earlier 10-Q.
+    rows[1] = replace(rows[1], saved_at="2025-06-29T12:00:00Z")
+    detail, = comparisons()
+    assert all(s in detail for s in ("$113.00 to $119.00", "$1.00 above", "inside the locked range",
+                                      "Upper allowance $4.00 → $5.00", "absolute error stayed at $5.00"))
+    next(w for w in app.selectbox if w.label == "Saved expectations").select("FICT · " + FIRST.end)
+    app.date_input[0].set_value(date(2026, 10, 1))
+    app.date_input[1].set_value(date(2026, 12, 31)).run()
+    next(w for w in app.selectbox if w.label == "US GAAP figure").select("Revenues")
+    draft, = comparisons()
+    assert "$113.00 to $119.00" in draft and "absolute error stayed at $5.00" in draft
+    rows[1] = replace(rows[1], high_usd="119")
+    assert not comparisons()
+    rows[1] = replace(rows[1], high_usd="120")
+    app.session_state["checks"][KEY]["filing_comparison_incomplete"] = True
+    assert not comparisons() and not _path(tmp_path).exists()
+
+
+def test_repeated_range_replay_preserves_signed_asymmetric_offsets_and_strict_filing_order():
+    from datetime import timedelta
+
+    older = replace(FIRST, usd="-10", low_usd="-13", high_usd="-8")
+    newer = replace(SECOND, usd="1", low_usd="-1.99", high_usd="4")
+    locked = datetime.fromisoformat(newer.saved_at)
+
+    def replay(earlier, latest, gap, accepted=locked - timedelta(seconds=1)):
+        return review._range_replay(earlier, Decimal(-2), latest, Decimal(gap), accepted)
+
+    detail = replay(older, newer, "-3")
+    assert all(s in detail for s in ("−$2.00 to $3.00", "inside the replay", "$0.01 below the locked range",
+                                      "Lower allowance $3.00 → $2.99", "absolute error rose by $1.00"))
+    assert not replay(older, newer, "-3", locked)
+    assert not replay(older, newer, "-2.99")
+    assert not replay(older, newer, "-3.01")
+    assert not replay(replace(older, low_usd="", high_usd=""), newer, "-3")
+    assert not replay(older, replace(newer, low_usd="", high_usd=""), "-3")
+
+
 def test_repeated_miss_scale_uses_unrounded_ratios_and_excludes_nonpositive_bases_and_losses():
     first = replace(SECOND, basis="Revenues", usd="1000000")
     last = replace(ENTRY, basis="Revenues", usd="2000000")
@@ -425,7 +528,7 @@ def test_revenue_preview_scales_misses_to_the_draft_and_keeps_zero_estimates_out
 
 
 def test_revenue_ratio_uses_the_unrounded_rate_and_tests_the_displayed_cent_value():
-    from src.holdings_forecast_revision import _scaled_revenue_row
+    from src.holdings_forecast_revision import _scaled_revenue_row, scaled_revenue_amount
 
     draft = replace(FUTURE, basis="Revenues", usd="1000", review_when="Above", review_usd="1333.33")
     cells, missed, hit = _scaled_revenue_row(draft, ENTRY.end, Decimal("3"), Decimal("1"))
@@ -437,6 +540,8 @@ def test_revenue_ratio_uses_the_unrounded_rate_and_tests_the_displayed_cent_valu
     cells, missed, hit = _scaled_revenue_row(large, ENTRY.end, Decimal("0.01"), Decimal("999999999999.99"))
     assert missed and hit
     assert cells[-3] == "$100,000,000,000,000,000,000,000,000,000.00" and cells[-1] == "Met"
+    replay = scaled_revenue_amount(Decimal(large.usd), Decimal("0.01"), Decimal("1e12"))
+    assert review._condition_reading(large, replay) == f"{cells[-3]} · Above · Met"
 
 
 def test_preview_replays_signed_errors_against_the_draft_bounds_and_strict_trigger(tmp_path, monkeypatch):
@@ -708,6 +813,61 @@ def test_draft_direction_needs_both_recent_misses_and_identical_scope(tmp_path, 
         assert "too " + direction in _text(app)
 
 
+def test_repeat_miss_rechecks_the_exact_lesson_even_without_an_amount_change(tmp_path, monkeypatch):
+    from src import holdings_estimate_outcomes as lessons
+    from test_research_outcome_review import _outcome
+
+    _held(tmp_path)
+    ctx = _context()
+    lesson = _outcome(ticker="FICT", profile_key="local")
+    ref = lessons.lesson_reference(lesson)
+    rows = [FIRST, replace(ENTRY, usd="15", lesson_ref=ref, lesson_change="Rechecked <pricing>")]
+    matched = review.MatchedEstimate(FIRST, Decimal("-12"))
+    source = matched
+
+    def resolve(*args, **kwargs):
+        if kwargs.get("reference") == ref and source:
+            assert kwargs["locked_at"] == datetime.fromisoformat(ENTRY.saved_at)
+            return source, lesson, ctx["filing_inventory"]["latest"]["quarterly"]["source_url"]
+
+    monkeypatch.setattr(lessons, "_previous_lesson", resolve)
+    monkeypatch.setattr(review, "expectations", lambda root: (tuple(rows), None))
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    app.session_state["coverage"] = {KEY: "Checked"}
+    app.session_state["checks"] = {KEY: dict(filing_status="checked", filing_success_at=ctx["observed_at"])}
+    app.run()
+    linked = f"You linked the {FIRST.end} lesson"
+    assert linked in _text(app) and "No earlier amount recorded" in _text(app)
+    source = replace(matched, reported=Decimal("-11"))
+    app.run()
+    assert linked not in _text(app) and "could not be verified" in _text(app)
+    source = replace(matched, entry=replace(FIRST, end="2024-03-31", start="2024-01-01",
+                                            saved_at="2023-12-25T12:00:00Z"))
+    app.run()
+    assert linked not in _text(app) and "a different quarter" in _text(app)
+
+    source = matched
+    rows[1] = replace(rows[1], before_lesson_usd="15.00")
+    next(w for w in app.selectbox if w.label == "Saved expectations").select("FICT · " + FIRST.end)
+    app.date_input[0].set_value(date.fromisoformat(FUTURE.start))
+    app.date_input[1].set_value(date.fromisoformat(FUTURE.end)).run()
+    assert linked in _text(app) and "You kept the same amount" in _text(app)
+    assert not _summary(app, "Recent revisions by direction")
+    assert any("Rechecked <pricing>" in t.value for t in app.text)
+    assert "<pricing>" not in _text(app)
+    rows[1] = replace(rows[1], before_lesson_usd="")
+    app.run()
+    assert linked in _text(app) and "No earlier amount recorded" in _text(app)
+    source = None
+    app.text_input[0].set_value("20")
+    next(w for w in app.button if w.label == "Save my expectation").click().run()
+    assert not app.exception and not _path(tmp_path).exists()
+    assert linked not in _text(app) and "Recent estimate results changed" in _text(app)
+    assert app.text_input[0].value == "20"
+
+
 def test_repeat_misses_follow_fiscal_order_and_open_the_exact_held_quarter(tmp_path, monkeypatch):
     from test_verified_workbench_evidence import _other_issuer
 
@@ -957,6 +1117,73 @@ def test_revision_history_pairs_each_change_with_one_result_and_counts_unscored_
     assert not _path(tmp_path).exists()
 
 
+def test_rule_change_uses_the_signed_threshold_not_the_format_or_estimated_amount():
+    old = replace(FIRST, review_when="Below", review_usd="-9")
+    assert review._rule_change(old, replace(ENTRY, review_when="Below", review_usd="-9.00")) == "Unchanged"
+    assert review._rule_change(old, replace(ENTRY, review_when="Below", review_usd="-10")) == "Lowered"
+    assert review._rule_change(old, replace(ENTRY, review_when="Below", review_usd="0")) == "Raised"
+    assert review._rule_change(old, replace(ENTRY, review_when="Above", review_usd="-9")) == "Switched side"
+
+
+def test_lesson_review_pairs_verified_rules_without_requiring_a_recalled_amount(tmp_path, monkeypatch):
+    from src import holdings_estimate_outcomes as lessons
+    from test_research_outcome_review import _outcome
+
+    _held(tmp_path)
+    ctx = _context()
+    earlier = replace(FIRST, low_usd="-10", high_usd="-3", review_when="Below", review_usd="-12")
+    lesson = _outcome(ticker="FICT", profile_key="local", learning="Check <demand> before locking",
+                      reviewed_at="2025-06-08T10:00:00Z", observation_start=earlier.saved_at,
+                      observation_end="2025-05-01T12:00:00Z", source_published_at="2025-05-01T12:00:00Z")
+    ref = lessons.lesson_reference(lesson)
+    later = replace(ENTRY, lesson_ref=ref, lesson_change="Watch upside <surprises>", low_usd="8", high_usd="12",
+                    review_when="Above", review_usd="12")
+    rows = [earlier, later]
+    source = (review.MatchedEstimate(earlier, Decimal("-12")), lesson, "https://example.org/first")
+    monkeypatch.setattr(lessons, "_previous_lesson", lambda *a, **kw: source if kw.get("reference") == ref else None)
+    monkeypatch.setattr(review, "expectations", lambda root: (tuple(rows), None))
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    app.session_state["coverage"] = {KEY: "Checked"}
+    app.session_state["checks"] = {KEY: dict(filing_status="checked", filing_success_at=ctx["observed_at"])}
+    title = "Review conditions after verified lessons"
+    assert not _summary(app, title)
+    app.checkbox(key="hp-estimate-revisions").check().run()
+    assert not app.exception
+    assert _summary(app, title) == [
+        ["FICT", "Net income", FIRST.end, "Below −$12.00", "−$12.00 · Below · Not met",
+         ENTRY.end, "Above $12.00", "Switched side · Not met → Met", "$13.00 · Above · Met"]]
+    assert not _summary(app, "Individual forecast revisions")
+    picker = next(w for w in app.selectbox if w.label == "Inspect a lesson and its review conditions")
+    picker.select_index(0).run()
+    assert any(lesson.learning in t.value and later.lesson_change in t.value for t in app.text)
+    assert not any("<demand>" in m.value for m in app.markdown)
+    assert any(w.proto.url == source[2] for w in app.get("link_button"))
+    rows[1] = replace(later, review_when="", review_usd="")
+    app.run()
+    assert _summary(app, title)[0][-3:] == ["No rule", "Removed · Not met → No rule", "$13.00 · Above · No rule"]
+    assert not any(lesson.learning in t.value for t in app.text)
+    rows[1] = later
+    app.session_state["checks"][KEY]["filing_comparison_incomplete"] = True
+    app.run()
+    assert not _summary(app, title)
+    app.session_state["checks"][KEY].pop("filing_comparison_incomplete")
+    source = None
+    app.run()
+    assert not app.exception and not _summary(app, title) and not _path(tmp_path).exists()
+
+
+def test_lesson_rule_replay_holds_the_later_result_fixed_even_at_a_strict_boundary():
+    prior = replace(FIRST, review_when="Below", review_usd="-5")
+    later = replace(ENTRY, review_when="Below", review_usd="-6")
+    assert review._rule_replay(prior, later, Decimal("-6")) == "Lowered · Met → Not met"
+    assert review._rule_replay(prior, later, Decimal("-6.01")) == "Lowered · Met → Met"
+    assert review._rule_replay(prior, later, Decimal("-5")) == "Lowered · Not met → Not met"
+    assert review._rule_replay(prior, ENTRY, Decimal("-6")) == "Removed · Met → No rule"
+    assert review._rule_replay(FIRST, ENTRY, Decimal("0")) == "No rule"
+
+
 def test_lesson_history_separates_sources_and_counts_only_changes_with_paired_evidence(tmp_path, monkeypatch):
     from src import holdings_estimate_outcomes as lessons
     from test_research_outcome_review import _outcome
@@ -1118,6 +1345,7 @@ def test_next_draft_recalls_an_in_range_result_that_contradicted_the_written_ass
     app.date_input[1].set_value(date.fromisoformat(FUTURE.end)).run()
     assert not app.exception
     assert any("Filed Down" in t.value and "only the alternative" in t.value for t in app.text)
+    assert any("Filed inside" in t.value and "$13.00 up to but excluding $17.00" in t.value for t in app.text)
     assert "Inside the range" in _text(app) and "did not trigger" in _text(app)
     assert any("Original alternative" in t.value and "Net income will decline YoY." in t.value for t in app.text)
     assert any(b.label == "Direction check · 10-Q ended 2024-09-30" and "000000123424000003" in b.proto.url
@@ -1131,6 +1359,42 @@ def test_next_draft_recalls_an_in_range_result_that_contradicted_the_written_ass
     assert "Absolute error · USD 5" in _text(app) and "Inside the range" not in _text(app)
     assert not any("Filed Down" in t.value for t in app.text)
     assert not any(b.label.startswith("Direction check") for b in app.get("link_button"))
+
+
+def test_next_draft_distinguishes_an_unflagged_sequential_miss_from_the_yearly_alternative(tmp_path, monkeypatch):
+    from test_holdings_earnings_review import _prior_year
+
+    def amend(facts, filings):
+        _prior_year(facts, filings)
+        filings.append(_filing("2025-06-30", "2026-05-01", "0000001234-26-000038", "10-Q/A"))
+
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: datetime.fromisoformat("2025-08-04T16:00:00Z"))
+    review._save(tmp_path, (KEY,), None, KEY, ENTRY.start, ENTRY.end, ENTRY.basis, "-2",
+                 low_usd="-4", high_usd="14", review_when="Below", review_usd="-4",
+                 reason="Net income will decline QoQ.", alternative="Net income will decline YoY.")
+    original = _path(tmp_path).read_bytes()
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    ctx = _context(_prior_year)
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    app.date_input[0].set_value(date(2026, 10, 1))
+    app.date_input[1].set_value(date(2026, 12, 31)).run()
+    assert not app.exception
+    assert any("QoQ from $0.00" in t.value and "Assumption Down" in t.value and "Filed Up" in t.value
+               and "Alternative" not in t.value for t in app.text)
+    assert any("YoY from" in t.value and "Alternative Down" in t.value and "Filed Down" in t.value
+               and "Assumption" not in t.value for t in app.text)
+    assert sum(t.value.startswith("Original alternative") for t in app.text) == 1
+    assert "Inside the range" in _text(app) and "did not trigger" in _text(app)
+    assert any("2025-06-30" in b.label and "000000123425000002" in b.proto.url for b in app.get("link_button"))
+    app.text_input[0].set_value("11")
+    app.session_state["inventories"] = {KEY: _context(amend)["filing_inventory"]}
+    next(w for w in app.button if w.label == "Save my expectation").click().run()
+    assert not app.exception and "Recent estimate results changed" in _text(app)
+    assert "Inside the range" not in _text(app) and not any("QoQ from" in t.value for t in app.text)
+    assert any("YoY from" in t.value and "Alternative Down" in t.value for t in app.text)
+    assert app.text_input[0].value == "11" and _path(tmp_path).read_bytes() == original
 
 
 def test_draft_reuses_only_the_displayed_lesson_and_rechecks_its_year_ago_comparison(tmp_path, monkeypatch):
@@ -1180,6 +1444,60 @@ def test_draft_reuses_only_the_displayed_lesson_and_rechecks_its_year_ago_compar
     assert not app.exception and "This lesson ·" not in _text(app)
 
 
+def test_draft_rechecks_lesson_uses_even_when_only_reasoning_or_rules_changed(tmp_path, monkeypatch):
+    from src import holdings_estimate_outcomes as lessons
+    from test_research_outcome_review import _outcome
+
+    _held(tmp_path)
+    ctx = _context()
+    original = replace(FIRST, start="2024-01-01", end="2024-03-31", saved_at="2023-12-20T10:00:00Z",
+                       review_when="Below", review_usd="-9")
+    lesson = _outcome(ticker="FICT", profile_key="local", learning="Test repeat demand.")
+    ref = lessons.lesson_reference(lesson)
+    other = lessons.lesson_reference(replace(lesson, learning="Review costs."))
+    rows = [original, replace(FIRST, lesson_ref=ref, lesson_change="Recheck <volume>.", low_usd="-10", high_usd="-2",
+                              review_when="Below", review_usd="-11"),
+            replace(SECOND, lesson_ref=ref, lesson_change="Kept break-even.", before_lesson_usd="0.00"),
+            replace(ENTRY, lesson_ref=other, lesson_change="Other lesson.")]
+    held = set()
+
+    def resolve(*args, **kwargs):
+        if kwargs.get("reference", ref) == ref and kwargs.get("locked_at") not in held:
+            url = ctx["filing_inventory"]["latest"]["quarterly"]["source_url"]
+            return review.MatchedEstimate(original, Decimal("-9")), lesson, url
+
+    monkeypatch.setattr(lessons, "_previous_lesson", resolve)
+    monkeypatch.setattr(review, "expectations", lambda root: (rows, None))
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    app.date_input[0].set_value(date.fromisoformat(FUTURE.start))
+    app.date_input[1].set_value(date.fromisoformat(FUTURE.end)).run()
+    title = "How I used this lesson"
+    assert not app.exception
+    assert _summary(app, title) == [
+        [SECOND.end, "Unchanged", "Matched", "No rule", "Removed · Not met → No rule", "$0.00 · No range · No rule"],
+        [FIRST.end, "No earlier amount", "Too high", "Below −$11.00", "Lowered · Met → Met", "−$12.00 · Below · Met"],
+    ]
+    assert "Too high again in 1 of 2" in _text(app) and "Below −$9.00" in _text(app)
+    assert "Verified revisions" not in _text(app) and not _summary(app, "Recent revisions by direction")
+    assert [t.value for t in app.text if t.value.startswith("What I changed ·")] == [
+        "What I changed · Kept break-even.", "What I changed · Recheck <volume>."]
+
+    held.add(datetime.fromisoformat(FIRST.saved_at))
+    app.text_input[0].set_value("8")
+    next(w for w in app.button if w.label == "Save my expectation").click().run()
+    assert not app.exception and "Recent estimate results changed" in _text(app)
+    assert app.text_input[0].value == "8" and not _path(tmp_path).exists()
+    assert len(_summary(app, title)) == 1 and "Too high again in 0 of 1" in _text(app)
+    assert not any("What I changed · Recheck <volume>." in t.value for t in app.text)
+    held.add(datetime.fromisoformat(SECOND.saved_at))
+    app.run()
+    assert not app.exception and not _summary(app, title)
+    assert "0 of 2 linked forecasts verified and comparable" in _text(app)
+    assert not any(t.value.startswith("What I changed ·") for t in app.text)
+
+
 def test_prior_year_baseline_needs_a_filing_before_the_lock_even_for_a_tie_or_loss():
     from decimal import Decimal
     from test_holdings_earnings_review import _prior_year
@@ -1195,6 +1513,77 @@ def test_prior_year_baseline_needs_a_filing_before_the_lock_even_for_a_tie_or_lo
     assert reference(replace(ENTRY, basis="ProfitLoss")) is None
     assert review.MatchedEstimate(FIRST, Decimal("-10")).error_saved(Decimal("-14")) == 0
     assert review.MatchedEstimate(FIRST, Decimal("-10")).error_saved(Decimal("0")) == 6
+
+
+def test_next_rule_replays_a_known_unflagged_miss_separately_from_the_later_filing(tmp_path, monkeypatch):
+    _held(tmp_path)
+    # Reported -12 exactly meets the threshold amount, so the strict condition stayed unmet.
+    rows = [replace(FIRST, low_usd="-10", high_usd="-3", review_when="Below", review_usd="-12"),
+            replace(ENTRY, low_usd="8", high_usd="12", review_when="Below", review_usd="5")]
+    monkeypatch.setattr(review, "expectations", lambda root: (tuple(rows), None))
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    ctx = _context()
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    app.session_state["coverage"] = {KEY: "Checked"}
+    app.session_state["checks"] = {KEY: dict(filing_status="checked", filing_success_at=ctx["observed_at"])}
+
+    def follow_up():
+        app.run()
+        assert not app.exception
+        return _summary(app, "Next forecast after an unflagged range miss")
+
+    pair = ["FICT", "Net income", "Before", FIRST.end, "−$6.00", ENTRY.end]
+    assert follow_up() == [[*pair, "Below $5.00", "$4.00 · Below · Met", "$13.00 · Above · Not met"]]
+    rows[1] = replace(rows[1], review_usd="4", low_usd="4")
+    assert follow_up()[0][-2] == "$4.00 · Inside · Not met"
+    rows[1] = replace(rows[1], review_when="", review_usd="")
+    assert follow_up()[0][-3:] == ["No rule", "$4.00 · Inside · No rule", "$13.00 · Above · No rule"]
+    # A point-only estimate, an unresolved quarter or a lock made before the prior filing breaks the link.
+    rows.insert(1, SECOND)
+    assert not follow_up()
+    rows[1] = replace(SECOND, start="2025-04-02")
+    assert not follow_up()
+    rows.pop(1)
+    later = rows[1]
+    rows[1] = replace(later, saved_at="2025-03-17T12:00:00Z")
+    assert not follow_up()
+    rows[1] = replace(later, saved_at="2025-07-02T12:00:00Z")
+    assert not follow_up()
+    rows[1] = later
+    rows[0] = replace(rows[0], review_usd="-11.99")
+    assert not follow_up()
+    rows[0] = replace(rows[0], review_usd="-12")
+    app.session_state["incomplete"] = {KEY}
+    assert not follow_up() and not _path(tmp_path).exists()
+
+
+def test_next_rule_scales_revenue_at_lock_and_opens_the_exact_follow_up_even_without_a_range(tmp_path, monkeypatch):
+    _held(tmp_path)
+    rows = [replace(FIRST, basis="Revenues", usd="80", low_usd="75", high_usd="90",
+                    review_when="Above", review_usd="100"),
+            replace(ENTRY, basis="Revenues", usd="100", low_usd="90", high_usd="120",
+                    review_when="Above", review_usd="120")]
+    monkeypatch.setattr(review, "expectations", lambda root: (tuple(reversed(rows)), None))
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    ctx = _context()
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state["inventories"] = {KEY: ctx["filing_inventory"]}
+    app.session_state["coverage"] = {KEY: "Checked"}
+    app.session_state["checks"] = {KEY: dict(filing_status="checked", filing_success_at=ctx["observed_at"])}
+    title = "Next forecast after an unflagged range miss"
+    app.run()
+    assert _summary(app, title) == [
+        ["FICT", "Revenue", "Before", FIRST.end, "+$20.00", ENTRY.end, "Above $120.00",
+         "$120.00 · Inside · Not met", "$125.00 · Above · Met", "$130.00 · Above · Met"]]
+    rows[1] = replace(rows[1], low_usd="", high_usd="")
+    app.run()
+    assert _summary(app, title)[0][-2] == "$125.00 · No range · Met"
+    picker = next(w for w in app.selectbox if w.label == "Inspect a review condition")
+    picker.select(next(o for o in picker.options if ENTRY.end in o)).run()
+    assert not app.exception and not _summary(app, title)
+    assert next(w for w in app.selectbox if w.label == "Saved expectations").value == "FICT · " + ENTRY.end
+    assert not _path(tmp_path).exists()
 
 
 def test_review_conditions_show_misses_inside_hits_and_unresolved_quarters_separately(tmp_path, monkeypatch):

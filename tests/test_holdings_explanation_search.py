@@ -371,6 +371,52 @@ def test_filed_directions_keep_losses_flat_results_and_disputed_facts_separate(t
     assert compare("Revenue rises YoY", source=disputed).result.endswith("Same direction")
 
 
+def test_thesis_compares_only_matching_sales_definitions_and_keeps_generic_notes_separate(
+        tmp_path, portfolio, review):
+    from functools import cache
+    from src.holdings_thesis_filings import filed_test
+    from src.research_thesis_journal import load_journal_entries
+    from test_holdings_fundamentals import FICT
+    from test_holdings_intelligence import _follow
+
+    path, condition = _filed_condition(tmp_path, "Revenue falls YoY.")
+    thesis = load_journal_entries(path)[0]
+    excluding = "RevenueFromContractWithCustomerExcludingAssessedTax"
+    including = "RevenueFromContractWithCustomerIncludingAssessedTax"
+
+    @cache
+    def pair(concept, earlier):
+        def reclassify(facts, filings):
+            values = facts.pop("Revenues")
+            if earlier:
+                facts[earlier] = {"units": {"USD": [values["units"]["USD"].pop()]}}
+            facts[concept] = values
+
+        return _filed_pair(portfolio, review, reclassify)
+
+    def compare(concept, subject="revenue", *, earlier=None):
+        source, inventory = pair(concept, earlier)
+        follow = _follow(thesis, replace(condition, summary=f"Revisit if {subject} falls YoY."))
+        return filed_test(FICT, follow, source, inventory, _NOW)
+
+    summary = dict(end=date(2025, 9, 30), prior_end=date(2024, 9, 30), basis="Revenue")
+    for basis, label in ((excluding, "customer contracts, excluding assessed tax"),
+                         (including, "customer contracts, including assessed tax"), ("SalesRevenueNet", "net sales")):
+        sales = compare(basis)
+        assert "Revenue rose YoY" in sales.result and label in sales.result and "100.00 → 130.00" in sales.result
+        assert not sales.aligned(summary)
+        assert not sales._figures("Revenue rose 10% YoY.")
+        margin = compare(basis, "operating margin")
+        assert "Operating margin fell YoY" in margin.result and label in margin.result
+        assert not margin.aligned(summary)
+    assert "Net sales rose YoY" in compare("SalesRevenueNet", "net sales").result
+    assert not compare(excluding, "net sales")
+    assert not compare(including, earlier=excluding)
+    assert not compare(excluding, "operating margin", earlier="SalesRevenueNet")
+    assert not compare("SalesRevenueGoodsNet")
+    assert "Net income fell YoY" in compare(including, "net income").result
+
+
 def test_sequential_condition_requires_an_adjacent_original_filed_before_the_test(tmp_path, portfolio, review):
     from src.holdings_thesis_filings import filed_test
     from src.research_thesis_journal import load_journal_entries
@@ -533,6 +579,63 @@ def test_file_and_note_disagreement_requires_the_same_basis_period_and_a_direct_
     assert not filing.passage_checks(dict(summary, prior_end=date(2024, 9, 29)), ranked, directions)
     flat = replace(filing, before=filing.after)
     assert set(flat.passage_checks(summary, ranked, directions)) == set(notes[:2])
+
+
+def test_margin_change_checks_preserve_points_precision_period_and_scope():
+    from decimal import Decimal
+    from src.holdings_explanation_search import QUARTER_OVER_QUARTER, _test_directions
+    from src.holdings_thesis_filings import FiledTest
+
+    filing = FiledTest("operating margin", False, Decimal("15"), Decimal("14.496"),
+                       (("2024-09-30", "prior"), ("2025-09-30", "current")), "key")
+    assert not filing._figures("Operating margin fell by 50 bps YoY.")
+    assert "Different change" in filing._figures("Operating margin fell by 50.0 basis points YoY.")
+    assert "Opposite direction" in filing._figures("Operating margin expanded 0.5 percentage points year over year.")
+    tie = replace(filing, after=Decimal("14.495"))
+    assert "Check rounding" in tie._figures("Operating margin contracted 50 basis points year-over-year.")
+    assert "Check rounding" in tie._figures("Operating margin fell 0.50 pp YoY.")
+    sequential = replace(filing, window=QUARTER_OVER_QUARTER)
+    assert "Calculated −0.504 pp QoQ" in sequential._figures("Operating margin rose 50 bps sequentially.")
+    for text in ("Adjusted operating margin fell 5 pp YoY.", "Operating margin fell 5% YoY.",
+                 "Operating margin did not fall 50 bps YoY.", "Operating margin may fall 10 bps YoY.",
+                 "Operating margin fell 50 bps QoQ.", "Operating margin fell 0 bps YoY.",
+                 "Operating margin fell 50 bps YoY or QoQ.", "Operating margin fell 50 bps.",
+                 "Operating margin fell 3 points YoY.", "Segment operating margin fell 200 bps YoY."):
+        assert not filing._figures(text)
+    notes = [(date(2025, 11, 5), f"Operating margin {verb} 20 bps YoY.", "source")
+             for verb in ("contracted", "expanded")]
+    directions = _test_directions("Revisit if operating margin falls YoY.", notes)
+    assert directions == {notes[0]: "Same", notes[1]: "Contrary"}
+    summary = dict(basis="Revenue", end=date(2025, 9, 30), prior_end=date(2024, 9, 30))
+    ranked = _rank("operating margin", notes)
+    assert set(filing.passage_checks(summary, ranked, directions)) == set(notes)
+    assert not filing.passage_checks(dict(summary, basis="Net revenue"), ranked, directions)
+    assert not replace(filing, revenue_basis="SalesRevenueNet").passage_checks(summary, ranked, directions)
+
+
+def test_margin_claim_below_a_matching_note_opens_with_both_filings(tmp_path, portfolio, review):
+    packet = _quarter_pair(review, baseline=3)
+    packet["basis"] = "Revenue"
+    packet["quarters"][-1]["eps"] = .89
+    packet["notes"] = [
+        dict(date="2025-11-08", source="https://example.org/ok", text="Operating margin fell 5 pp YoY."),
+        dict(date="2025-11-07", source="https://example.org/gap", text="Operating margin fell 50 bps YoY."),
+    ]
+    _filed_pair(portfolio, review)
+    journal, _ = _filed_condition(tmp_path, "Operating margin falls YoY.")
+    release = tmp_path / "data/local/holding_disclosures.json"
+    release.parent.mkdir(parents=True, exist_ok=True)
+    release.write_text(json.dumps({KEY[1]: packet}))
+    release.chmod(0o600)
+    original = journal.read_bytes(), release.read_bytes()
+    app = _open(tmp_path)
+    app.button(key="hp-daily-thesis-" + KEY[1]).click().run()
+    assert not app.exception
+    assert sum("Different change · Calculated −5.000 pp YoY" in c.value for c in app.caption) == 1
+    links = [w.proto.url for w in app.get("link_button")]
+    assert "https://example.org/gap" in links
+    assert sum("Thesis 10-Q" in w.proto.label for w in app.get("link_button")) == 2
+    assert (journal.read_bytes(), release.read_bytes()) == original
 
 
 def test_thesis_passage_figures_respect_precision_sign_and_boundaries_without_scoring_the_test():

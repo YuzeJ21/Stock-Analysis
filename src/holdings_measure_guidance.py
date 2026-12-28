@@ -368,7 +368,7 @@ def _reading_changes(st, closed):
 
 def render_track_record(st, reviews, now):
     """Use the latest four closed target periods, including any that cannot be evaluated."""
-    from src.holdings_guidance import RangeOutcomes, _midpoint_error, _same_bounds
+    from src.holdings_guidance import RangeOutcomes, _midpoint_error, _same_bounds, returned_range
 
     closed = [r for r in reviews if _iso_date(r.versions[0].end) < now.date()]
     _reading_changes(st, closed)
@@ -392,7 +392,8 @@ def render_track_record(st, reviews, now):
         after = _midpoint_error(last, value)
         width = (Decimal(last.high) - Decimal(last.low)) - (Decimal(first.high) - Decimal(first.low))
         if _same_bounds(first, last):
-            label = "Single target" if len(review.versions) == 1 else "Same bounds"
+            label = ("Single target" if len(review.versions) == 1
+                     else returned_range(review.versions, value) or "Same bounds")
         else:
             revised += 1
             closer += after < before
@@ -462,17 +463,26 @@ def _lock_context(st, reviews, figures):
                            key="hp-measure-lock-" + token)
 
 
-def render_comparisons(st, reviews, *, screen, figures=()):
+def render_comparisons(st, reviews, *, screen, figures=(), closed=None):
     if not reviews:
         return
-    table, labels = [], []
+    from src.holdings_guidance import returned_range
+
+    table, labels, has_path = [], [], False
     for review in reviews:
         first, last = review.versions[0], review.versions[-1]
         results = review.results
         reading = review.problem or review.reading.amount
         labels.append(f"{first.metric} · {first.end}")
+        status = review.status
+        if results and len(review.versions) >= 3:
+            window = closed.get(first.metric, ()) if closed is not None else reviews
+            if review in window and not _execution_hold(review, window):
+                if path := returned_range(review.versions, Decimal(reading)):
+                    status = path
+                    has_path = True
         table.append((first.metric, first.end, first.unit, first.interval, last.interval, reading,
-                      results[0] if results else "—", results[-1] if results else "—", review.status))
+                      results[0] if results else "—", results[-1] if results else "—", status))
     st.markdown("**Operating guidance and readings**")
     columns = ("Measure", "Quarter end", "Unit", "First range", "Latest range", "My reading",
                "vs first", "vs latest", "Guidance history")
@@ -480,6 +490,9 @@ def render_comparisons(st, reviews, *, screen, figures=()):
     st.caption("Both sides are your private transcriptions. Ranges include both endpoints. Percent differences "
                "use percentage points (pp). Entries saved on or after quarter end are retrospective. "
                "These comparisons cannot verify reported amounts or settle a forecast.")
+    if has_path:
+        st.caption("Each arrow compares the same reading with the next changed range. "
+                   "Matching first and last ranges stay out of the net revision count.")
     if figures:
         _lock_context(st, reviews, figures)
     token = sha256(repr(reviews).encode()).hexdigest()[:24]

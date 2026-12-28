@@ -515,6 +515,51 @@ def test_shared_tests_search_exact_later_transcriptions_without_approving_links(
     assert store.load_hypotheses(tmp_path) == original
 
 
+def test_each_business_link_checks_its_own_disproof_direction_and_release_date():
+    from datetime import date, datetime, timezone
+    from src.holdings_hypothesis_store import Hypothesis, HypothesisLink
+    from test_holdings_analytics import A, B
+
+    def panel():
+        import streamlit as st
+        from src.holdings_explanation_search import render_hypothesis_search
+
+        state = st.session_state
+        state.results = render_hypothesis_search(st, state.row, state.sources, state.now)
+
+    links = (HypothesisLink(*A.identity, "Capacity buyer.", "Cloud bookings fall YoY.", "a" * 64),
+             HypothesisLink(*B.identity, "Equipment supplier.", "Orders rise QoQ.", "b" * 64))
+    app = AppTest.from_function(panel)
+    state = app.session_state
+    state.now = datetime(2026, 5, 8, tzinfo=timezone.utc)
+    state.row = Hypothesis("Infrastructure spending across holdings", "Spend accelerates.", links,
+                           "2026-04-30T22:00:00Z")
+    state.sources = {A.identity: _summary("Cloud bookings.", "Cloud bookings fell YoY.", "Cloud bookings rose YoY.",
+                                          "Cloud bookings fell QoQ.", "Cloud bookings fell YoY in Europe."),
+                     B.identity: _summary("Orders fell sequentially.", "Orders rose YoY.", "Orders may rise QoQ.")}
+
+    def find():
+        app.run()
+        assert not app.exception and not app.checkbox[0].value
+        app.checkbox[0].check().run()
+        assert not app.exception
+        return {w.value.split("\n")[-1].split(" · ")[-1]: w.value for w in app.text}
+
+    notes = find()
+    assert "Same direction as test" in notes["Cloud bookings fell YoY."]
+    assert "Contrasts with test" in notes["Cloud bookings rose YoY."]
+    assert "Contrasts with test" in notes["Orders fell sequentially."]
+    assert any("AAA · Passages disagree" in c.value for c in app.caption)
+    assert sum("direction as test" in n or "Contrasts with test" in n for n in notes.values()) == 3
+    assert len(state.results[A.identity]) == 5 and len(state.results[B.identity]) == 3
+    state.sources[B.identity]["released"] = date(2026, 4, 30)
+    state.sources[A.identity]["eps_conflict"] = True
+    notes = find()
+    assert "Contrasts with test" not in notes["Orders fell sequentially."]
+    assert any("BBB" in c.value and "release predates or shares" in c.value for c in app.caption)
+    assert A.identity not in state.results and not any("Passages disagree" in c.value for c in app.caption)
+
+
 def test_opposite_return_sessions_partition_reviewed_links_and_keep_removed_holdings(tmp_path, monkeypatch):
     from dataclasses import replace
     from datetime import datetime, time, timezone
@@ -723,6 +768,29 @@ def test_shared_assumptions_reconcile_on_fund_declines_and_recheck_unlinked_pric
     assert not trend() and not trend("QQQ")
 
 
+def test_linked_losses_include_flat_days_and_count_a_shared_holding_once():
+    from decimal import Decimal
+    from src.holdings_risk import _offset_losses
+    from test_holdings_analytics import DAYS
+
+    def close(*values):
+        return dict(zip("ABCD", map(Decimal, values), strict=True))
+
+    links = {("A", "1"): {1}, ("B", "2"): {1, 2}, ("C", "3"): {2}}
+    base = close(100, 100, 100, 100)
+    # One flat day, one down day, then a gain despite a larger linked loss.
+    history = [base, close(96, 102, 100, 102), close(50, 50, 50, 50)] + [base] * 8
+    history += [close(90, 102, 94, 115)] * 10
+    rows = _offset_losses(DAYS[-21:], history, links)
+    assert rows == [
+        ("#1 · A, B", "1 of 9", "1 of 10", DAYS[-10], "−2.00 pp", "+2.25 pp", "+0.25%"),
+        ("#2 · B, C", "0 of 9", "1 of 10", DAYS[-10], "−1.00 pp", "+1.25 pp", "+0.25%"),
+        ("Any selected · A, B, C", "1 of 9", "1 of 10", DAYS[-10], "−3.50 pp", "+3.75 pp", "+0.25%"),
+    ]
+    assert not _offset_losses(DAYS[-21:], [base] * 21, links)
+    assert not _offset_losses(DAYS[-21:], history, {**links, ("D", "4"): {1, 2}})
+
+
 def test_saved_hypotheses_count_shared_positions_once_across_questions_and_recheck_basis(tmp_path):
     from datetime import datetime, time, timezone
     from src.holdings_drivers import _displayed_evidence
@@ -792,6 +860,11 @@ def test_saved_hypotheses_count_shared_positions_once_across_questions_and_reche
         return "".join(h.proto.body for h in app.get("html")
                        if 'aria-label="Assumption overlap during portfolio drawdowns"' in h.proto.body)
 
+    def offsets():
+        from test_holdings_risk_mix import _weight_rows
+        return _weight_rows("".join(h.proto.body for h in app.get("html")),
+                            "Linked losses on flat or rising portfolio days")
+
     def recovery():
         from test_holdings_risk_mix import _weight_rows
         html = "".join(h.proto.body for h in app.get("html"))
@@ -849,8 +922,16 @@ def test_saved_hypotheses_count_shared_positions_once_across_questions_and_reche
     assert replay()
     assert load_hypotheses(tmp_path) == original
 
-    # Repeated exposure to BBB is counted once. It gains on the last down day.
     base = (120, 45, 25, 100)
+    levels = [base] * 10 + [(116, 46, 22, 104)] + [base] * 10
+    for p, series in zip(STOCKS, zip(*levels, strict=True), strict=True):
+        checks[p.identity] = dict(_check(p, list(zip(DAYS[-21:], series, strict=True))), last_split=None)
+    assert table() and offsets()[-1] == [
+        "Any selected · AAA, BBB, CCC", "1 of 10", "0 of 9", DAYS[-11], "−1.40 pp", "+1.60 pp", "+0.20%"]
+    del checks[d.identity]["closes"][5]
+    assert table() and not offsets()
+
+    # Repeated exposure to BBB is counted once. It gains on the last down day.
     levels = [base, (110, 40, 25, 105)] + [base] * 17 + [(132, 40, 25, 105), base]
     for p, series in zip(STOCKS, zip(*levels, strict=True), strict=True):
         checks[p.identity] = dict(_check(p, list(zip(DAYS[-21:], series, strict=True))), last_split=None)
@@ -941,7 +1022,7 @@ def test_reverted_disclosures_cannot_reactivate_an_earlier_version_for_overlap_o
     received = []
     monkeypatch.setattr(ui, "load_hypotheses", lambda root: (versions, (1,)))
     monkeypatch.setattr(holdings_watchlist_fit, "render_candidate",
-                        lambda st, watch, sheet, choices, *args: received.append(choices))
+                        lambda st, watch, sheet, choices, *args, **kwargs: received.append(choices))
 
     def options():
         ui.render_overlap(None, None, SimpleNamespace(), {}, _NOW,
@@ -951,6 +1032,8 @@ def test_reverted_disclosures_cannot_reactivate_an_earlier_version_for_overlap_o
     assert options() == []
     versions.append(group("a" * 64, 1))
     assert options() == [versions[-1]]
+    versions.append(group("a" * 64, -1))
+    assert options() == []
 
 
 def test_business_question_shows_separate_direct_quarters_and_breaks_trend_for_amendments(tmp_path):

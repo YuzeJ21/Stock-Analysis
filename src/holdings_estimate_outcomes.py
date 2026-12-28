@@ -12,8 +12,8 @@ from src.holdings_expectations import (
     MatchedEstimate, _BASES, _comparable_estimates, _direct_quarter, _read, _theses, _thesis_index,
 )
 from src.holdings_fundamentals import _inventory, latest_snapshot
-from src.holdings_measure_guidance import similar_quarter_length
-from src.holdings_operating_test import operating_tests
+from src.holdings_measure_guidance import Comparison, measure_amount, similar_quarter_length
+from src.holdings_operating_test import OperatingTest, operating_tests, render_threshold_changes
 from src.holdings_profile import _profile, positions_enabled
 from src.personal_refresh_store import monitor_cache_revision
 from src.personal_research_list import _json, _list_directory, _read_list
@@ -192,6 +192,7 @@ def _review_table(st, records, matched, tests, selection):
         st.button("Revisit both assessments · " + label, key="hp-split-review-" + selection,
                   on_click=st.session_state.__setitem__, args=(selection, label))
     _operating_conflicts(st, by_result, selection)
+    render_threshold_changes(st, records, matched, tests)
 
 
 def history_reviews(st, details, holdings, snapshots, inventories, checks, coverage, root, now, *, selection):
@@ -438,6 +439,41 @@ def _interpretation(st, entry, inventory, key):
     return ""
 
 
+def _reviewed_reading(st, outcomes, figure, thesis, anchor, now, operating):
+    """Only explain a correction when the original assessment authenticates the reconstructed evidence."""
+    if not figure.entry.measure_ref or not operating or operating.problem or not operating.superseded:
+        return
+    matches = [row for row in outcomes if _same_estimate(row, figure.entry)]
+    if len(matches) != 1:
+        return
+    outcome = matches[0]
+    reviewed = _parse_timestamp("reviewed_at", outcome.reviewed_at)
+    latest = operating.comparison.reading
+    if not reviewed < _utc_timestamp(latest.saved_at) <= now:
+        return
+    earlier = next((r for r in reversed(operating.superseded) if _utc_timestamp(r.saved_at) <= reviewed), None)
+    versions = tuple(v for v in operating.comparison.versions if _utc_timestamp(v.saved_at) <= reviewed)
+    if not earlier or not versions:
+        return
+    original = OperatingTest(operating.rule, Comparison(versions, earlier))
+    if original.problem or not _matches(outcome, figure, thesis, anchor, now, original):
+        return
+
+    rows = []
+    for label, test in (("At assessment", original), ("Latest", operating)):
+        reading = test.comparison.reading
+        rows.append((label, reading.saved_at, measure_amount(reading.amount, reading.unit),
+                     "Met" if test.met else "Missed"))
+    fields = ("Evidence", "Reading saved", operating.target.metric, "Original test")
+    st.html(view._wrap(view._table("Operating reading at assessment and now", fields, rows)))
+    change = f"{rows[0][-1]} → {rows[1][-1]}"
+    if rows[0][2] == rows[1][2]:
+        change += " · Same amount, updated evidence"
+    st.caption(f"Since the {reviewed:%Y-%m-%d %H:%M:%S} UTC assessment · {change}. "
+               "Check the dated sources above. The earlier judgment stays in Notes and is excluded from "
+               "lessons for the corrected result.")
+
+
 def render_estimate_outcome(st, figure, thesis, anchor, *, profile, evidence, inventory, project_root, now,
                             operating=None):
     """Only called for figures in the checked comparison table with a resolved original revision."""
@@ -449,11 +485,13 @@ def render_estimate_outcome(st, figure, thesis, anchor, *, profile, evidence, in
         return
     # The result identity survives a fresh check. A preview is specific to the evidence actually displayed.
     record_id = _assessment_id(figure, anchor, operating)
+    outcomes = ()
     try:
         paths = notes_paths(scope, project_root=project_root)
         outcomes = load_company_notes(scope, project_root=project_root).outcomes
         existing = _existing(outcomes, figure, thesis, anchor, now, operating)
     except (OSError, ValueError, RecursionError):
+        _reviewed_reading(st, outcomes, figure, thesis, anchor, now, operating)
         st.caption("Check the original thesis and outcomes in Notes before assessing this estimate.")
         return
     if existing:

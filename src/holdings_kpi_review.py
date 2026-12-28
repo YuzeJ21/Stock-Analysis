@@ -259,24 +259,22 @@ def _evaluate(issuer, measure, rule, snapshot, inventory, today):
         else:
             comparison = "Only the latest period met" if hit else "Only the prior period met"
         detail += f" · {comparison} today's threshold · {prior.end} · {old:,f} {_unit(measure)}"
-        if hit and was_met:
-            previous_gap = abs(old - Decimal(level))
+        previous_gap = abs(old - Decimal(level))
+        if gap and previous_gap and hit == was_met:
             if gap != previous_gap:
                 movement = "widened" if gap > previous_gap else "narrowed"
                 detail += f" · Gap {movement} from {_distance(measure, previous_gap)}"
             else:
                 detail += " · Gap unchanged"
         source = (prior.end, prior.source_url)
-    digest = None
-    if hit:
-        basis = (issuer.ticker, issuer.sec_cik, measure, rule, _basis(context, measure, period),
-                 _basis(context, measure, earlier[0]) if earlier else None)
-        digest = sha256(_json(basis)).hexdigest()
+    basis = (issuer.ticker, issuer.sec_cik, measure, rule, _basis(context, measure, period),
+             _basis(context, measure, earlier[0]) if earlier else None)
+    digest = sha256(_json(basis)).hexdigest()
     return (hit, detail, row.source_url), source, digest
 
 
 @dataclass(frozen=True)
-class CheckedThreshold:
+class CheckedReading:
     identity: tuple[str, str]
     accepted: datetime
     detail: str
@@ -290,19 +288,26 @@ class CheckedThreshold:
     retained_digests: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class CheckedThreshold(CheckedReading):
+    """Only a hit can open or clear a review prompt."""
+
+
 def review_threshold(issuer, measure, rule, snapshot, inventory, check, coverage, now, revision):
     reading, prior, digest = _evaluate(issuer, measure, rule, snapshot, inventory, now.date())
-    trigger = _checked_threshold(issuer, rule, reading, prior, snapshot, inventory, check, coverage, now,
-                                 digest, revision)
+    trigger = None
+    if reading[0] is True:
+        trigger = _checked_reading(issuer, rule, reading, prior, snapshot, inventory, check, coverage, now,
+                                   digest, revision)
     return reading, prior, trigger
 
 
-def _checked_threshold(issuer, rule, reading, prior, snapshot, inventory, check, coverage, now, digest, revision):
-    """Attach a current SEC acceptance time to an already verified hit, independent of the rule's age."""
+def _checked_reading(issuer, rule, reading, prior, snapshot, inventory, check, coverage, now, digest, revision):
+    """Bind a verified reading to the current original filing, independent of the rule's age."""
     from src.holding_disclosures import original_period_filing
     from src.holdings_post_earnings import _checked_inventory
 
-    if not digest or not revision or reading[0] is not True or not snapshot:
+    if not digest or not revision or reading[0] is None or not snapshot:
         return None
     checked = _checked_inventory(issuer, inventory, check, coverage, now)
     if not checked:
@@ -319,10 +324,52 @@ def _checked_threshold(issuer, rule, reading, prior, snapshot, inventory, check,
     if (not accepted or not saved or not observed or not accepted <= observed <= saved <= now
             or observed > _utc_timestamp(checked["observed_at"])):
         return None
-    return CheckedThreshold((issuer.ticker, issuer.sec_cik), accepted, reading[1], reading[2], prior,
-                            latest["snapshot_sha256"], checked["packet_digest"], digest,
-                            _utc_timestamp(checked["observed_at"]), revision,
-                            tuple(s["snapshot_sha256"] for s in getattr(snapshot, "retained", ())))
+    record = CheckedThreshold if reading[0] is True else CheckedReading
+    return record((issuer.ticker, issuer.sec_cik), accepted, reading[1], reading[2], prior,
+                  latest["snapshot_sha256"], checked["packet_digest"], digest,
+                  _utc_timestamp(checked["observed_at"]), revision,
+                  tuple(s["snapshot_sha256"] for s in getattr(snapshot, "retained", ())))
+
+
+def render_draft_kpi(st, root, profile, issuer, snapshot, inventory, check, coverage, now, start, end, figure, thesis):
+    """Show the owner's watch rule independently of shared assumptions or a portfolio alert."""
+    from src.holdings_dashboard import FILING_MAX_AGE
+    from src.research_thesis_journal import _parse_timestamp
+
+    key = issuer.ticker, issuer.sec_cik
+    if (not thesis or not profile or not profile.confirmed or profile.unmatched or not snapshot
+            or key not in {p.identity for p in profile.positions} or coverage != "Checked"):
+        return
+    try:
+        choices, rules, revision = preferences(root)
+    except (OSError, ValueError, RecursionError):
+        return
+    if key not in rules:
+        return
+    rule = rules[key]
+    reading, prior, digest = _evaluate(issuer, choices[key], rule, snapshot, inventory, now.date())
+    result = _checked_reading(issuer, rule, reading, prior, snapshot, inventory, check, coverage, now, digest, revision)
+    kind = "quarterly" if rule[0].startswith("Quarter") else "annual"
+    if (not result or now - result.checked_at > FILING_MAX_AGE
+            or inventory["latest"][kind]["period_end"] >= start.isoformat()):
+        return
+    scope = (result, profile.revision, thesis, start, end, figure)
+    receipt = sha256(repr(scope).encode()).hexdigest()[:24]
+    if not st.checkbox(f"Compare the latest {issuer.ticker} KPI with my thesis", key="hp-draft-watch-" + receipt):
+        return
+    state = "Threshold met" if reading[0] else "Threshold not met"
+    recorded = _parse_timestamp("recorded_at", thesis.recorded_at)
+    timing = "after" if result.accepted > recorded else "before" if result.accepted < recorded else "at"
+    st.text(f"{state} · {result.detail}\nFiling accepted {result.accepted:%Y-%m-%d %H:%M UTC} · "
+            f"{timing} the time you recorded this thesis revision.", width="stretch")
+    st.link_button(f"{issuer.ticker} · KPI filing", result.source, key="hp-draft-filing-" + receipt)
+    if prior and prior[1] != result.source:
+        st.link_button(f"Earlier KPI period · {prior[0]}", prior[1], key="hp-draft-baseline-" + receipt)
+    elif prior:
+        st.caption("The same filing reports both periods.")
+    st.caption(f"This uses today’s rule. What does this reading change about your {figure.lower()} assumption? "
+               "The KPI may cover a different period or measure. Nothing is copied into the estimate.")
+    return receipt, result
 
 
 def preferences_current(fd, revision):

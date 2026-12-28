@@ -298,6 +298,38 @@ def test_sales_pace_eps_compounds_from_the_latest_filing_and_separates_prior_div
     assert _sales_pace_eps(replace(progress, prior_usd=Decimal("1e-9")), 2., 3., 10) is None
 
 
+def test_sales_target_turn_does_not_assign_near_ties_to_time_or_repricing():
+    from src.holdings_earnings_hurdle import _sales_target_turn
+
+    def turn(first, middle, last):
+        return _sales_target_turn("FICT", Decimal(20), Decimal(1), Decimal(first), Decimal(middle), Decimal(last))
+
+    assert turn("0.998", "1.20", "0.95") is None
+    assert turn("1.2", "1.1", "1.002") is None
+    assert turn("1.2", "1.001", "1.1") is None
+    assert "uncertain" in turn("1.2", "1", ".9")[-1]
+    assert turn("1.005", "1.005", "0.995")[-1] == "Price cleared the shortfall"
+    assert turn(".9", "1.1", ".99")[-1] == "Time created, price cleared the shortfall"
+    assert turn(".9", "1.2", "1.5")[-1] == "Time created a shortfall"
+
+
+def test_eps_operating_comparison_reconciles_a_margin_decline_and_abstains_across_losses():
+    from dataclasses import replace
+    from src.holdings_earnings_hurdle import _operating_eps_row
+    from src.holdings_sales_progress import SalesProgress
+
+    progress = SalesProgress(Decimal(100), Decimal(125), Decimal(25), Decimal(20), Decimal(12))
+    # At the earlier $2 EPS, 25% sales growth gives $2.50. Operating income fell from $20 to $15.
+    assert _operating_eps_row("FICT", progress, Decimal("2.50"), 1.8) == (
+        "FICT", "20.00%", "12.00%", "$2.50", "$1.50", "−$1.00", "$1.80", "+$0.30")
+    tiny = replace(progress, prior_margin_pct=Decimal(".001"), current_margin_pct=Decimal(".002"))
+    assert _operating_eps_row("FICT", tiny, Decimal("2.50"), 1.8)[1:3] == ("<0.005%", "<0.005%")
+    for prior, current in [(None, None), (None, 12), (20, None), (0, 12), (-2, 12), (20, -3),
+                           (Decimal("1e-20"), Decimal(12))]:
+        changed = replace(progress, prior_margin_pct=prior, current_margin_pct=current)
+        assert _operating_eps_row("FICT", changed, Decimal("2.50"), 1.8) is None
+
+
 @pytest.mark.parametrize("multi_year", [(172.8, 10., 18.)], indirect=True)
 def test_multi_year_sales_pace_and_exit_require_every_comparative(multi_year, tmp_path):
     from src.holdings_hurdle_store import saved_hurdles
@@ -321,6 +353,11 @@ def test_multi_year_sales_pace_and_exit_require_every_comparative(multi_year, tm
     assert any("$0.72" in c.value and "+$0.28" in c.value and "sales" in c.value for c in app.caption)
     sensitivity = next(h.proto.body for h in app.get("html") if "EPS at the recent sales pace" in h.proto.body)
     assert all(v in sensitivity for v in ("$1.20", "$1.00", "+$0.20", "$2.00", "−$0.80", "+80.00 pp"))
+    bridge = "Filed EPS versus sales and operating income"
+    comparison = next(h.proto.body for h in app.get("html") if bridge in h.proto.body)
+    assert all(v in comparison for v in ("10.00%", "20.00%", "$0.72", "$1.44", "+$0.72", "$1.00", "−$0.44"))
+    turns = next(h.proto.body for h in app.get("html") if "Time and price changes to the sales scenario gap" in h.proto.body)
+    assert "Price created a shortfall" in turns and "15.00×" in turns and "30.00×" not in turns
     # The third 10-K also quotes the first year's figures. A conflicting copy
     # must be checked even though this is not either adjacent comparison.
     extra = deepcopy(latest["context"])
@@ -331,6 +368,7 @@ def test_multi_year_sales_pace_and_exit_require_every_comparative(multi_year, tm
     app.session_state["data"] = dict(data, saves=[latest, mid, _snapshot(deepcopy(extra)), old])
     html = tables()
     assert "Annual sales since saving" in html and sensitivity in html
+    assert bridge not in html
     assert any("Operating margin withheld" in c.value for c in app.caption)
     comparative["revenue"]["value"] += 1
     app.session_state["data"] = dict(data, saves=[latest, mid, _snapshot(extra), old])
@@ -711,16 +749,213 @@ def test_completed_operating_plan_separates_sales_effect_from_unexplained_eps(
     assert saved_hurdles(tmp_path) == original
 
 
-def test_inspected_annual_denominator_separates_share_count_from_remaining_eps_gap(
-        tmp_path, sales_pair, private_hurdle):
-    from dataclasses import replace
+def _annual_share_inspection(issuer, subject):
     from hashlib import sha256
-
-    from src.holdings_drivers import _inspection_key, checked_annual_drivers, checked_diluted_shares
-    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
     from src.sec_operating_drivers import _extract
     from test_holdings_valuation import PEER_NOW
     from test_sec_inline_filing import _xml
+    from test_sec_operating_drivers import _fact
+
+    tag = "g:WeightedAverageNumberOfDilutedSharesOutstanding"
+
+    def inspect(extra="", *, shares="0.075"):
+        unit = '<x:unit id="shares"><x:measure>x:shares</x:measure></x:unit>'
+        fact = _fact(tag, "cur", shares, "diluted", "shares")
+        xml = (_xml().replace("0000001234", issuer.sec_cik).replace("10-Q", "10-K")
+               .replace("2026-04-01", subject["period_start"]).replace("2026-06-30", subject["period_end"])
+               .replace("</head>", unit + "</head>").replace("</body>", fact + extra + "</body>")).encode()
+        packet = dict(sec_cik=issuer.sec_cik, period_kind="annual", unit="USD", source_url=subject["filing_ref"],
+                      observed_at=PEER_NOW.isoformat(), payload_sha256=sha256(xml).hexdigest(),
+                      periods=[dict(kind="annual", period_start=subject["period_start"], period_end=subject["period_end"])])
+        return _extract(xml, packet)
+
+    return tag, inspect
+
+
+@pytest.mark.parametrize("multi_year", [(190., 10., 8.)], indirect=True)
+def test_company_sales_scenario_separates_margin_and_count_at_both_pe_targets(multi_year):
+    from src.holdings_drivers import _inspection_key
+    from test_holdings_growth_review import _refresh_series
+    from test_holdings_risk_mix import _weight_rows
+    from test_sec_operating_drivers import _fact
+
+    app = multi_year
+    data = app.session_state.data
+    _refresh_series(data)
+    subject = data["saves"][0]["context"]["peer_read_through"]["subject"]
+    key, scope = _inspection_key(data["issuer"], "annual", data["inventory"]["packet_digest"],
+                                  app.session_state.profile.revision)
+    tag, inspect = _annual_share_inspection(data["issuer"], subject)
+
+    def compare(extra=""):
+        app.session_state[key] = (scope, inspect(extra, shares="18000"))
+        app.run()
+        assert not app.exception
+        html = "".join(h.proto.body for h in app.get("html"))
+        return _weight_rows(html, "EPS gaps at the same sales and different share counts")
+
+    rows = compare()
+    assert [row[1:7] for row in rows] == [
+        ["15.00×", "$172.80", "$2.00", "−$0.80", "−$1.04", "+$0.16"],
+        ["30.00×", "$172.80", "$1.00", "+$0.20", "−$0.04", "+$1.16"]]
+    assert not compare(_fact(tag, "cur", "8000", "conflict", "shares"))
+    assert any("EPS at the recent sales pace" in h.proto.body for h in app.get("html"))
+
+
+def test_open_plan_rechecks_both_targets_at_the_latest_annual_diluted_share_count(
+        tmp_path, sales_pair, private_hurdle):
+    from src.holdings_drivers import _inspection_key
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from test_holdings_valuation import PEER_NOW
+    from test_holdings_risk_mix import _weight_rows
+    from test_sec_operating_drivers import _fact
+
+    profile, clock, old, capture = private_hurdle
+    issuer, _, current = sales_pair
+    save_hurdle(tmp_path, profile.revision, None, None, profile.positions[0].identity, old, (3, 0., 20., 25.),
+                operating=(.00032, 25., .00005))
+    original = saved_hurdles(tmp_path)
+    clock[0] = PEER_NOW
+    data = dict(_inputs((issuer, current)), saves=[capture(current), old])
+    subject = current["peer_read_through"]["subject"]
+    key, scope = _inspection_key(issuer, "annual", data["inventory"]["packet_digest"], profile.revision)
+    tag, inspect = _annual_share_inspection(issuer, subject)
+    app = AppTest.from_function(_app, default_timeout=15)
+    for name, value in dict(profile=profile, root=tmp_path, data=data, coverage="Checked").items():
+        app.session_state[name] = value
+
+    def compare():
+        app.run()
+        assert not app.exception
+        html = "".join(h.proto.body for h in app.get("html"))
+        return _weight_rows(html, "Exit EPS at the latest diluted share count")
+
+    def requirements():
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Exit requirements at the filed share count")
+
+    assert not compare() and not requirements()
+    app.session_state[key] = (scope, inspect())
+    assert compare() == [
+        ["20.00×", "$1.50", "$1.60", "+$0.10", "$1.07", "−$0.43"],
+        ["25.00×", "$1.20", "$1.60", "+$0.40", "$1.07", "−$0.13"]]
+    assert requirements() == [
+        ["20.00×", "$0.00032", "25%", "$0.000450", "35.157%"],
+        ["25.00×", "$0.00032", "25%", "$0.000360", "28.125%"]]
+    assert any("20.00× and 25.00×" in c.value and "fall short" in c.value for c in app.caption)
+    assert any(b.proto.url == subject["filing_ref"] + "#diluted" for b in app.get("link_button"))
+    app.session_state[key] = ("stale", inspect())
+    assert not compare() and not requirements()
+    app.session_state[key] = (scope, inspect(_fact(tag, "cur", "0.085", "different", "shares")))
+    assert not compare() and not requirements()
+    assert any("EPS at the recent sales pace" in h.proto.body for h in app.get("html"))
+    app.session_state[key] = (scope, inspect())
+    app.session_state.coverage = "Missing"
+    assert not compare() and not requirements() and saved_hurdles(tmp_path) == original
+
+
+def test_share_count_requirements_hold_one_input_fixed_and_do_not_round_below_the_target():
+    from types import SimpleNamespace
+    from src.holdings_earnings_hurdle import _share_count_cases
+
+    fact = SimpleNamespace(value=75_000_000)
+    cases = ((20, Decimal("1.5"), 0), (25, Decimal("1.2"), 0))
+
+    def solve(margin):
+        plan = SimpleNamespace(operating=(320., margin, 50.))
+        return _share_count_cases(plan, cases, fact).requirements
+
+    assert solve(25) == [
+        ("20.00×", "$320.00", "25%", "$450.000", "35.157%"),
+        ("25.00×", "$320.00", "25%", "$360.000", "28.125%")]
+    assert solve(17)[0][-2:] == ("$661.765", "35.157%")
+    for margin in (0, -5):
+        assert solve(margin)[0][-2:] == ("—", "35.157%")
+    assert solve(1e-17)[1][-2:] == ("Outside range", "28.125%")
+
+
+def test_reversing_a_repeating_eps_target_distinguishes_exactly_enough_from_a_real_shortfall():
+    from types import SimpleNamespace
+    from src.holdings_earnings_hurdle import _at_horizon, _operating_requirements, _share_count_cases
+    from src.holdings_operating_sensitivity import _recovery_cells
+
+    plan = SimpleNamespace(operating=(625, 8, 30))
+    fact = SimpleNamespace(value=30_000_000)
+
+    def cases(price):
+        return _at_horizon(price, 1, date(2025, 1, 1), date(2026, 1, 1), 1, 0, 6, 12)[2]
+
+    # At 6×, $10 / 6 repeats. The exact requirement is $50 million in earnings on 30 million shares.
+    targets = cases(10)
+    assert _share_count_cases(plan, targets, fact).requirements[0][-2:] == ("$625.000", "8.000%")
+    assert _operating_requirements(targets, *plan.operating)[2][0][-2:] == (625, 8)
+    assert _recovery_cells(Decimal(625), Decimal(8), Decimal(30), targets[0][1]) == (
+        "$625.000", "8.000%", "+0.000 pp", "30.000")
+    higher = cases(10.000000000001)
+    assert _share_count_cases(plan, higher, fact).requirements[0][-2:] == ("$625.001", "8.001%")
+    assert _recovery_cells(Decimal(625), Decimal(8), Decimal(30), higher[0][1])[:2] == ("$625.001", "8.001%")
+
+
+def test_displayed_operating_minimums_and_share_limits_stay_on_the_feasible_side():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from src.holdings_earnings_hurdle import _at_horizon, _operating_output, _show_repeated_sales
+    from src.holdings_sales_progress import SalesProgress
+    from test_holdings_risk_mix import _weight_rows
+
+    tables = []
+    st = SimpleNamespace(expander=lambda _: nullcontext(), html=tables.append, caption=lambda _: None,
+                         link_button=lambda *a, **kw: None, text=lambda *a, **kw: None)
+
+    def render(price, plan, *, saved=False):
+        tables.clear()
+        cases = _at_horizon(price, 1, date(2025, 1, 1), date(2026, 1, 1), 1, 0, 6, 12)[2]
+        _operating_output(st, cases, plan, {}, 1, base=None, saved=saved)
+        return cases
+
+    plan = (600, 6, 30)
+    cases = render(10, plan)
+    first = _weight_rows("".join(tables), "Operating requirements at exit")[0]
+    assert first[3:] == ["$50.00", "$833.334", "8.334%"]
+    progress = SalesProgress(Decimal("600e6"), Decimal("600e6"), Decimal(0))
+    old = dict(period_end="2024-12-31", filing_ref="https://example.org/prior")
+    new = dict(period_end="2025-12-31", filing_ref="https://example.org/current")
+    _show_repeated_sales(st, progress, old, new, date(2026, 12, 31), 1, cases, plan)
+    assert _weight_rows("".join(tables), "Repeating the last annual sales change")[0][2] == "8.334%"
+    render(18, (625, 8, 30), saved=True)
+    assert _weight_rows("".join(tables), "Dilution at saved earnings")[0][3] == "16.666"
+    render(10, (625, 8, 30))
+    assert _weight_rows("".join(tables), "Operating requirements at exit")[0][3:] == ["$50.00", "$625.00", "8.00%"]
+    assert _weight_rows("".join(tables), "Dilution at planned earnings")[0][3] == "30.00"
+    render(10.000000000001, (625, 8, 30))
+    assert _weight_rows("".join(tables), "Operating requirements at exit")[0][3:] == ["$50.001", "$625.001", "8.001%"]
+    assert _weight_rows("".join(tables), "Dilution at planned earnings")[0][3] == "29.999"
+
+
+def test_smaller_filed_count_can_clear_a_target_but_a_near_tie_stays_unclassified():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from src.holdings_earnings_hurdle import _share_count_sensitivity
+
+    captions, tables = [], []
+    st = SimpleNamespace(expander=lambda _: nullcontext(), html=tables.append, caption=captions.append,
+                         link_button=lambda *args: None)
+    # $75 of earnings on 100 planned shares vs 50 from the filing.
+    plan = SimpleNamespace(operating=(.0003, 25., .0001))
+    subject = {"period_end": "2025-12-31", "filing_ref": "https://example.org/report"}
+    cases = ((20, Decimal("1.499"), 0), (25, Decimal("1.1992"), 0))
+    _share_count_sensitivity(st, plan, date(2027, 12, 31), subject, cases, SimpleNamespace(value=50, fact_id="shares"))
+    assert len(tables) == 1 and "Within $0.005" in tables[0] and "+$0.30" in tables[0]
+    assert any("25.00×" in c and "clear the target" in c for c in captions)
+    assert not any("20.00×" in c for c in captions)
+
+
+def test_inspected_annual_denominator_separates_share_count_from_remaining_eps_gap(
+        tmp_path, sales_pair, private_hurdle):
+    from dataclasses import replace
+
+    from src.holdings_drivers import _inspection_key, checked_annual_drivers, checked_diluted_shares
+    from src.holdings_hurdle_store import save_hurdle, saved_hurdles
+    from test_holdings_valuation import PEER_NOW
     from test_sec_operating_drivers import _fact
 
     profile, clock, old, capture = private_hurdle
@@ -733,19 +968,7 @@ def test_inspected_annual_denominator_separates_share_count_from_remaining_eps_g
     subject = current["peer_read_through"]["subject"]
     inventory = data["inventory"]
     key, scope = _inspection_key(issuer, "annual", inventory["packet_digest"], profile.revision)
-    tag = "g:WeightedAverageNumberOfDilutedSharesOutstanding"
-
-    def inspect(extra=""):
-        unit = '<x:unit id="shares"><x:measure>x:shares</x:measure></x:unit>'
-        fact = _fact(tag, "cur", "0.075", "diluted", "shares")
-        xml = (_xml().replace("0000001234", issuer.sec_cik).replace("10-Q", "10-K")
-               .replace("2026-04-01", subject["period_start"]).replace("2026-06-30", subject["period_end"])
-               .replace("</head>", unit + "</head>").replace("</body>", fact + extra + "</body>")).encode()
-        packet = dict(sec_cik=issuer.sec_cik, period_kind="annual", unit="USD", source_url=subject["filing_ref"],
-                      observed_at=PEER_NOW.isoformat(), payload_sha256=sha256(xml).hexdigest(),
-                      periods=[dict(kind="annual", period_start=subject["period_start"], period_end=subject["period_end"])])
-        return _extract(xml, packet)
-
+    tag, inspect = _annual_share_inspection(issuer, subject)
     drivers = inspect()
 
     def read(value, revision=profile.revision, when=PEER_NOW):
@@ -1241,11 +1464,11 @@ def test_valuation_uses_only_current_exact_closes_and_resets_after_evidence_chan
 
 def test_reapply_owner_inputs_across_a_new_filing_without_claiming_historical_assumptions(pair):
     from src.holdings_profile import Position, PositionProfile
-    from src.online_research_context_store import _snapshot
+    from test_holdings_valuation_bridge import _saved
 
     issuer, prior, current = pair
     data = _inputs((issuer, current), price=30, eps=1)
-    data["saves"] = [_snapshot(current), _snapshot(prior)]
+    data["saves"] = [_saved(current), _saved(prior)]
     app = AppTest.from_function(_app, default_timeout=15)
     app.session_state["profile"] = PositionProfile((Position(issuer.ticker, issuer.sec_cik, 2),),
                                                   "2026-10-29", False, (), "v1")
@@ -1290,7 +1513,7 @@ def test_reapply_owner_inputs_across_a_new_filing_without_claiming_historical_as
     check["last_split"] = None
     disputed = deepcopy(current)
     disputed["peer_read_through"]["subject"]["earnings_context"].update(prior_eps=.5, growth_fraction=1.)
-    app.session_state["data"]["saves"].insert(1, _snapshot(disputed))
+    app.session_state["data"]["saves"].insert(1, _saved(disputed))
     assert not comparison()
     assert any("Required annual EPS" in h.proto.body for h in app.get("html"))
     assert any("prior-year" in c.value for c in app.caption)

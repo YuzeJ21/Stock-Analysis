@@ -300,10 +300,25 @@ def test_unchanged_bounds_never_count_as_a_revision_and_overlaps_hold_both_quart
     assert "Same bounds" in _table(app, title) and "Single target" in _table(app, title)
     assert any("2 of 2 comparable" in w.value for w in app.caption)
     assert not any("revised quarters" in w.value for w in app.caption)
+    middle = replace(q2, low="-13.5", high="-9", published="2026-01-04", saved_at="2026-01-05T12:00:00Z")
+    versions.insert(2, middle)
+    versions.insert(3, replace(middle, low="-13.500", published="2026-01-07", saved_at="2026-01-07T10:00:00Z"))
+    app.run()
+    path = "Returned to original range · Below → Inside → Below"
+    assert path in _table(app, title) and path in _table(app)
+    assert not any("revised quarters" in w.value for w in app.caption)
+    results[-1] = replace(READING, amount="-9")
+    app.run()
+    assert "Above → Inside → Above" in _table(app, title) and path not in _table(app)
+    versions[2] = replace(middle, withdrawn=True, low="", high="")
+    app.run()
+    assert "Returned to original range" not in _table(app, title) + _table(app)
+    versions[2] = middle
     versions[0] = replace(q1, end="2026-01-01")
     results[0] = replace(results[0], end="2026-01-01")
     app.run()
     assert _table(app, title).count("Overlapping dates") == 2
+    assert "Returned to original range" not in _table(app, title) + _table(app)
     assert any("0 of 2 comparable" in w.value for w in app.caption)
 
 

@@ -30,18 +30,56 @@ def _reported_amount(basis, text):
     return (-amount if subject == "net loss" else amount), half_step
 
 
-_MOVEMENT = r"(revenue|net income) (grew|rose|increased|fell|declined|decreased|dropped) "
+_PAST = r"(grew|rose|increased|fell|declined|decreased|dropped)"
+_MOVEMENT = r"(revenue|net income) " + _PAST + " "
 _UP = ("grew", "rose", "increased")
-_DIRECTION = re.compile(_MOVEMENT + YEAR_OVER_YEAR + r"\.?", re.I | re.ASCII)
+_MARGIN = {window: re.compile(
+    r"operating margin (rose|increased|expanded|fell|declined|decreased|dropped|contracted) "
+    r"(?:by )?([0-9]{1,9}(?:\.[0-9]{1,4})?) (basis points?|bps?|percentage points?|pp) "
+    + window + r"\.?", re.I | re.ASCII) for window in (YEAR_OVER_YEAR, QUARTER_OVER_QUARTER)}
+_DIRECTION = {window: re.compile(_MOVEMENT + window + r"\.?", re.I | re.ASCII)
+              for window in (YEAR_OVER_YEAR, QUARTER_OVER_QUARTER)}
 _RATE = {window: re.compile(
     _MOVEMENT +
     r"(?:by )?([0-9]{1,9}(?:\.[0-9]{1,4})?)% " + window + r"\.?", re.I | re.ASCII)
     for window in (YEAR_OVER_YEAR, QUARTER_OVER_QUARTER)}
+_OPERATING_DIRECTION = re.compile(
+    r"([a-z]+(?: [a-z]+){0,4}) " + _PAST + r"(?: (?:by )?([0-9]{1,9}(?:\.[0-9]{1,4})?)%)? "
+    rf"(?:(?P<annual>{YEAR_OVER_YEAR})|{QUARTER_OVER_QUARTER})\.?", re.I | re.ASCII)
+
+
+def margin_change(text, window):
+    """Absolute change in percentage points. Retain the precision of the stated units."""
+    if window not in _MARGIN:
+        return None
+    match = _MARGIN[window].fullmatch(" ".join(text.split()))
+    if not match:
+        return None
+    change = Decimal(match[2])
+    if not change:
+        return None
+    if match[3].lower().startswith("b"):
+        change = change.scaleb(-2)
+    return change if match[1].lower() in (*_UP, "expanded") else -change
+
+
+def operating_direction(metric, text):
+    """Only a standalone observation of the exact operating measure, with an explicit time window."""
+    match = _OPERATING_DIRECTION.fullmatch(" ".join(text.split()))
+    if not match or match[1].casefold() != " ".join(metric.casefold().split()):
+        return None
+    if match[3] and not Decimal(match[3]):
+        return None
+    return ("YoY" if match["annual"] else "QoQ"), ("Up" if match[2].lower() in _UP else "Down")
 
 
 def reported_yoy_direction(basis, text):
+    return reported_direction(basis, text, window=YEAR_OVER_YEAR)
+
+
+def reported_direction(basis, text, *, window):
     """Only an explicit direction without a number. Denials allow an unchanged result."""
-    match = _DIRECTION.fullmatch(" ".join(text.split()))
+    match = _DIRECTION[window].fullmatch(" ".join(text.split()))
     if match and match[1].lower() == RATE_SUBJECTS.get(basis):
         return "Up" if match[2].lower() in _UP else "Down"
     return None

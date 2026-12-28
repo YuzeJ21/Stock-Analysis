@@ -323,6 +323,8 @@ def test_post_earnings_rechecks_prior_unit_and_margin_pressure_on_the_selected_q
     assert not table("Consecutive per-unit comparisons")
     check("Compare these measures as dollars per unit")
     assert all(v in table("Consecutive per-unit comparisons") for v in ("$12.00", "$10.00", "$9.00"))
+    assert all(v in table("Activity needed to match earlier dollars")
+               for v in ("Earlier comparison", "4,800,000.00", "+5.00 pp", "Latest readings", "+8.89 pp"))
     assert any("dollars per unit fell in both" in c.value for c in app.caption)
     choose("Revenue measure for margin", "Service revenue")
     choose("Profit measure for margin", "Service profit")
@@ -342,6 +344,7 @@ def test_post_earnings_rechecks_prior_unit_and_margin_pressure_on_the_selected_q
     render()
     check("Compare these measures as dollars per unit")
     assert table("Volume and dollars per unit") and not table("Consecutive per-unit comparisons")
+    assert "Earlier comparison" not in table("Activity needed to match earlier dollars")
     assert not any(w.label.startswith("Include earlier quarters") for w in app.checkbox)
     assert not any(activity.excerpt in t.value for t in app.text)
 
@@ -410,6 +413,10 @@ def test_unit_replay_holds_today_fixed_and_rechecks_both_original_sources(tmp_pa
         return "".join(h.proto.body for h in app.get("html")
                        if 'aria-label="Dollars per unit since forecast"' in h.proto.body)
 
+    def thresholds():
+        from test_holdings_risk_mix import _weight_rows
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Activity needed to match earlier dollars")
+
     assert not replay()
     for name, value in (("Quarterly dollar measure", "Service revenue"), ("Quarterly activity measure", "Jobs")):
         next(w for w in app.selectbox if w.label == name).select(value)
@@ -417,10 +424,14 @@ def test_unit_replay_holds_today_fixed_and_rechecks_both_original_sources(tmp_pa
     next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
     table = replay()
     assert all(x in table for x in ("Net income", "2025-09-02", "$10.00", "$5.00", "$9.00", "Down", "Up"))
+    assert [row[-4:] for row in thresholds()] == [
+        ["5,555,555.56", "+11.11%", "+20.00%", "+8.89 pp"],
+        ["5,555,555.56", "−44.44%", "−40.00%", "+4.44 pp"]]
+    assert "Net income" in thresholds()[0][0] and "2025-09-02" in thresholds()[0][0]
     assert "Revenue" not in table
     assert any("Pre-lock measure 2" in w.value and rows[1].excerpt in w.value for w in app.text)
     rows[1] = replace(rows[1], source="https://example.org/jobs-verbatim")
-    assert not replay()  # The current pair is unchanged but one pre-lock source changed.
+    assert not replay() and not thresholds()  # The current pair is unchanged but one pre-lock source changed.
     next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
     assert replay() and any(b.proto.url == rows[1].source for b in app.get("link_button"))
     rows.insert(3, replace(rows[0], amount="100", excerpt="Corrected sales amount.",
@@ -429,6 +440,7 @@ def test_unit_replay_holds_today_fixed_and_rechecks_both_original_sources(tmp_pa
     next(w for w in app.checkbox if w.label == "Compare these measures as dollars per unit").check()
     table = replay()
     assert "Revenue" in table and "Net income" in table
+    assert thresholds()[-1][-4:] == ["11,111,111.11", "+11.11%", "−40.00%", "−51.11 pp"]
     selector = next(w for w in app.selectbox if w.label == "Inspect sources before forecast")
     selector.select_index(next(i for i, s in enumerate(selector.options) if "Revenue" in s))
     assert replay() and any("Pre-lock measure 2" in w.value and rows[2].excerpt in w.value for w in app.text)
@@ -473,14 +485,19 @@ def test_operating_guidance_needs_exact_checked_period_and_distinguishes_missing
     assert "2.5 above" in result and prior.end not in result and any(actual.excerpt in w.value for w in app.text)
     assert any("Above the first and latest targets in both quarters" in w.value for w in app.text)
     assert any(prior.excerpt in w.value for w in app.text) and any("Earlier reading." in w.value for w in app.text)
+    versions.extend([replace(guide, high="3", published="2025-08-03", saved_at="2025-08-04T12:00:00Z"),
+                     replace(guide, published="2025-09-03", saved_at="2025-09-04T12:00:00Z")])
+    assert "Returned to original range · Above → Inside → Above" in table()
     versions.append(replace(guide, end="2025-10-01", published="2025-07-17", saved_at="2025-07-18T12:00:00Z"))
-    assert "2.5 above" in table()
+    overlap = table()
+    assert "2.5 above" in overlap and "Returned to original range" not in overlap
     assert not any("both quarters" in w.value or prior.excerpt in w.value for w in app.text)
     versions[-1] = replace(versions[-1], start="2025-10-01", end="2025-12-31")
     assert "2.5 above" in table()
     assert any("Above the first and latest targets in both quarters" in w.value for w in app.text)
     readings.append(replace(actual, saved_at="2025-11-06T11:00:00Z", amount="0", excerpt="Corrected to zero."))
-    assert "Within range" in table()
+    current = table()
+    assert "Within range" in current and "Inside → Inside → Inside" in current
     assert any("Both above → No repeated miss" in w.value for w in app.text)
     assert any("Previous reading" in w.value and actual.excerpt in w.value for w in app.text)
     assert not any("Above the first and latest targets in both quarters" in w.value for w in app.text)
@@ -1221,8 +1238,17 @@ def test_estimate_table_matches_staggered_report_dates_and_counts_each_held_issu
     assert all(fragment in explanations[0] for fragment in (
         "FICT", "2025-09-30", "Net income", "+$3.00", "Revenue effect −$0.71", "Margin effect +$3.71",
         "7.14%", "10.00%", "Revenue fell short of your estimate"))
+
+    def cases():
+        from test_holdings_risk_mix import _weight_rows
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Income tests at reported sales or margin")
+
+    assert len(cases()) == 1 and cases()[0][-3:] == [
+        "≈$9.29 · Inside · Not met", "$14.00 · Above · Met", "$13.00 · Above · Met"]
+    assert all(v in " ".join(cases()[0]) for v in ("FICT", "Net income", "2025-09-30", "Above $12.99"))
     checks[KEY]["filing_success_at"] = _NOW.isoformat()  # Different from the retained packet.
     table = comparisons()
+    assert not cases()
     assert ">FICT</th>" not in table and ">MOCK</th>" in table
     assert "Locked test" not in table
     assert not any("Review condition" in c.value for c in app.caption)

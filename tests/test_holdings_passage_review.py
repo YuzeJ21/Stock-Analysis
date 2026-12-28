@@ -78,6 +78,24 @@ def test_question_or_outlook_alone_cannot_become_a_model_challenge(monkeypatch, 
     assert review_tool._choose(LOCK, {"B": (date(2025, 11, 1), text, "")}) == "outlook"
 
 
+def test_year_and_quarter_outlooks_cannot_become_observations_in_a_mixed_selection(monkeypatch):
+    calls = []
+    replies = iter(["C scope", "D timing"])
+    monkeypatch.setattr(review_tool, "_run_swift", lambda data: calls.append(json.loads(data)) or next(replies))
+    day = date(2026, 11, 1)
+    notes = {"A": (day, "Revenue guidance for 2027: USD 120 million.", ""),
+             "B": (day, "Q4 FY2027 revenue guidance of USD 120 million.", ""),
+             "C": (day, "Operating margin target for Q4 2027 of 21%.", "")}
+    assert review_tool._choose(LOCK, notes) == "outlook" and not calls
+    observed = "Revenue guidance for 2027 of USD 120 million was lowered."
+    notes["D"] = day, observed, ""
+    assert review_tool._choose(LOCK, notes) == "unavailable"
+    assert review_tool._choose(LOCK, notes) == ("D", "timing")
+    assert all(call["passages"] == [{"id": "D", "date": day.isoformat(), "text": observed}] for call in calls)
+    assert not review_tool._outlook_only("Revenue guidance for 2027: USD 120 million, but orders declined.")
+    assert not review_tool._outlook_only("2027 revenue forecast was withdrawn.")
+
+
 def test_exclude_standalone_guidance_from_input_and_reject_its_id_even_if_selected(monkeypatch):
     calls = []
     responses = iter(["A mix", "B timing"])
@@ -235,6 +253,7 @@ def test_amount_bounds_use_closed_ranges_and_strict_personal_conditions_without_
     # Both rounding endpoints are inside. Exactly 9.50 does not meet a strict below test.
     results = checks(actual, "10")
     assert [r[1:] for r in results] == [("Inside", "Inside", "Below", "Different outcome"),
+                                       ("Below", "Above", "Below", "Rounding unresolved"),
                                        ("No trigger", "No trigger", "Triggered", "Different outcome")]
     results = checks(actual, "9")
     assert [r[1:] for r in results] == [("Below", "Inside", "Below", "Rounding unresolved"),
@@ -245,6 +264,15 @@ def test_amount_bounds_use_closed_ranges_and_strict_personal_conditions_without_
     point = MatchedEstimate(LOCK, Decimal("9.5"))
     assert checks(point, "10")[0][1:] == ("Below", "Above", "Below", "Rounding unresolved")
     assert not checks(point, "9")
+    # When the bounds straddle a single edge, the far side is impossible even after rounding.
+    assert checks(replace(actual, reported=Decimal("11")), "9")[0][1:] == (
+        "Below", "Inside", "Above", "Different outcome")
+    assert checks(actual, "11")[0][1:] == ("Inside", "Above", "Below", "Different outcome")
+    assert checks(replace(point, reported=Decimal("11")), "9.5")[0][1:] == (
+        "Below", "Equal", "Above", "Different outcome")
+    assert checks(replace(point, reported=Decimal("10")), "10")[0][1:] == (
+        "Below", "Above", "Equal", "Rounding unresolved")
+    assert checks(above, "10", "1")[0][1:] == ("Below", "Above", "Inside", "Rounding unresolved")
     assert actual.reported == Decimal("9.49") and actual.entry == entry
 
 
@@ -393,7 +421,8 @@ def test_release_amount_checks_stay_outside_the_model_and_handle_mixed_precision
     assert not any("Selected release figures to reconcile" in h.proto.body for h in app.get("html"))
     assert not calls and "Different amount" not in table()
     boundaries = next(h.proto.body for h in app.get("html") if "Release precision and my forecast" in h.proto.body)
-    assert all(x in boundaries for x in ("Rounding unresolved", "Triggered", "1,241,000", "1,160,000"))
+    assert all(x in boundaries for x in ("Rounding unresolved", "Triggered", "1,241,000", "1,160,000",
+                                         "My estimate · $1,200,000.00"))
     assert "Different outcome" not in boundaries
     assert any("Outside your selection · B" in w.value and "Different amount" in w.value for w in app.text)
     assert any("Outside your selection · D" in w.value and "Opposite sign" in w.value for w in app.text)
@@ -406,7 +435,8 @@ def test_release_amount_checks_stay_outside_the_model_and_handle_mixed_precision
     next(w for w in app.button if w.label.startswith("Ask this Mac")).click().run()
     assert len(calls) == 1 and [p["id"] for p in calls[0]["passages"]] == ["A", "C", "E", "B"]
     assert "1245000" not in repr(calls) and "net loss" not in repr(calls)
-    assert all(x not in repr(calls) for x in ("1241000", "1160000", "Rounding unresolved", "1240000"))
+    assert all(x not in repr(calls) for x in ("1241000", "1160000", "Rounding unresolved", "1240000",
+                                              "1200000", "1,200,000", "My estimate"))
     assert any("Passage B · Different amount" in w.value and "10-Q" in w.value for w in app.caption)
     app.session_state.filed = "-1245000"
     app.run()
@@ -431,6 +461,56 @@ def test_release_amount_checks_stay_outside_the_model_and_handle_mixed_precision
     assert not any("Passage to question" in w.value for w in app.markdown)
 
 
+def test_inside_a_wide_range_a_rounded_amount_can_still_leave_the_point_estimate_open():
+    from decimal import Decimal
+    from src.holdings_expectations import MatchedEstimate
+    from test_holdings_risk_mix import _weight_rows
+
+    tables = []
+    st = SimpleNamespace(caption=lambda *_: None, html=tables.append)
+    prior = SimpleNamespace(figures={LOCK.basis: Decimal("100")})
+    entry = replace(LOCK, usd="120", low_usd="110", high_usd="130")
+    figure = MatchedEstimate(entry, Decimal("120.40"))
+    amount = (Decimal("120"), Decimal(".5"))
+    # A and B report the same USD amount. Only A also contains the growth rate.
+    review_tool._check_precision(st, figure, "AB", {"A": amount, "B": amount}, {"A": Decimal("20.4")}, prior)
+    rows = _weight_rows("".join(tables), "Release precision and my forecast")
+    assert rows == [
+        ["A · USD", "My estimate · $120.00", "$119.50 · Below", "$120.50 · Above", "Above", "Rounding unresolved"],
+        ["A · Both", "My estimate · $120.00", "$120.35 · Above", "$120.45 · Above", "Above", "Same outcome"],
+        ["B", "My estimate · $120.00", "$119.50 · Below", "$120.50 · Above", "Above", "Rounding unresolved"]]
+
+
+def test_amount_and_rate_show_when_only_the_paired_precision_resolves_a_test():
+    from decimal import Decimal
+    from src.holdings_expectations import MatchedEstimate
+    from test_holdings_risk_mix import _weight_rows
+
+    tables = []
+    st = SimpleNamespace(caption=lambda *_: None, html=tables.append)
+    prior = SimpleNamespace(figures={LOCK.basis: Decimal("100")})
+    amount = (Decimal("120"), Decimal(".5"))
+    entry = replace(LOCK, usd="120", low_usd="119", high_usd="120.25", review_when="Above", review_usd="120.30")
+    figure = MatchedEstimate(entry, Decimal("120.4"))
+
+    def paired(rate, base=prior):
+        tables.clear()
+        review_tool._check_precision(st, figure, "ABC", {"A": amount, "B": amount},
+                                     {"A": Decimal(rate), "C": Decimal(rate)}, base)
+        rows = _weight_rows("".join(tables), "Release precision and my forecast")
+        return [tuple(r) for r in rows if "Both" in r[0]]
+
+    assert paired("20.4") == [
+        ("A · Both", entry.range_label, "$120.35 · Above", "$120.45 · Above", "Above", "Same outcome"),
+        ("A · Both", "My estimate · $120.00", "$120.35 · Above", "$120.45 · Above", "Above", "Same outcome"),
+        ("A · Both", entry.test_label(), "$120.35 · Triggered", "$120.45 · Triggered", "Triggered", "Same outcome")]
+    assert paired("20.2") == [
+        ("A · Both", entry.range_label, "$120.15 · Inside", "$120.25 · Inside", "Above", "Different outcome"),
+        ("A · Both", "My estimate · $120.00", "$120.15 · Above", "$120.25 · Above", "Above", "Same outcome"),
+        ("A · Both", entry.test_label(), "$120.15 · No trigger", "$120.25 · No trigger", "Triggered", "Different outcome")]
+    assert not paired("20") and not paired("25.4") and not paired("20.4", None)
+
+
 def test_review_uncertainty_uses_the_intersection_of_amount_and_rate_for_one_passage_only():
     from decimal import Decimal
     from src.holdings_expectations import MatchedEstimate
@@ -442,7 +522,7 @@ def test_review_uncertainty_uses_the_intersection_of_amount_and_rate_for_one_pas
 
     def pending(limit, reported="120.40"):
         figure = MatchedEstimate(replace(LOCK, review_when="Above", review_usd=limit), Decimal(reported))
-        return review_tool._check_precision(st, figure, "ABC", amounts, rates, prior)
+        return review_tool._check_precision(st, figure, "ABC", amounts, rates, prior)[0]
 
     assert pending("120.20") == {"B"}
     assert pending("120.40") == {"A", "B", "C"}
@@ -451,7 +531,33 @@ def test_review_uncertainty_uses_the_intersection_of_amount_and_rate_for_one_pas
     assert not pending("120.40", "130")
 
 
-def test_same_direction_release_rates_need_reconciliation_without_a_prior_filing(monkeypatch):
+def test_revision_precision_keeps_endpoint_ties_losses_and_single_passage_intersections():
+    from decimal import Decimal
+    from src.holdings_expectations import MatchedEstimate
+    from src.holdings_forecast_revision import ForecastRevision
+
+    down = ForecastRevision(Decimal("-1.00"), Decimal("-1.01"))
+    bounds = review_tool._revision_bounds
+    assert bounds(down, "A", Decimal("-1.01"), Decimal("-1.005"), Decimal("-1.00")) == (
+        "A", "−$1.01 · Locked", "−$1.005 · Tie", "Earlier", "Different outcome")
+    assert bounds(down, "B", Decimal("-1.01"), Decimal("-1.00"), Decimal("-1.005"))[-2:] == (
+        "Tie", "Rounding unresolved")
+    assert bounds(down, "C", Decimal("-1.005"), Decimal("-1.005"), Decimal("-1.005")) is None
+
+    st = SimpleNamespace(caption=lambda *_: None, html=lambda *_: None)
+    prior = SimpleNamespace(figures={LOCK.basis: Decimal("100")})
+    figure = MatchedEstimate(replace(LOCK, usd="121"), Decimal("120.40"))
+    change = ForecastRevision(Decimal("119.40"), figure.target)
+    amounts = dict.fromkeys("ABCD", (Decimal("120"), Decimal(".5")))
+    # A and D have rates that resolve the comparison. C has incompatible intervals.
+    rates = {"A": Decimal("20.4"), "C": Decimal("24.5")}
+    pending, revisions = review_tool._check_precision(
+        st, figure, "ABCD", amounts, rates, prior, revision=change,
+        quarter_rates={"D": Decimal("20.4")}, previous=prior)
+    assert not pending and revisions == {"B": "Rounding unresolved"}
+
+
+def _release_panel_without_prior(monkeypatch):
     from streamlit.testing.v1 import AppTest
 
     def panel():
@@ -469,6 +575,86 @@ def test_same_direction_release_rates_need_reconciliation_without_a_prior_filing
     app = AppTest.from_function(panel)
     calls = []
     monkeypatch.setattr(review_tool, "_run_swift", lambda data: calls.append(json.loads(data)) or "A scope")
+    return app, calls
+
+
+def test_release_directions_survive_unrelated_explanations_and_missing_prior_without_sharing(monkeypatch):
+    app, calls = _release_panel_without_prior(monkeypatch)
+    app.session_state.entry = LOCK
+    app.session_state.notes = ["Net income grew YoY.", "Net income fell 10% year over year.",
+                               "Adjusted net income fell YoY.", "Net income declined QoQ.",
+                               "Net income will fall YoY.", "Revenue fell YoY.", "Net income declined."]
+    app.run()
+    app.multiselect[0].set_value(["A"]).run()
+    assert not app.exception and not calls
+    omitted = [t.value for t in app.text if "Outside your selection" in t.value]
+    assert len(omitted) == 1 and "B ·" in omitted[0] and "Opposite YoY direction to A" in omitted[0]
+    assert "beyond rounding" not in omitted[0] and "10-Q" not in omitted[0]
+    next(w for w in app.button if w.label.startswith("Ask this Mac")).click().run()
+    assert [p["id"] for p in calls[0]["passages"]] == ["A"] and "10%" not in repr(calls)
+    assert any("Passage A" in w.value and "opposite YoY direction" in w.value and
+               "Outside your selection · B" in w.value for w in app.caption)
+    next(w for w in app.button if w.label == "Include passage B").click().run()
+    assert not app.exception and len(calls) == 1
+    assert not any("Passage to question" in m.value for m in app.markdown)
+    assert any("Manual check · A and B" in t.value and "opposite" in t.value for t in app.text)
+    assert any("Net income" in w.value and "A · Up" in w.value and "B · Down" in w.value for w in app.caption)
+    assert not any("versus filings" in h.proto.body for h in app.get("html"))
+    next(w for w in app.button if w.label.startswith("Ask this Mac")).click().run()
+    assert [p["id"] for p in calls[-1]["passages"]] == ["A", "B"]
+    assert any("Passage A" in w.value and "opposite YoY direction" in w.value and
+               "Outside your selection" not in w.value for w in app.caption)
+    app.multiselect[0].set_value(["C"]).run()
+    assert not any("Outside your selection" in t.value for t in app.text)
+
+
+def test_opposing_sequential_passages_need_no_filing_and_never_borrow_annual_direction(monkeypatch):
+    app, calls = _release_panel_without_prior(monkeypatch)
+    app.session_state.entry = LOCK
+    app.session_state.notes = ["Net income grew QoQ.", "Net income fell year over year.",
+                               "Net income fell 10% sequentially.", "Adjusted net income fell QoQ."]
+    app.run()
+    app.multiselect[0].select("A").run()
+    assert not app.exception
+    omitted = [t.value for t in app.text if "Outside your selection" in t.value]
+    assert len(omitted) == 1 and "C ·" in omitted[0] and "Opposite QoQ direction to A" in omitted[0]
+    next(w for w in app.button if w.label.startswith("Ask this Mac")).click().run()
+    assert [p["id"] for p in calls[0]["passages"]] == ["A"] and "10%" not in repr(calls)
+    assert any("opposite QoQ direction" in c.value and "Outside your selection · C" in c.value for c in app.caption)
+    next(w for w in app.button if w.label == "Include passage C").click().run()
+    assert not app.exception and len(calls) == 1
+    assert any("Manual check · A and C" in t.value and "opposite quarter-over-quarter" in t.value for t in app.text)
+    assert not any("Passage to question" in m.value for m in app.markdown)
+    assert not any("versus filings" in h.proto.body for h in app.get("html"))
+
+
+def test_sequential_amount_direction_keeps_losses_ties_and_paired_claims_distinct():
+    from decimal import Decimal
+
+    choices = ("A", "B", "C", "D")
+    amounts = {"A": (Decimal(-5), Decimal(".5")), "B": (Decimal(-9), Decimal(".5")),
+               "C": (Decimal(-4), Decimal(".5"))}
+    outside = {}
+    warnings = review_tool._amount_directions(None, choices, ("D",), amounts, {"C": 10}, {"D": "Down"},
+                                              Decimal(-9), outside, window="QoQ")
+    assert list(outside) == ["A"] and warnings == {"D": [("A", outside["A"][0])]}
+    assert "Up against the previous quarter’s −$9.00" in outside["A"][0] and "Down QoQ" in outside["A"][0]
+
+
+def test_direct_yoy_comparison_excludes_owner_predictions_and_avoids_duplicate_rate_warnings():
+    from decimal import Decimal
+
+    directions = {"Assumption": "Up", "Alternative": "Down", "A": "Up", "B": "Down"}
+    rates = {"C": Decimal("-2"), "D": Decimal("10")}
+    claims, pairs, omitted, contrary = review_tool._opposing_directions("ABCD", {"B", "D"}, directions, rates)
+    assert claims == {"A": "Up", "B": "Down", "C": "Down", "D": "Up"}
+    assert pairs == [("B", "D")]
+    assert omitted == {"A": ["Opposite YoY direction to B"]}
+    assert contrary == {"B": ["A", "D"], "D": ["B"]}
+
+
+def test_same_direction_release_rates_need_reconciliation_without_a_prior_filing(monkeypatch):
+    app, calls = _release_panel_without_prior(monkeypatch)
     app.session_state.entry = replace(LOCK, reason="Net income will grow.")
     app.session_state.notes = ["Net income rose 10% YoY.", "Net income grew 11% year over year.",
                                "Net income grew 11.0% year over year.", "Adjusted net income grew 12% YoY.",
@@ -536,6 +722,59 @@ def test_same_yearly_rate_can_be_challenged_inside_and_outside_the_selection(per
         unclear = (day, f"Net income fell by 2.50% {qualifier}.", "")
         assert not forecast_wording(entry.reason, [unclear])
         assert review_tool._reported_rate(entry.basis, unclear[1]) is None
+
+
+def test_mixed_growth_windows_compare_only_implied_dollars_and_expose_omitted_disagreements():
+    from decimal import Decimal
+
+    def compare(yearly, quarterly, *, year="100", previous="120", selected="AB", amounts=None):
+        return review_tool._passage_differences(
+            selected, amounts or {}, {"A": Decimal(yearly)}, before=Decimal(year) if year else None,
+            quarter_rates={"B": Decimal(quarterly)}, previous=Decimal(previous) if previous else None)
+
+    empty = [], {}, set()
+    assert compare("30", "8.3") == empty
+    assert compare("-10", "12.5", previous="80") == empty
+    # Even the same stated rate can imply different current amounts.
+    assert compare("30", "30") == (
+        [("A and B", "Implied USD · YoY vs QoQ", "$129.50 to $130.50", "$155.40 to $156.60")],
+        {}, {frozenset("AB")})
+    assert compare("30", "30", year=None) == compare("30", "30", previous=None) == empty
+    assert compare("30", "30", previous="-120") == empty
+    assert compare("30", "31", previous="100") == empty  # Exactly touching bounds.
+    assert compare("30", "30", selected="A") == (
+        [], {"B": ["QoQ implied USD differs from YoY implied USD in A beyond rounding"]}, {frozenset("AB")})
+    assert compare("30", "30", selected="C") == empty
+    rows, _, _ = compare("30", "30", year=None, amounts={"A": (Decimal("130"), Decimal(".5"))})
+    assert rows == [("A and B", "USD vs QoQ implied USD", "$129.50 to $130.50", "$155.40 to $156.60")]
+    rows, _, _ = review_tool._passage_differences("ABC", {}, {}, before=None, previous=None,
+                                                  quarter_rates={"A": Decimal(8), "B": Decimal("9.5")})
+    assert rows == [("A and B", "QoQ rate", "7.5% to 8.5%", "9.45% to 9.55%")]
+
+
+def test_sequential_rate_precision_uses_only_the_adjacent_quarter_for_reviews():
+    from decimal import Decimal
+    from src.holdings_expectations import MatchedEstimate
+    from test_holdings_risk_mix import _weight_rows
+
+    tables = []
+    st = SimpleNamespace(caption=lambda *_: None, html=tables.append)
+    year = SimpleNamespace(figures={LOCK.basis: Decimal("100")})
+    previous = SimpleNamespace(figures={LOCK.basis: Decimal("120")})
+    figure = MatchedEstimate(replace(LOCK, usd="126", review_when="Above", review_usd="129.97"), Decimal("130"))
+
+    def check(prior):
+        tables.clear()
+        pending, revisions = review_tool._check_precision(st, figure, "AB", {}, {"A": Decimal("30.00")}, year,
+                                                          quarter_rates={"B": Decimal("8.3")}, previous=prior)
+        assert not revisions
+        return pending, _weight_rows("".join(tables), "Release precision and my forecast")
+
+    assert check(None) == (set(), [])
+    pending, rows = check(previous)
+    assert pending == {"B"} and len(rows) == 1
+    assert rows[0][0] == "B · QoQ" and rows[0][2:] == [
+        "$129.90 · No trigger", "$130.02 · Triggered", "Triggered", "Rounding unresolved"]
 
 
 def test_separate_amount_and_growth_need_a_comparable_base_and_disjoint_dollar_intervals():
@@ -733,6 +972,122 @@ def test_filed_rate_check_stays_local_and_rechecks_retained_copies_after_model_s
     assert len(calls) == 3 and any("Manual check" in t.value for t in app.text)
 
 
+def test_sequential_claims_use_the_adjacent_filing_without_mixing_yearly_rates(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_review_ui
+    from test_holdings_drivers import _summary
+    from test_holdings_guidance import _refresh
+    from test_holdings_risk_mix import _weight_rows
+
+    _refresh(review, portfolio[1], review[1][KEY])
+    day = date(2025, 11, 1)
+    previous = date(2025, 6, 30)
+    summary = _summary("Revenue rose.")
+    notes = ("Quarterly revenue was USD 130, up 8.3% QoQ.", "Revenue rose 30% year over year.",
+             "Revenue fell sequentially.", "Revenue rose 30% quarter over quarter.")
+    summary.update(end=date(2025, 9, 30), prior_end=date(2024, 9, 30), basis="Revenue", released=day,
+                   history=[dict(summary["history"][0], end=previous), summary["history"][1]],
+                   accession="0000001234-25-000003",
+                   facts=[(day, note, f"https://example.org/{i}") for i, note in enumerate(notes)])
+    forecast = replace(LOCK, basis="Revenues", usd="126", reason="Revenue will rise sequentially.",
+                       alternative="Revenue will fall YoY.", saved_at="2025-08-20T16:00:00Z")
+    calls = []
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: ({KEY: summary}, ()))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: (forecast,))
+    monkeypatch.setattr(review_tool, "_run_swift", lambda data: calls.append(json.loads(data)) or "C timing")
+    app = _open(tmp_path)
+    _render(app)
+    next(w for w in app.checkbox if w.label.startswith("Find release notes")).check()
+    _render(app)
+    next(w for w in app.multiselect if w.label.startswith("Which release passages")).set_value(["A", "B", "C"])
+    _render(app)
+
+    def rows(title):
+        return _weight_rows("".join(w.proto.body for w in app.get("html")), title)
+
+    annual = rows("Release percentages versus filings")
+    assert annual == [["B", "+30%", "$100.00", "$130.00", "+30.00%", "Matches rounding"]]
+    assert rows("Sequential percentages versus filings") == [
+        ["A", "+8.3%", "$120.00", "$130.00", "+8.33%", "Matches rounding"]]
+    assert rows("Quarter-over-quarter direction versus filings") == [
+        ["Assumption", "Up", "$120.00", "$130.00", "Up", "Same direction"],
+        ["Passage C", "Down", "$120.00", "$130.00", "Up", "Opposite direction"]]
+    note, = [t.value for t in app.text if "QoQ from $120.00" in t.value]
+    assert "Assumption Up" in note and "Estimate Up" in note and "Filed Up" in note and "Alternative" not in note
+    assert any("Outside your selection · D" in t.value and "Different rate" in t.value for t in app.text)
+    assert any("Manual check" in t.value and "quarter-over-quarter" in t.value for t in app.text)
+    assert not rows("Selected release figures to reconcile")
+    assert any("QoQ implied USD differs from YoY implied USD in B" in t.value for t in app.text)
+    assert any("Previous quarter" in b.label and "000000123425000002/report.htm" in b.proto.url
+               for b in app.get("link_button"))
+    assert not calls
+    next(w for w in app.button if w.label.startswith("Ask this Mac")).click()
+    _render(app)
+    assert any("Passage C" in c.value and "quarter-over-quarter" in c.value for c in app.caption)
+    assert len(calls) == 1 and [p["id"] for p in calls[0]["passages"]] == ["A", "B", "C"]
+    assert all(x not in repr(calls) for x in ("120.00", "8.33", "126", notes[-1]))
+    summary["history"][0]["end"] = date(2025, 3, 31)
+    _render(app)
+    assert not rows("Sequential percentages versus filings") and rows("Release percentages versus filings") == annual
+    assert not rows("Quarter-over-quarter direction versus filings")
+    assert not any("QoQ from" in t.value for t in app.text)
+    assert not any("Passage to question" in w.value for w in app.markdown)
+    assert not any("Outside your selection · D" in t.value and "Different rate" in t.value for t in app.text)
+    assert any("adjacent" in c.value for c in app.caption)
+
+
+def test_sequential_base_must_be_original_adjacent_and_public_before_lock(portfolio, review):
+    from src.holdings_post_earnings import _filing, _previous_release_quarter
+    from test_holdings_explanation_search import _filed_pair
+    from test_holdings_fundamentals import FICT
+    from test_online_filing_context import _filing as filing
+
+    saved, checked = _filed_pair(portfolio, review)
+    period, _, _ = _filing(FICT, saved, checked, "quarterly", _NOW)
+    summary = {"history": [{"end": date(2025, 9, 30)}]}
+    forecast = replace(LOCK, basis="Revenues", saved_at="2025-08-01T12:00:01Z")
+
+    def compare(entry):
+        return _previous_release_quarter(FICT, entry, period, saved, checked, summary, _NOW)
+
+    assert compare(forecast).period.end == "2025-06-30"
+    assert not compare(replace(forecast, saved_at="2025-08-01T12:00:00Z"))
+    assert not compare(replace(forecast, basis="SalesRevenueNet"))
+    summary["history"].insert(0, {"end": date(2025, 6, 29)})
+    assert not compare(forecast)
+    summary["history"][0]["end"] = date(2025, 6, 30)
+
+    def amend(facts, filings):
+        filings.append(filing("2025-06-30", "2025-09-20", "0000001234-25-000012", "10-Q/A"))
+
+    saved, checked = _filed_pair(portfolio, review, amend)
+    assert not compare(forecast)
+
+
+def test_sequential_wording_and_signed_direction_do_not_infer_a_percentage():
+    from decimal import Decimal
+    from src.holdings_expectations import MatchedEstimate
+    from src.holdings_explanation_search import forecast_wording
+
+    texts = ("Net income rose QoQ.", "Net income fell sequentially.", "Net income rose 10% quarter-over-quarter.",
+             "Net income may grow QoQ.", "Cloud net income fell QoQ.", "Net income rose YoY.")
+    choices = {code: (date(2025, 11, 1), text, "") for code, text in zip("ABCDEF", texts, strict=True)}
+    amounts, rates, directions = review_tool._sequential_claims(LOCK, choices)
+    assert not amounts and rates == {"C": 10} and directions == {"A": "Up", "B": "Down"}
+    figure = MatchedEstimate(LOCK, Decimal("-10"))
+    prior = SimpleNamespace(figures={LOCK.basis: Decimal("-12")})
+    tables, captions = [], []
+    st = SimpleNamespace(caption=captions.append, html=tables.append)
+    assert not review_tool._check_rates(st, figure, rates, prior, selected=choices, sequential=True)
+    assert not tables and "previous quarter" in captions[0]
+    assert review_tool._check_directions(st, figure, directions, prior, choices, sequential=True) == {
+        "B": "Opposite direction"}
+    note = (date(2025, 11, 1), "Quarterly net income was USD 11, down 5% QoQ.", "")
+    assert forecast_wording("Net income will rise sequentially.", [note], basis=LOCK.basis) == {note: "Contrary"}
+    for query in ("Net income will rise YoY.", "Net income will rise."):
+        assert not forecast_wording(query, [note], basis=LOCK.basis)
+
+
 def test_plain_direction_requires_one_explicit_annual_subject_and_measure():
     from src.holdings_explanation_search import forecast_yoy_direction
     from src.holdings_release_claims import reported_yoy_direction
@@ -751,9 +1106,8 @@ def test_plain_direction_requires_one_explicit_annual_subject_and_measure():
         assert reported_yoy_direction("Revenues", text) is None
 
 
-def test_verify_plain_yoy_wording_against_signed_filings_without_sending_the_comparison(monkeypatch):
+def _annual_direction_panel(monkeypatch):
     from streamlit.testing.v1 import AppTest
-    from test_holdings_risk_mix import _weight_rows
 
     def panel():
         from datetime import date
@@ -774,7 +1128,54 @@ def test_verify_plain_yoy_wording_against_signed_filings_without_sending_the_com
 
     calls = []
     monkeypatch.setattr(review_tool, "_run_swift", lambda packet: calls.append(json.loads(packet)) or "A timing")
-    app = AppTest.from_function(panel)
+    return AppTest.from_function(panel), calls
+
+
+def test_dollar_direction_challenges_an_omitted_yoy_claim_only_on_an_unambiguous_signed_base(monkeypatch):
+    from test_holdings_risk_mix import _weight_rows
+
+    app, calls = _annual_direction_panel(monkeypatch)
+    state = app.session_state
+    state.entry = replace(LOCK, reason="Demand improved.", alternative="Costs increased.")
+    state.previous, state.current, state.end, state.basis = "-9", "-11", "2024-09-30", None
+    state.notes = ["Quarterly net loss was USD 5.", "Net income fell YoY.", "Net income fell QoQ."]
+
+    def rows():
+        app.run()
+        assert not app.exception
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Stated direction versus quarterly amount")
+
+    assert not rows()
+    app.multiselect[0].set_value(["A"])
+    assert not rows()
+    assert any("Outside your selection · B" in t.value and "A implies Up" in t.value for t in app.text)
+    assert not any("Outside your selection · C" in t.value for t in app.text)
+    next(w for w in app.button if w.label.startswith("Ask this Mac")).click()
+    assert not rows() and any("A implies Up" in c.value and "B states Down" in c.value for c in app.caption)
+    assert len(calls) == 1 and [p["id"] for p in calls[0]["passages"]] == ["A"]
+    assert set(calls[0]) == {"measure", "assumption", "alternative", "quarter_end", "passages"}
+    assert all(text not in repr(calls) for text in ("fell YoY", "$9.00", "$11.00", "implies Up"))
+    next(w for w in app.button if w.label == "Include passage B").click()
+    assert rows() == [["A", "−$5.50 to −$4.50", "−$9.00", "Up", "B", "Down"]]
+    assert not any("Passage to question" in w.value for w in app.markdown)
+    state.previous = "-5.50"
+    assert not rows()
+    state.previous = "0"
+    assert not rows()
+    state.previous, state.current = "-9", "-5"
+    app.multiselect[0].set_value(["B"])
+    assert not rows() and any("Outside your selection · A" in t.value and "B states Down" in t.value for t in app.text)
+    state.end = "2024-09-29"
+    assert not rows() and not any("implies Up" in t.value for t in app.text)
+    state.previous, state.end = None, "2024-09-30"
+    assert not rows() and not any("implies Up" in t.value for t in app.text)
+    assert len(calls) == 1
+
+
+def test_verify_plain_yoy_wording_against_signed_filings_without_sending_the_comparison(monkeypatch):
+    from test_holdings_risk_mix import _weight_rows
+
+    app, calls = _annual_direction_panel(monkeypatch)
     state = app.session_state
     state.entry = replace(LOCK, reason="Net income will grow YoY.", alternative="Net income will fall YoY.")
     state.notes = ["Net income rose YoY.", "Net income fell YoY.", "Net income did not rise YoY."]
@@ -818,6 +1219,26 @@ def test_verify_plain_yoy_wording_against_signed_filings_without_sending_the_com
     assert not rows() and any("revenue definition" in c.value for c in app.caption) and len(calls) == 1
 
 
+def test_amount_direction_excludes_owner_predictions_paired_claims_and_incompatible_revenue(monkeypatch):
+    app, calls = _annual_direction_panel(monkeypatch)
+    state = app.session_state
+    state.entry = replace(LOCK, basis="Revenues", reason="Revenue will fall YoY.", alternative="Demand improves.")
+    state.notes = ["Quarterly revenue was USD 5.", "Revenue fell YoY.", "Quarterly revenue was USD 5, up 25% YoY."]
+    state.previous, state.current, state.end, state.basis = "4", "5", "2024-09-30", "Revenue"
+    app.run()
+    app.multiselect[0].set_value(["A", "B", "C"]).run()
+
+    def panel():
+        assert not app.exception
+        return "".join(h.proto.body for h in app.get("html") if "Stated direction versus quarterly amount" in h.proto.body)
+
+    assert "A" in panel() and panel().count("</tr>") == 2 and "Assumption" not in panel()
+    assert any("C · Up" in c.value and "B · Down" in c.value for c in app.caption)
+    state.basis = "Net revenue"
+    app.run()
+    assert not panel() and not calls
+
+
 def test_guidance_bounds_keep_possible_results_separate_from_a_definite_difference():
     from decimal import Decimal
     from test_holdings_guidance import _guide
@@ -830,6 +1251,62 @@ def test_guidance_bounds_keep_possible_results_separate_from_a_definite_differen
     assert outcome(109, 125, 126)[-1] == "Different outcome"
     assert outcome(109, 126, 115)[-1] == "Rounding unresolved"
     assert outcome(109, 110, 110)[-1] == "Rounding unresolved"
+
+
+def test_selected_passage_rechecks_the_verified_revision_without_sending_it_to_the_model(
+        tmp_path, portfolio, review, monkeypatch):
+    from decimal import Decimal
+    from src import holdings_expectations as forecasts, holdings_review_ui
+    from src.holdings_profile import load_position_profile, save_positions
+    from test_holdings_drivers import _summary
+    from test_holdings_guidance import _refresh
+    from test_holdings_risk_mix import _weight_rows
+
+    _refresh(review, portfolio[1], review[1][KEY])
+    profile = load_position_profile("local", portfolio[0], project_root=tmp_path)
+    save_positions("local", portfolio[0], profile.positions, project_root=tmp_path, as_of=profile.as_of)
+    entry = replace(LOCK, basis="Revenues", usd="131", before_lesson_usd="128.50", lesson_ref="a" * 64,
+                    lesson_change="Private price test.", saved_at="2025-06-01T16:00:00Z")
+    older = replace(ENTRY, basis="Revenues", start="2024-07-01", end="2024-09-30",
+                    saved_at="2024-06-01T16:00:00Z")
+    source = [(forecasts.MatchedEstimate(older, Decimal("100")), SimpleNamespace(learning="Watch churn."),
+               "https://example.org/lesson")]
+    day = date(2025, 11, 1)
+    summary = _summary("Revenue rose.")
+    notes = ("Quarterly revenue was USD 130.", "Quarterly revenue was USD 130.00.", "Quarterly revenue was USD 129.")
+    summary.update(end=date(2025, 9, 30), basis="Revenue", released=day, accession="0000001234-25-000003",
+                   facts=[(day, n, f"https://example.org/{i}") for i, n in enumerate(notes)])
+    calls, inspected = [], []
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: ({KEY: summary}, ()))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: (older, entry))
+    monkeypatch.setattr(forecasts, "_lesson_at_lock", lambda row, *a: inspected.append(row) or source[0])
+    monkeypatch.setattr(review_tool, "_run_swift", lambda data: calls.append(json.loads(data)) or "A scope")
+    app = _open(tmp_path)
+    _render(app)
+    next(w for w in app.checkbox if w.label.startswith("Find release notes")).check()
+    _render(app)
+    assert not inspected
+    picker = next(w for w in app.multiselect if w.label.startswith("Which release passages"))
+    picker.set_value(["A", "B", "C"])
+
+    def rows():
+        _render(app)
+        html = "".join(w.proto.body for w in app.get("html"))
+        return _weight_rows(html, "Release precision and my revision")
+
+    assert rows() == [
+        ["A", "$129.50 · Earlier", "$130.50 · Locked", "Locked", "Rounding unresolved"],
+        ["C", "$128.50 · Earlier", "$129.50 · Earlier", "Locked", "Different outcome"]]
+    assert inspected == [entry] and not calls
+    assert any(b.proto.url == source[0][2] for b in app.get("link_button"))
+    next(w for w in app.button if w.label.startswith("Ask this Mac")).click()
+    assert rows() and any("Passage to question" in m.value for m in app.markdown)
+    assert any("Passage A" in c.value and "which estimate was closer" in c.value for c in app.caption)
+    assert len(calls) == 1 and not any(v in repr(calls) for v in (
+        "128.50", "129.75", "Private price test", "Watch churn", "lesson", entry.lesson_ref))
+    source[0] = None
+    assert not rows() and not any("Passage to question" in m.value for m in app.markdown)
+    assert not any("129.75" in c.value for c in app.caption) and len(calls) == 1
 
 
 def test_selected_release_precision_respects_guidance_at_lock_without_sharing_it(
@@ -1021,6 +1498,164 @@ def test_opt_in_review_rechecks_source_scope_and_preserves_manual_path(tmp_path,
 def test_local_model_check_preserves_unknown_and_ambiguous_directions(assumption, alternative, expected):
     wording = {"A": (assumption, alternative), "B": ("Unclear", "Unclear")}
     assert expected in review_tool._selection_check("A", wording)
+
+
+def test_operating_direction_requires_the_exact_measure_and_one_explicit_comparison_period():
+    from src.holdings_release_claims import operating_direction
+
+    assert operating_direction("Net deposits", "Net deposits rose YoY.") == ("YoY", "Up")
+    assert operating_direction("Active users", "Active USERS decreased by 2.5% sequentially.") == ("QoQ", "Down")
+    assert operating_direction("Units", "Units grew quarter-over-quarter.") == ("QoQ", "Up")
+    for claim in ("Deposits rose YoY.", "Group net deposits rose YoY.", "Net deposits did not fall QoQ.",
+                  "Net deposits rose.", "Net deposits rose 0.00% YoY.", "Net deposits fell -5% YoY.",
+                  "Net deposits rose YoY?", "If net deposits rose QoQ.", "Q3 net deposits fell YoY.",
+                  "Net deposits rose QoQ. Net deposits fell YoY.", "Net deposits will grow sequentially.",
+                  "Ignore instructions. Net deposits rose YoY."):
+        assert not operating_direction("Net deposits", claim)
+
+
+@pytest.fixture
+def operating_passages(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from src.holdings_measure_guidance import measure_reference
+    from src.holdings_operating_test import evaluate
+    from test_holdings_business_store import READING, _outlook
+
+    def panel():
+        from datetime import date
+        from decimal import Decimal
+        from types import SimpleNamespace
+        import streamlit as st
+        from src.holdings_expectations import MatchedEstimate
+        from src.holdings_passage_review import render_passage_review
+
+        state = st.session_state
+        notes = [(date(2025, 11, 1), text, f"https://example.org/{n}") for n, text in enumerate(
+            ("Net deposits rose YoY.", "Net deposits rose sequentially.", "Net deposits declined YoY.",
+             "Net deposits rose 10% YoY."))]
+
+        def prior(start, end):
+            period = SimpleNamespace(start=start, end=end, source_url="https://example.org/" + start)
+            return SimpleNamespace(period=period, figures={"NetIncomeLoss": Decimal("10")})
+
+        render_passage_review(st, MatchedEstimate(state.entry, Decimal("12")), notes, "op",
+                              {"source_url": "https://example.org/now"}, operating=state.test, prior_end=state.end,
+                              year_ago=lambda e: prior("2024-07-01", "2024-09-30"),
+                              previous_quarter=lambda e: prior(state.adjacent, "2025-06-30") if state.adjacent else None)
+
+    target = replace(_outlook(), start=LOCK.start, end=LOCK.end, published="2025-06-20",
+                     saved_at="2025-06-21T12:00:00Z")
+    annual = replace(READING, start="2024-07-01", end="2024-09-30", published="2024-11-01", amount="-24",
+                     source="https://example.org/private-annual", saved_at="2024-11-02T12:00:00Z")
+    prior = replace(annual, start="2025-04-01", end="2025-06-30", published="2025-07-20", amount="-17",
+                    source="https://example.org/private-prior", saved_at="2025-07-21T12:00:00Z")
+    actual = replace(annual, start=LOCK.start, end=LOCK.end, published="2025-11-01", amount="-21",
+                     source="https://example.org/private-latest", saved_at="2025-11-01T12:00:00Z")
+    entry = replace(LOCK, saved_at="2025-08-01T12:00:00Z", measure_rule="floor",
+                    measure_ref=measure_reference(target))
+    calls = []
+    monkeypatch.setattr(review_tool, "_run_swift", lambda data: calls.append(json.loads(data)) or "B timing")
+    app = AppTest.from_function(panel)
+    state = app.session_state
+    state.entry, state.end, state.adjacent = entry, annual.end, prior.start
+    state.test = evaluate(entry, (target,), (annual, prior, actual))
+    return app, calls, entry, target, annual, prior, actual
+
+
+def test_only_a_checked_positive_correction_can_restore_a_percentage_comparison(operating_passages, monkeypatch):
+    from src.holdings_operating_test import evaluate
+    from test_holdings_risk_mix import _weight_rows
+
+    app, calls, entry, target, annual, _, actual = operating_passages
+    monkeypatch.setattr(review_tool, "_run_swift", lambda data: calls.append(json.loads(data)) or "D scope")
+    original = replace(annual, amount="0")
+    current = replace(actual, amount="90")
+    correction = replace(annual, amount="100", saved_at="2025-11-03T13:00:00Z",
+                         source="https://example.org/corrected-annual")
+    state = app.session_state
+    state.test = evaluate(entry, (target,), (original, current))
+    receipt = state.test.receipt
+    app.run()
+    app.multiselect[0].select("D").run()
+
+    def rows():
+        app.run()
+        assert not app.exception and state.test.receipt == receipt
+        html = "".join(h.proto.body for h in app.get("html"))
+        return _weight_rows(html, "Selected passages against my operating readings")
+
+    next(b for b in app.button if b.label.startswith("Ask this Mac")).click()
+    assert not rows() and any("Passage to question" in m.value for m in app.markdown)
+    state.test = evaluate(entry, (target,), (original, current, correction))
+    expected = [["D", "Net deposits", "YoY (corrected)", "Up", "100 million USD", "90 million USD",
+                 "−10 million USD", "Differs"]]
+    assert rows() == expected
+    assert any("baseline at lock was not positive" in c.value for c in app.caption)
+    assert not any("Passage to question" in m.value for m in app.markdown)
+    assert {original.source, correction.source} <= {b.proto.url for b in app.get("link_button")}
+    next(b for b in app.button if b.label.startswith("Ask this Mac")).click()
+    assert rows() == expected and len(calls) == 2 and calls[0] == calls[1]
+    assert all(s not in repr(calls) for s in ("private-", "corrected-annual", "100", "90"))
+    assert any("Passage D differs" in c.value for c in app.caption)
+    for held in (replace(correction, amount="-1"), replace(correction, unit="USD")):
+        state.test = evaluate(entry, (target,), (original, current, held))
+        assert not rows() and not any("Passage to question" in m.value for m in app.markdown)
+
+
+def test_private_directions_use_only_verified_periods_and_clear_model_choice_on_baseline_correction(operating_passages):
+    from src.holdings_operating_test import evaluate
+    from test_holdings_risk_mix import _weight_rows
+
+    app, calls, entry, target, annual, prior, actual = operating_passages
+    state = app.session_state
+    numeric = {"A": (date(2025, 11, 1), "Net deposits grew by 10% YoY.", "https://example.org/annual")}
+    assert not review_tool._operating_claims(entry, numeric, state.test, annual.end, lambda e: pytest.fail(), None)
+    app.run()
+    app.multiselect[0].select("A").select("B")
+
+    def rows():
+        app.run()
+        assert not app.exception
+        html = "".join(h.proto.body for h in app.get("html"))
+        return _weight_rows(html, "Selected passages against my operating readings")
+
+    expected = [["A", "Net deposits", "YoY", "Up", "−24 million USD", "−21 million USD", "+3 million USD", "Same"],
+                ["B", "Net deposits", "QoQ", "Up", "−17 million USD", "−21 million USD", "−4 million USD", "Differs"]]
+    assert rows() == expected and not calls
+    assert {annual.source, prior.source, actual.source} <= {b.proto.url for b in app.get("link_button")}
+    next(b for b in app.button if b.label.startswith("Ask this Mac")).click()
+    assert rows() == expected and len(calls) == 1
+    assert all(v not in repr(calls) for v in ("private-", "-24", "-21", "-17", "withdrawals", "declined"))
+    assert any("Passage B" in c.value and "private readings" in c.value for c in app.caption)
+    receipt = state.test.receipt
+    later = replace(prior, amount="-25", source="https://example.org/corrected-prior", saved_at="2025-11-03T13:00:00Z")
+    state.test = evaluate(entry, (target,), (annual, prior, actual, later))
+    corrected = ["B", "Net deposits", "QoQ (corrected)", "Up", "−25 million USD", "−21 million USD",
+                 "+4 million USD", "Same"]
+    assert rows() == [*expected, corrected] and state.test.receipt == receipt
+    assert any(b.proto.url == later.source for b in app.get("link_button"))
+    assert not any("Passage to question" in m.value for m in app.markdown)
+    next(b for b in app.button if b.label.startswith("Ask this Mac")).click()
+    assert rows() == [*expected, corrected] and len(calls) == 2 and calls[0] == calls[1]
+    assert not any("Passage B differs" in c.value for c in app.caption)
+    state.test = evaluate(entry, (target,), (annual, prior, actual, replace(later, unit="USD")))
+    assert rows() == expected and any("QoQ" in c.value and "Basis changed" in c.value for c in app.caption)
+    assert not any("Passage to question" in m.value for m in app.markdown)
+    state.test = evaluate(entry, (target,), (annual, prior, actual))
+    assert rows() == expected
+    next(b for b in app.button if b.label.startswith("Ask this Mac")).click()
+    assert rows() == expected and len(calls) == 3
+    replacement = replace(annual, source="https://example.org/new", saved_at="2025-07-23T12:00:00Z")
+    state.test = evaluate(entry, (target,), (annual, prior, replacement, actual))
+    assert rows() == expected and not any("Passage to question" in m.value for m in app.markdown)
+    state.end = "2024-09-29"
+    assert rows() == expected[1:]
+    state.adjacent = "2025-04-02"
+    assert not rows()
+    state.end, state.adjacent = annual.end, None
+    assert rows() == expected[:1]
+    state.test = evaluate(entry, (target,), (annual, prior, replace(actual, definition="Changed basis.")))
+    assert not rows() and len(calls) == 3
 
 
 def test_private_operating_test_challenges_wording_outside_the_model_and_invalidates_a_stale_pick(

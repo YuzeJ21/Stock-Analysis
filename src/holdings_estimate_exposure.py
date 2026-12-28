@@ -118,7 +118,9 @@ def _guidance_at_lock(st, comparisons, root, now):
 
 def _later_guidance(st, revenue):
     """Measure revisions against reported revenue. Never rescore a personal estimate against later guidance."""
-    from src.holdings_guidance import _distance, _interruption_sources, _midpoint_error, _same_bounds, coverage_change
+    from src.holdings_guidance import (
+        _distance, _interruption_sources, _midpoint_error, _same_bounds, coverage_change, returned_range,
+    )
 
     rows, sources, held, wider = [], [], [], []
     changes = []
@@ -140,10 +142,16 @@ def _later_guidance(st, revenue):
         if _iso_date(latest.published) <= lock_day:
             # Already shown with the timing gaps, not a demonstrable post-lock revision.
             continue
-        sources.append(latest)
         if _same_bounds(prior, latest):
             held.append(f"{ticker} · Same bounds as at lock. The latest range is excluded from revisions.")
+            if all(_iso_date(row.published) > lock_day for row in later):
+                path = returned_range((prior, *later), figure.reported)
+                if path:
+                    held.append(f"{ticker} · {path}. Each step uses the same reported revenue.")
+                    sources.extend(("Intermediate guidance", row) for row in later[:-1])
+            sources.append(("Later guidance", latest))
             continue
+        sources.append(("Later guidance", latest))
         actual = figure.reported
         change = (Decimal(latest.high) - Decimal(latest.low)) - (Decimal(prior.high) - Decimal(prior.low))
         gap, revised = _distance(prior, actual), _distance(latest, actual)
@@ -179,19 +187,44 @@ def _later_guidance(st, revenue):
             timing = " · Retrospective" if _utc_timestamp(row.saved_at).date() >= _iso_date(row.end) else ""
             st.link_button(f"{label} · {row.ticker} · Published {row.published} · Recorded {row.saved_at}{timing}",
                            row.source, key=f"hp-forecast-interruption-{row.sec_cik}-{row.published}")
-        for row in sources:
-            st.link_button(f"Later guidance · {row.ticker} · Published {row.published} · Recorded {row.saved_at}",
-                           row.source, key="hp-revised-guide-" + row.sec_cik)
+        for label, row in sources:
+            st.link_button(f"{label} · {row.ticker} · Published {row.published} · Recorded {row.saved_at}",
+                           row.source, key=f"hp-revised-guide-{row.sec_cik}-{row.published}")
 
 
-def _outside_estimates(st, revenue, matched):
+def _revisit_guidance(st, estimates, location, comparison):
+    reasons = {key: (figure, guide) for key, (figure, guide) in estimates.items()
+               if figure.entry.reason or figure.entry.alternative or figure.entry.lesson_change}
+    if not reasons:
+        return
+    scope = sha256(repr(reasons).encode()).hexdigest()[:24]
+    selected = st.selectbox(f"Revisit a forecast {location} guidance", tuple(reasons), index=None,
+                            format_func=lambda key: key[0], key=f"hp-{location}-reason-" + scope)
+    if selected:
+        figure, guide = reasons[selected]
+        entry = figure.entry
+        st.caption(f"{entry.ticker} · Quarter ending {entry.end} · Locked {entry.saved_at}")
+        details = (("Original assumption", entry.reason), ("Alternative", entry.alternative),
+                   ("How I applied an earlier lesson", entry.lesson_change))
+        st.text("\n".join(f"{label} · {text}" for label, text in details if text), width="stretch")
+        st.text(comparison(guide, figure.target, figure.reported), width="stretch")
+        st.caption("Which part of the reasoning still holds after checking the filing? "
+                   "A smaller error alone cannot establish why the result changed.")
+
+
+def _point_estimates(st, revenue, matched):
     """Use each issuer's own locked reference, without pooling dollar errors across companies."""
-    from src.holdings_guidance import _boundary_test, _departure_outcome, _error_comparison, _outside_boundary
+    from src.holdings_guidance import (
+        _boundary_test, _departure_outcome, _error_comparison, _inside_test, _outside_boundary, render_inside_guidance,
+    )
 
-    rows, outcomes, reasons = [], {}, {}
+    rows, outcomes, outside, inside = [], {}, {}, {}
     for key, (figure, _, guide, _) in revenue.items():
+        if not guide or guide.withdrawn:
+            continue
         bound = _outside_boundary(guide, figure.target)
         if bound is None:
+            inside[key] = figure, guide
             continue
         entry = figure.entry
         timing = "Before" if _utc_timestamp(entry.saved_at).date() < _iso_date(entry.start) else "During"
@@ -200,8 +233,12 @@ def _outside_estimates(st, revenue, matched):
         outcomes.setdefault((timing, side), []).append(difference)
         rows.append((key[0], entry.end, timing, side, view.exact_usd(figure.target), view.exact_usd(bound),
                      view.exact_usd(figure.reported), _departure_outcome(guide, figure.target, figure.reported), result))
-        if entry.reason or entry.alternative or entry.lesson_change:
-            reasons[key] = figure, guide
+        outside[key] = figure, guide
+    if inside:
+        with st.expander("Did my estimates inside guidance beat the midpoint across holdings?"):
+            cases = [(figure.entry, guide, figure.reported) for figure, guide in inside.values()]
+            render_inside_guidance(st, cases, "Inside revenue estimates across holdings", portfolio=True)
+            _revisit_guidance(st, inside, "inside", _inside_test)
     if not rows:
         return
     with st.expander("Were my estimates outside guidance closer to reported revenue?"):
@@ -216,21 +253,7 @@ def _outside_estimates(st, revenue, matched):
                        f"{sum(d < 0 for d in results)} farther · {results.count(0)} tied")
         st.caption("Each holding counts once using its own quarter and the UTC lock date. "
                    "These results alone cannot establish forecasting skill.")
-        if not reasons:
-            return
-        scope = sha256(repr(reasons).encode()).hexdigest()[:24]
-        selected = st.selectbox("Revisit a forecast outside guidance", tuple(reasons), index=None,
-                                format_func=lambda key: key[0], key="hp-outside-reason-" + scope)
-        if selected:
-            figure, guide = reasons[selected]
-            entry = figure.entry
-            st.caption(f"{entry.ticker} · Quarter ending {entry.end} · Locked {entry.saved_at}")
-            details = (("Original assumption", entry.reason), ("Alternative", entry.alternative),
-                       ("How I applied an earlier lesson", entry.lesson_change))
-            st.text("\n".join(f"{label} · {text}" for label, text in details if text), width="stretch")
-            st.text(_boundary_test(guide, figure.target, figure.reported), width="stretch")
-            st.caption("Which part of the reasoning still holds after checking the filing? "
-                       "A smaller error alone cannot establish why the result changed.")
+        _revisit_guidance(st, outside, "outside", _boundary_test)
 
 
 def _range_coverage(st, revenue, values):
@@ -303,7 +326,7 @@ def _guidance(st, revenue, estimates, values, ranges):
     if ranges:
         _range_coverage(st, revenue, values)
     else:
-        _outside_estimates(st, revenue, matched)
+        _point_estimates(st, revenue, matched)
     render_recording_gaps(st, ((figure.entry, later) for figure, _, _, later in revenue.values()))
     _later_guidance(st, revenue)
     if sources:
@@ -369,6 +392,230 @@ def _timing(st, groups, comparisons, estimates, releases, unforecasted):
 
 def filing_key(key, review):
     return key, review.end, review.accepted_at, review.source_url
+
+
+def _linked_forecast_windows(groups, comparisons):
+    """Use one checked figure per company and keep exact hits in each comparable set."""
+    for group in groups:
+        saved = _utc_timestamp(group.saved_at)
+        windows = {}
+        for link in group.links:
+            for figure, gap in comparisons.get(link.identity, ()):
+                entry = figure.entry
+                locked = _utc_timestamp(entry.saved_at)
+                if saved >= locked or (entry.ticker, entry.sec_cik) != link.identity:
+                    continue
+                timing = "Before" if locked.date() < _iso_date(entry.start) else "During"
+                window = entry.start, entry.end, figure.basis, timing
+                windows.setdefault(window, {})[link] = (figure, gap)
+        for (start, end, _, timing), peers in windows.items():
+            if len(peers) >= 2:
+                label = next(iter(peers.values()))[0].label
+                yield group, (start, end, label, timing), peers
+
+
+def _opposite_forecast_gaps(groups, comparisons):
+    """Split checked company results by figure without combining dollar amounts across issuers."""
+    for group, window, peers in _linked_forecast_windows(groups, comparisons):
+        below, above = [], []
+        for link, (_, gap) in peers.items():
+            if gap:
+                side = below if gap < 0 else above
+                side.append(f"{link.ticker} {view.exact_usd(gap, signed=True)}")
+        if below and above:
+            yield group.event, *window, ", ".join(below), ", ".join(above)
+
+
+def _shared_misses(groups, comparisons):
+    for group, window, peers in _linked_forecast_windows(groups, comparisons):
+        for side, sign in (("Below", -1), ("Above", 1)):
+            misses = {link: figure for link, (figure, gap) in peers.items() if gap * sign > 0}
+            if len(misses) >= 2:
+                yield group, window, side, peers, misses
+
+
+def _shared_lesson_repeats(st, choices, lessons, values):
+    """Check each issuer's own lesson before grouping today's same-side point misses."""
+    from src.holdings_expectations import lesson_directions
+
+    rows, affected, details = [], set(), {}
+    for index, (group, window, side, _, misses) in enumerate(choices):
+        direction = "Too high" if side == "Below" else "Too low"
+        repeats = {}
+        for link, figure in misses.items():
+            source = lessons.get(figure.entry)
+            if source and lesson_directions(source[0], figure) == (direction, direction):
+                repeats[link] = source
+        keys = {link.identity for link in repeats}
+        if len(keys) < 2:
+            continue
+        details[index] = repeats
+        affected.update(keys)
+        earlier = ", ".join(f"{link.ticker} · {source[0].entry.end}" for link, source in repeats.items())
+        saved = _utc_timestamp(group.saved_at)
+        both = [link.ticker for link, source in repeats.items() if saved < _utc_timestamp(source[0].entry.saved_at)]
+        weight = (scenario_weight(stock_exposure(values, keys)[1]),) if values else ()
+        rows.append((group.event, *window, direction, f"{len(keys)} of {len(misses)}", earlier,
+                     ", ".join(both) or "—", *weight))
+    if rows:
+        fields = ("Assumption", "Start", "Quarter end", "Figure", "Locked", "My estimates", "Repeats / misses",
+                  "Holding · Lesson quarter", "Link before both locks", *(("Stock weight",) if values else ()))
+        st.html(view._wrap(view._table("Repeated misses across linked holdings", fields, rows)))
+        weight = f" · {scenario_weight(stock_exposure(values, affected)[1])} of all stocks" if values else ""
+        st.caption(f"{len(affected)} distinct holdings repeated a prior miss{weight}. Your estimate was too high "
+                   "or too low again after a verified lesson. Earlier quarters may differ. The denominator includes "
+                   "all current misses on that side, even without a comparable lesson. “Link before both locks” "
+                   "lists holdings where you recorded the shared assumption before both estimates. "
+                   "Revisit the shared miss to check each explanation.")
+    return details
+
+
+def _review_shared_misses(st, groups, comparisons, estimates, values, ranges, lessons=None):
+    choices = list(_shared_misses(groups, comparisons))
+    if not choices:
+        return
+    rows, affected = [], set()
+    for group, window, side, peers, misses in choices:
+        rules = {True: [], False: [], None: []}
+        for link, figure in misses.items():
+            rules[figure.entry.test_result(figure.reported)].append(link.ticker)
+            affected.add(link.identity)
+        weight = (scenario_weight(stock_exposure(values, [link.identity for link in misses])[1]),) if values else ()
+        rows.append((group.event, *window, side, f"{len(misses)} of {len(peers)}",
+                     *(", ".join(names) or "—" for names in rules.values()), *weight))
+    columns = ("Assumption", "Start", "Quarter end", "Figure", "Locked", "Result", "Misses / comparable",
+               "Rule met", "Rule not met", "No rule", *(("Stock weight",) if values else ()))
+    st.html(view._wrap(view._table("Shared forecast misses", columns, rows)))
+    total = f" · {scenario_weight(stock_exposure(values, affected)[1])} of all stocks" if values else ""
+    basis = "locked ranges" if ranges else "point estimates"
+    st.caption(f"{len(affected)} distinct holdings{total}. At least two results fell on the same side of your "
+               f"{basis}. Each row compares one definition and fiscal window, with the link saved before each "
+               "lock. The denominator includes hits and opposite misses. Rule columns and weights cover only "
+               "the misses on that side. "
+               "Rows can overlap. A common cause remains unverified.")
+    repeats = _shared_lesson_repeats(st, choices, lessons, values) if lessons and not ranges else {}
+    sources = tuple(filing_key(key, estimates[key]) for key, gaps in comparisons.items() if gaps)
+    scope = sha256(repr((choices, ranges, sources, repeats)).encode()).hexdigest()[:24]
+
+    def label(i):
+        group, (_, end, measure, timing), side, _, misses = choices[i]
+        return f"{group.event} · {end} · {measure} · {timing} · {side} · {', '.join(link.ticker for link in misses)}"
+
+    index = st.selectbox("Revisit a shared forecast miss", range(len(choices)), index=None,
+                         format_func=label, key="hp-shared-miss-" + scope)
+    if index is None:
+        return
+    group, _, _, peers, _ = choices[index]
+    st.text(f"{group.event} · Did the same assumption affect these estimates? Check the other explanations.")
+    for link, (figure, gap) in peers.items():
+        entry, review = figure.entry, estimates[link.identity]
+        target = entry.range_label if ranges else f"My estimate · {view.exact_usd(figure.target)}"
+        lines = [f"{link.ticker} · {target} · Filed {view.exact_usd(figure.reported)} · "
+                 f"Gap {view.exact_usd(gap, signed=True)}", f"Role · {link.role}", f"Disproof test · {link.test}"]
+        lines.extend(f"{title} · {text}" for title, text in
+                     (("Assumption at lock", entry.reason), ("Alternative", entry.alternative)) if text)
+        lines.append(entry.test_label(figure.reported, accepted_at=review.accepted_at) or "No locked review rule")
+        st.text("\n".join(lines), width="stretch")
+        st.link_button(f"Shared miss review · {link.ticker} · 10-Q · {entry.end}", review.source_url,
+                       key=f"hp-shared-miss-{scope}-{index}-{link.sec_cik}")
+        if link in repeats.get(index, {}):
+            previous, lesson, url = repeats[index][link]
+            st.text(f"{link.ticker} · {previous.entry.end} · Estimated {view.exact_usd(previous.target)} · "
+                    f"Filed {view.exact_usd(previous.reported)}\n"
+                    f"Lesson confirmed {lesson.reviewed_at[:10]} · {lesson.learning}\n"
+                    f"Use recorded at lock {figure.locked} · {entry.lesson_change}", width="stretch")
+            st.link_button(f"Shared miss lesson · {link.ticker} · 10-Q · {previous.entry.end}", url,
+                           key=f"hp-shared-lesson-{scope}-{index}-{link.sec_cik}")
+
+
+def _shared_operating_misses(groups, comparisons, operating):
+    """Keep each company's own rule, even when the financial result landed inside its range."""
+    if not operating:
+        return
+    for group, window, peers in _linked_forecast_windows(groups, comparisons):
+        misses, passed, pending = {}, [], []
+        for link, (figure, _) in peers.items():
+            if not figure.entry.measure_ref:
+                continue
+            result = operating.get(figure.entry)
+            if not result or result.met is None:
+                pending.append(link.ticker)
+            elif result.met:
+                passed.append(link.ticker)
+            else:
+                misses[link] = figure, result
+        if len(misses) >= 2:
+            yield group, window, misses, passed, pending
+
+
+def _review_shared_operating(st, groups, comparisons, estimates, operating, values, ranges):
+    from src.holdings_measure_guidance import test_wording
+    from src.holdings_operating_test import revised_test
+
+    choices = list(_shared_operating_misses(groups, comparisons, operating))
+    if not choices:
+        return
+    rows, affected = [], set()
+    for group, window, misses, passed, pending in choices:
+        within, revised_pass = [], []
+        for link, (figure, result) in misses.items():
+            affected.add(link.identity)
+            if figure.entry.low_usd and not figure.entry.range_distance(figure.reported):
+                within.append(link.ticker)
+            revised, _ = revised_test(figure.entry, result)
+            if revised and revised.met:
+                revised_pass.append(link.ticker)
+        weight = (scenario_weight(stock_exposure(values, [link.identity for link in misses])[1]),) if values else ()
+        rows.append((group.event, *window, f"{len(misses)} of {len(misses) + len(passed)}",
+                     ", ".join(link.ticker for link in misses), ", ".join(within) or "—",
+                     ", ".join(revised_pass) or "—", ", ".join(pending) or "—", *weight))
+    title = "Operating misses under a shared assumption"
+    columns = ("Assumption", "Start", "Quarter end", "Figure", "Locked", "Missed / checked", "Missed",
+               "In range despite miss", "Would pass at revision", "Unresolved", *(("Stock weight",) if values else ()))
+    st.markdown(f"**{title}**")
+    st.html(view._wrap(view._table(title, columns, rows)))
+    total = f" · {scenario_weight(stock_exposure(values, affected)[1])} of all stocks" if values else ""
+    st.caption(f"{len(affected)} distinct holdings missed their original operating tests{total}. "
+               "Each row includes passes in the checked count and excludes unresolved or absent tests. "
+               "The revision column applies your rule to later guidance without changing your score. "
+               "Holdings count once across overlapping rows. A shared cause is unverified.")
+    sources = tuple(filing_key(key, estimates[key]) for key in comparisons if key in affected)
+    scope = sha256(repr((choices, ranges, sources)).encode()).hexdigest()[:24]
+
+    def label(i):
+        group, (_, end, measure, timing), misses, _, _ = choices[i]
+        return f"{group.event} · {end} · {measure} · {timing} · {', '.join(link.ticker for link in misses)}"
+
+    index = st.selectbox("Inspect linked operating misses", range(len(choices)), index=None,
+                         format_func=label, key="hp-linked-tests-" + scope)
+    if index is None:
+        return
+    group, _, misses, passed, _ = choices[index]
+    st.text(f"{group.event} · What else could explain each result?")
+    if passed:
+        st.caption("Met the original test · " + ", ".join(passed))
+    for link, (figure, result) in misses.items():
+        entry = figure.entry
+        prefix = f"hp-linked-tests-{scope}-{index}-{link.sec_cik}"
+        lines = [f"{link.ticker} · {result.summary}", f"Role · {link.role}", f"Disproof test · {link.test}",
+                 f"Assumption at lock · {entry.reason}", f"Filed {figure.label.lower()} · {view.exact_usd(figure.reported)}",
+                 f"My estimate · {view.exact_usd(figure.target)}"]
+        if entry.range_label:
+            lines.append(entry.range_label)
+        if entry.alternative:
+            lines.append("Alternative · " + entry.alternative)
+        revised, note = revised_test(entry, result)
+        links = [("Operating miss filing", estimates[link.identity].source_url), ("Locked target", result.target.source),
+                 ("Reading", result.comparison.reading.source)]
+        if revised:
+            state = "Met" if revised.met else "Missed"
+            lines.append(f"Hypothetical · {test_wording(revised.target, result.rule)} · {state}")
+            links.append(("Revised target", revised.target.source))
+        elif note:
+            lines.append(note)
+        st.text("\n".join(lines), width="stretch")
+        for i, (name, url) in enumerate(links):
+            st.link_button(f"{name} · {link.ticker} · {entry.end}", url, key=f"{prefix}-{i}")
 
 
 def _opposing_results(groups, quarters, filings, displayed):
@@ -684,7 +931,45 @@ def _guidance_shortfalls(st, revenue, estimates, values, ranges, rising):
                    "the annual growth requirement changed.")
 
 
-def _operating_misses(st, comparisons, estimates, operating, values, ranges, rising):
+def _missed_plan_review(st, missed, estimates, visible_plans, values):
+    """Show the less demanding of two missed exit targets on the same checked filing."""
+    from src.holdings_earnings_hurdle import _operating_requirements, eps_gap_display, operating_bound
+    from src.holdings_portfolio_valuation import _multiple
+
+    rows, keys = [], []
+    for key, readings in missed.items():
+        review = estimates[key]
+        change = visible_plans.get(filing_key(key, review))
+        if not change:
+            continue
+        _, _, current = _operating_requirements(change.updated, *change.plan.operating)
+        if len(current) != 2 or any(eps_gap_display(row[2], path=False)[0] != "Below" for row in current):
+            continue
+        _, _, original = _operating_requirements(change.original, *change.plan.operating)
+        multiple, _, _, _, sales, margin = max(current, key=lambda row: row[0])
+        prior = next(row for row in original if row[0] == multiple)
+        day = _iso_date(change.current["price_date"])
+        before = sum(_utc_timestamp(r.saved_at) < close_time(day) for r in readings)
+        timing = ("Saved before close" if before == len(readings) else
+                  "Saved at or after close" if not before else "Saved on both sides of close")
+        keys.append(key)
+        rows.append((key[0], review.end, ", ".join(dict.fromkeys(r.metric for r in readings)), timing,
+                     day, change.end, _multiple(multiple), eps_gap_display(prior[2], path=False)[0] + " → Below",
+                     operating_bound(sales, "$"), operating_bound(margin, suffix="%")))
+    if not rows:
+        return
+    weight = f" · {scenario_weight(stock_exposure(values, keys)[1])} of all stock value" if values else ""
+    st.caption(f"Missed test and plan below both EPS targets · {', '.join(k[0] for k in keys)}{weight}")
+    columns = ("Holding", "Quarter end", "Missed measure", "Latest reading", "Close", "Exit", "Higher P/E",
+               "Plan vs target · Saved → Now", "Sales needed ($M)", "Margin needed")
+    st.html(view._wrap(view._table("Missed tests and plans below both EPS targets", columns, rows)))
+    st.caption("Even at the higher P/E, what would need to change? Each column solves for one exit assumption "
+               "with the other and diluted shares fixed. A dash means sales alone cannot reach the target at a "
+               "nonpositive margin. The latest readings can include later corrections. A quarterly miss does "
+               "not establish why the plan falls short.")
+
+
+def _operating_misses(st, comparisons, estimates, operating, values, ranges, rising, visible_plans):
     """Join each private miss to its own figure and, optionally, the visible valuation for that filing."""
     from src.holdings_measure_guidance import measure_amount, test_wording
 
@@ -696,8 +981,8 @@ def _operating_misses(st, comparisons, estimates, operating, values, ranges, ris
             result = operating.get(entry)
             if result is None or result.met is not False:
                 continue
-            missed[key] = None
             target, reading = result.target, result.comparison.reading
+            missed.setdefault(key, []).append(reading)
             financial = []
             if not ranges:
                 financial.append("Below estimate" if gap < 0 else "Above estimate" if gap else "Matched estimate")
@@ -732,6 +1017,8 @@ def _operating_misses(st, comparisons, estimates, operating, values, ranges, ris
     if any(dates):
         st.caption("Timing uses when you saved this reading, including corrections. A dash means no visible "
                    "rise at both exit multiples. The comparison cannot establish what caused the change.")
+    if visible_plans:
+        _missed_plan_review(st, missed, estimates, visible_plans, values)
 
 
 def _assessment_contrasts(st, comparisons, estimates, assessments, values, ranges, rising, visible_plans):
@@ -825,7 +1112,8 @@ def render_estimate_exposure(st, companies, estimates, matched, profile, result,
     if not ranges and lesson_source and profile.confirmed and not profile.unmatched:
         linked_entries = [f.entry for gaps in comparisons.values() for f, _ in gaps if f.entry.lesson_ref]
         if linked_entries and st.checkbox("Compare my revisions after earlier lessons", key="hp-forecast-lessons"):
-            lessons = {e: lesson_source(e) for e in linked_entries if e.before_lesson_usd}
+            # A review rule can be added or removed without recording an earlier amount.
+            lessons = {e: lesson_source(e) for e in linked_entries}
     growth, before_only = None, False
     if (not business_first and profile.confirmed and valuation and (any(comparisons.values()) or declines)
             and st.checkbox("Compare results with my saved valuations", key="hp-forecast-growth",
@@ -873,6 +1161,17 @@ def render_estimate_exposure(st, companies, estimates, matched, profile, result,
                    "was above and another below. Unavailable means no verified comparison for this selection.")
         if singles:
             st.caption("Only one figure compared · " + ", ".join(singles))
+        if splits := list(_opposite_forecast_gaps(groups, comparisons)):
+            columns = ("Assumption", "Start", "Quarter end", "Figure", "Locked", "Below", "Above")
+            title = "Opposite forecast gaps under one assumption"
+            st.markdown(f"**{title}**")
+            st.html(view._wrap(view._table(title, columns, splits)))
+            reference = "nearest range boundary" if ranges else "point estimate"
+            st.caption(f"Each gap is reported minus your {reference}. The link predates both locks. "
+                       "Forecasts share the same fiscal dates, definition and timing before or during the quarter. "
+                       "Did your original company tests anticipate these different outcomes?")
+        _review_shared_misses(st, groups, comparisons, estimates, values, ranges, lessons)
+        _review_shared_operating(st, groups, comparisons, estimates, operating, values, ranges)
     if matched and values:
         kind = "current" if profile.confirmed else "estimated"
         st.caption(f"Weights use all {kind} stock value at the {result['as_of']} closes, including holdings "
@@ -905,5 +1204,5 @@ def render_estimate_exposure(st, companies, estimates, matched, profile, result,
     if groups and quarters:
         _linked_results(st, groups, comparisons, quarters, ranges, values, displayed, unforecasted, estimates)
     if operating:
-        _operating_misses(st, comparisons, estimates, operating, values, ranges, rising)
+        _operating_misses(st, comparisons, estimates, operating, values, ranges, rising, visible_plans)
     return rising

@@ -99,7 +99,7 @@ def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions
     from src.holdings_dashboard import _filing_status
     from src.holdings_watchlist_fit import WatchlistResearch, latest_statement
 
-    def load(issuer, evidence):
+    def load(issuer, evidence, follow):
         key = issuer.ticker, issuer.sec_cik
         check = checks.get(key, {})
         status = _filing_status(check, issuer, evidence, now, incomplete=key in incomplete, update=updates.get(key))
@@ -117,9 +117,18 @@ def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions
         saves = tuple(history.get(key, ()))
         statement, issue = latest_statement(issuer, saved.get(key), packets.get(key), check, status, now,
                                             history=saves)
-        return WatchlistResearch(statement, issue, saves, packets.get(key))
+        comparison = None
+        if key not in held and statement and statement[0].form == "10-Q" and follow.journal:
+            from src.holdings_post_earnings import _checked_inventory
+            from src.holdings_thesis_filings import filed_test
 
-    return {(i.ticker, i.sec_cik): (i, follow, partial(load, i, evidence))
+            checked = _checked_inventory(issuer, packets.get(key), check, status, now)
+            comparison = filed_test(issuer, follow, quarter_sources(saved, history).get(key), checked, now)
+            if comparison and comparison.sources[-1] != (statement[0].end, statement[0].source_url):
+                comparison = None
+        return WatchlistResearch(statement, issue, saves, packets.get(key), comparison)
+
+    return {(i.ticker, i.sec_cik): (i, follow, partial(load, i, evidence, follow))
             for i, evidence, follow in rows if i == evidence.issuer}
 
 
@@ -671,22 +680,22 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             hurdle_for = None
             if history is not None:
                 history = {k: v for k, v in history.items() if k not in unavailable}
-                hurdle_for = partial(render_hurdle, st, history=history,
-                                     inventories=inventories, checks=checks, coverage=coverage,
-                                     now=now, profile=profile, project_root=project_root)
                 if settings and settings[1]:
                     alert_for = partial(valuation_alert, bands=settings[1], profile=profile, checks=checks,
                                         history=history, inventories=inventories, coverage=coverage, now=now)
                 render_valuation_monitor(st, issuers, history, inventories=inventories,
                                          today=today, profile_key=profile_key, coverage=coverage,
-                                         bands=settings[1] if settings else None)
-                render_growth_review(st, issuers, profile, checks, history, inventories=inventories,
-                                     coverage=coverage, now=now, summaries=summaries, **scope)
+                                         bands=settings[1] if settings else None, checks=checks)
+                selection = render_growth_review(st, issuers, profile, checks, history, inventories=inventories,
+                                                 coverage=coverage, now=now, summaries=summaries, **scope)
+                hurdle_for = partial(render_hurdle, st, history=history, inventories=inventories,
+                                     checks=checks, coverage=coverage, now=now, profile=profile,
+                                     project_root=project_root, selection=selection)
                 render_portfolio_valuation(st, issuers, profile, checks, history, inventories=inventories,
                                            coverage=coverage, today=today, profile_key=profile_key, limits=limits)
             render_holdings_valuation(st, issuers, snapshots, today=today, profile_key=profile_key,
                                       inventories=inventories, history=history, alert_for=alert_for,
-                                      hurdle_for=hurdle_for)
+                                      hurdle_for=hurdle_for, checks=checks)
             if summaries:
                 st.html(view.disclosures(summaries, details=False))
         else:

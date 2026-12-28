@@ -9,8 +9,10 @@ from src.holdings_analytics import analyze_holdings
 from src.holdings_concentration import stock_exposure, stock_values
 from src.holdings_dashboard import FILING_MAX_AGE
 from src.holdings_earnings_hurdle import (
-    _annual_pace, _at_horizon, _current_subject, _intermediate_cases, _operating_requirements, _original, _revisit_path,
-    _operating_steps, _repeated_sales, _sales_pace_eps, eps_gap_display, eps_path_gap,
+    _annual_pace, _at_horizon, _current_subject, _filed_requirements, _intermediate_cases, _operating_requirements,
+    _original, _revisit_path, operating_bound,
+    _operating_eps_row, _operating_steps, _repeated_sales, _sales_pace_eps, _share_count_cases, _show_operating_eps,
+    _sales_count_rows, _sales_target_turn, _show_sales_counts, _show_sales_turns, eps_gap_display, eps_path_gap,
 )
 from src.holdings_hurdle_store import Hurdle, OperatingHurdle, saved_hurdles
 from src.holdings_portfolio_valuation import _multiple
@@ -18,6 +20,7 @@ from src.holdings_post_earnings import _checked_inventory
 from src.holdings_profile import positions_enabled
 from src.holdings_sales_progress import SalesProgress, sales_path
 from src.holdings_scenarios import _hold, scenario_dollars, scenario_rate, scenario_weight
+from src.sec_operating_drivers import Disclosure
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,7 @@ class GrowthChange:
     sales: SalesProgress | None = None
     sales_sources: tuple = ()
     previous: "GrowthChange | None" = None
+    share_fact: Disclosure | None = None
 
     @property
     def increases(self):
@@ -70,14 +74,16 @@ def compare_growth(issuer, plan, saves, inventory, check, status, as_of, now, *,
             return None, "No fiscal periods remain before the saved exit."
         _, _, updated = _at_horizon(subject["price"], subject["eps"], close, end, remaining,
                                     plan.rate, plan.low, plan.high)
-        progress, sources = None, ()
+        progress, sources, share_fact = None, (), None
         if (sales_review is not None and len(path) > 1
                 and _utc_timestamp(plan.saved_at).date() < _iso_date(subject["period_end"])):
-            from src.holdings_drivers import checked_annual_drivers
+            from src.holdings_drivers import checked_annual_drivers, checked_diluted_shares
 
             state, revision = sales_review
             try:
                 inspected = checked_annual_drivers(state, issuer, subject, checked, revision, now)
+                if inspected and plan.operating:
+                    share_fact = checked_diluted_shares(inspected, subject)
                 progress = sales_path(path, checked, saves=saves, now=now, inspected=inspected)
             except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
                 # An unreadable sales check must not suppress the independent EPS comparison.
@@ -85,7 +91,8 @@ def compare_growth(issuer, plan, saves, inventory, check, status, as_of, now, *,
             if progress:
                 filings = (ctx["peer_read_through"]["subject"] for ctx in path)
                 sources = tuple((r["period_end"], r["filing_ref"]) for r in filings)
-        return GrowthChange(plan, end, remaining, tuple(cases), tuple(updated), before, subject, progress, sources), ""
+        return GrowthChange(plan, end, remaining, tuple(cases), tuple(updated), before, subject, progress, sources,
+                            share_fact=share_fact), ""
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None, "Check the latest saved assumptions, filing history and closing prices."
 
@@ -106,11 +113,14 @@ def _saved_price_cases(change):
 
 def price_test(change):
     """Compare required growth with the saved plan, changing only the price between today's two cases."""
-    fixed = _saved_price_cases(change)
+    return price_test_cases(change.original, _saved_price_cases(change), change.updated)
+
+
+def price_test_cases(original, fixed, updated):
     labels = {(True, True): "At both prices", (True, False): "Only at saved price",
               (False, True): "Only at latest price", (False, False): "At neither price"}
     results = []
-    for old, held, latest in zip(change.original, fixed, change.updated, strict=True):
+    for old, held, latest in zip(original, fixed, updated, strict=True):
         flat = held[2] - old[2]
         actual = latest[2] - old[2]
         results.append((flat, actual, labels[flat > 0, actual > 0]))
@@ -184,6 +194,45 @@ def _exit_terms(cases, eps):
         return scenario_dollars(price), _multiple(required) if required <= 1_000_000 else "Above 1,000,000×"
 
 
+def _portfolio_share_counts(st, changes, values, widget_key):
+    rows, sources, shortfalls, cleared, requirements = [], [], [], [], []
+    for key, change in changes.items():
+        fact = change.share_fact
+        if not fact:
+            continue
+        result = _share_count_cases(change.plan, change.updated, fact)
+        if not result:
+            st.caption(f"{key[0]} · The diluted share count sensitivity exceeds the supported EPS range.")
+            continue
+        prefix = (key[0], fact.end, change.end)
+        rows.extend((*prefix, *case) for case in result.rows)
+        requirements.extend((*prefix, *case) for case in result.requirements)
+        if result.short:
+            shortfalls.append(key)
+        if result.clear:
+            cleared.append(key)
+        sources.append((key, change.current["filing_ref"], fact, result.planned, result.filed))
+    if not rows:
+        return
+    with st.expander("Which EPS targets depend on my diluted share assumptions?"):
+        st.caption(f"{len(sources)} of {len(changes)} comparable plans have a usable inspected count. "
+                   "Keep planned earnings fixed and hold the latest annual weighted average diluted shares "
+                   "flat through exit. Both gaps use the updated target. The annual count may postdate a "
+                   "quarter under review. The saved plan stays unchanged.")
+        fields = ("Holding", "10-K end", "Exit", "Exit P/E", "Target", "Plan EPS", "Plan gap", "EPS at filed count", "Gap")
+        st.html(view._wrap(view._table("Operating plans at inspected diluted share counts", fields, rows)
+                           + _filed_requirements(requirements, portfolio=True)))
+        for label, keys in (("New shortfall", shortfalls), ("Shortfall cleared", cleared)):
+            if keys:
+                weight = f" · {scenario_weight(stock_exposure(values, keys)[1])} of all stock value" if values else ""
+                st.caption(f"{label} at the filed share count · {', '.join(k[0] for k in keys)}{weight}")
+        st.caption("Each holding counts once if it crosses either target. Gaps under half a cent are unclassified.")
+        for (ticker, cik), url, fact, planned, filed in sources:
+            st.caption(f"{ticker} · Planned shares {planned.normalize():,f} · Filed {filed:,f}")
+            st.link_button(f"{ticker} · Diluted shares · 10-K ended {fact.end}", f"{url}#{fact.fact_id}",
+                           key=f"{widget_key}-diluted-{cik}")
+
+
 def render_operating_plan_review(st, changes, selected, values, *, widget_key):
     """Keep exit sales, margin and diluted shares fixed as the EPS hurdle changes."""
     eligible = {key: c for key, c in changes.items() if isinstance(c.plan, OperatingHurdle)}
@@ -243,14 +292,14 @@ def render_operating_plan_review(st, changes, selected, values, *, widget_key):
         fields = ("Holding", "Saved UTC", "Exit", "Sales ($M)", "Earnings margin", "Diluted shares (M)", "Plan EPS")
         st.html(view._wrap(view._table("Saved sales, margins and share counts", fields, assumptions)))
     from src.holdings_operating_sensitivity import render_operating_sensitivity
-    render_operating_sensitivity(st, {k: eligible[k] for k in shortfalls}, values, widget_key)
+    comparable = {k: eligible[k] for k in shortfalls}
+    _portfolio_share_counts(st, comparable, values, widget_key)
+    render_operating_sensitivity(st, comparable, values, widget_key)
     return shortfalls
 
 
 def render_revenue_review(st, change, record):
     """Pair a checked assessment with the operating scenario the owner already opened."""
-    from src.holdings_operating_sensitivity import operating_bound
-
     plan = change.plan
     sales, margin, shares = plan.operating
     _, _, saved = _operating_requirements(change.original, *plan.operating)
@@ -391,8 +440,9 @@ def _sales_paces(change, index):
 
 def _sales_scenario(st, sources, index, values):
     """Project from the latest EPS, then isolate the effect of using the owner's operating assumptions."""
-    rows, crossed = [], []
-    paired, opposite = [], []
+    rows, crossed, cleared, turns = [], [], [], []
+    paired, opposite, operating = [], [], []
+    counts, references = [], []
     for change in sources:
         progress = change.sales
         result = _sales_pace_eps(progress, change.before["eps"], change.current["eps"], change.remaining)
@@ -404,8 +454,19 @@ def _sales_scenario(st, sources, index, values):
         prior, old_gap = eps_gap_display(projected - saved, path=False)
         current, new_gap = eps_gap_display(projected - change.updated[index][1], path=False)
         ticker = change.plan.ticker
+        if movement := _operating_eps_row(ticker, progress, matched, change.current["eps"]):
+            operating.append(movement)
         if prior == "Above" and current == "Below":
             crossed.append(ticker)
+        elif prior == "Below" and current == "Above":
+            cleared.append(ticker)
+        try:
+            timed = _saved_price_cases(change)[index][1]
+        except ValueError:
+            st.caption(f"{ticker} · The intermediate target at the saved price exceeds the supported range.")
+        else:
+            if turn := _sales_target_turn(ticker, multiple, projected, saved, timed, change.updated[index][1]):
+                turns.append(turn)
         rows.append((ticker, _multiple(multiple), scenario_rate(progress.annual_growth_pct),
                      scenario_dollars(matched), eps_gap_display(difference, path=False)[1], change.end,
                      scenario_dollars(projected), old_gap, new_gap))
@@ -418,6 +479,9 @@ def _sales_scenario(st, sources, index, values):
             st.caption(f"{ticker} · The margin and share count scenario exceeds the supported range.")
             continue
         _, _, margin, change_pp, gap = comparison
+        if steps := _sales_count_rows(change.plan, change.share_fact, sales, projected, eps, (target,)):
+            counts.extend(steps)
+            references.append((change.plan, change.share_fact, change.current["filing_ref"]))
         position, plan_gap = eps_gap_display(gap, path=False)
         if {current, position} == {"Above", "Below"}:
             opposite.append(ticker)
@@ -435,10 +499,16 @@ def _sales_scenario(st, sources, index, values):
                    "actual EPS minus that comparison. Margins, taxes and dilution can all affect it. "
                    "Then start from the latest filed EPS and repeat the compound annual sales growth through exit. "
                    "Each gap subtracts the target from this scenario. No change in EPS per dollar of sales is assumed.")
+        _show_operating_eps(st, operating)
+        _show_sales_turns(st, turns)
         if crossed:
             weight = f" · {scenario_weight(stock_exposure(values, crossed)[1])} of all stock value" if values else ""
             st.caption(f"{', '.join(crossed)}{weight} · At this pace, scenario EPS cleared the saved target "
                        "but falls short of the updated target. What could support faster EPS growth?")
+        if cleared:
+            weight = f" · {scenario_weight(stock_exposure(values, cleared)[1])} of all stock value" if values else ""
+            st.caption(f"{', '.join(cleared)}{weight} · The same scenario EPS fell short of the saved target "
+                       "and now clears the updated target. The requirement fell while the scenario stayed fixed.")
         if paired:
             columns = ("Holding", "Exit P/E", "Exit sales ($M)", "Updated target", "Recent ratio EPS", "Ratio gap",
                        "My inputs EPS", "My inputs gap", "Margin needed", "Needed − mine")
@@ -446,6 +516,7 @@ def _sales_scenario(st, sources, index, values):
             st.caption("Both cases use the same exit sales. The first keeps the latest diluted EPS per dollar of "
                        "sales. The second applies your saved earnings margin and diluted share count. Each gap "
                        "subtracts the updated EPS target. Margin needed keeps your share count fixed.")
+            _show_sales_counts(st, counts, references, scope="portfolio")
             if opposite:
                 weight = f" · {scenario_weight(stock_exposure(values, opposite)[1])} of all stock value" if values else ""
                 st.caption(f"{', '.join(opposite)}{weight} · The cases fall on opposite sides of the updated target. "
@@ -874,10 +945,14 @@ def render_growth_review(st, issuers, profile, checks, history, *, inventories, 
         else:
             _weights(st, result, selected, displayed, paths)
         if displayed:
+            from src.holdings_valuation_memory import render_portfolio_challenges
             from src.monitor_brief import research_values
+            selection = render_portfolio_challenges(st, project_root, profile, issuers, displayed, stock_amounts,
+                                                    now, history, inventories, checks, coverage)
             values = research_values(result)
             render_operating_plan_review(st, displayed, selected, {} if None in values.values() else values,
                                          widget_key="hp-growth-operating")
             _growth_table(st, displayed, stock_amounts)
             _revision_review(st, displayed, previous, issuers, history, inventories, checks, coverage, profile.as_of,
                              now, selected=selected, values=stock_amounts)
+            return selection

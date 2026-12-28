@@ -4,16 +4,21 @@ from datetime import date, timedelta
 from decimal import Decimal, localcontext
 from hashlib import sha256
 
+from src.company_sec_online_preview import REVENUE_LABELS
 from src.holding_disclosures import original_period_filing
 from src.holdings_expectations import _direct_quarter, comparable_year_ago
 from src.holdings_explanation_search import _prediction, _RISING, active_condition
 from src.holdings_fundamentals import _amount, latest_snapshot
 from src.holdings_intelligence import _recorded
 from src.holdings_release_claims import (
-    QUARTER_OVER_QUARTER, YEAR_OVER_YEAR, _reported_amount, _reported_rate, amount_check, paired_amount_rate, rate_check,
+    QUARTER_OVER_QUARTER, YEAR_OVER_YEAR, _reported_amount, _reported_rate, amount_check, margin_change,
+    paired_amount_rate, rate_check,
 )
 from src.holdings_review import exact_usd
 from src.reported_earnings import _adjacent_quarters
+
+_SALES = frozenset({"Revenues", "SalesRevenueNet", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                    "RevenueFromContractWithCustomerIncludingAssessedTax"})
 
 
 @dataclass(frozen=True)
@@ -25,17 +30,27 @@ class FiledTest:
     sources: tuple
     receipt: str
     window: str = YEAR_OVER_YEAR
+    revenue_basis: str = "Revenues"
 
     @property
     def period(self):
         return "YoY" if self.window == YEAR_OVER_YEAR else "QoQ"
 
     @property
+    def direction(self):
+        if self.before == self.after:
+            return "No change"
+        return "Same direction" if (self.after > self.before) == self.expected_up else "Opposite direction"
+
+    @property
     def result(self):
-        return _movement(self.subject, self.expected_up, self.before, self.after, self.period)
+        movement = _movement(self.subject, self.direction, self.before, self.after, self.period)
+        if self.subject != "net income" and self.revenue_basis in REVENUE_LABELS:
+            return f"{movement} · {REVENUE_LABELS[self.revenue_basis]}"
+        return movement
 
     def aligned(self, summary):
-        if self.subject != "net income" and summary["basis"] != "Revenue":
+        if self.subject != "net income" and (self.revenue_basis != "Revenues" or summary["basis"] != "Revenue"):
             return False
         if str(summary["end"]) != self.sources[1][0]:
             return False
@@ -62,6 +77,22 @@ class FiledTest:
         return checks
 
     def _figures(self, text):
+        if self.subject != "net income" and self.revenue_basis != "Revenues":
+            return ""
+        if self.subject == "operating margin":
+            points = margin_change(text, self.window)
+            if points is None:
+                return ""
+            with localcontext() as ctx:
+                ctx.prec = 40
+                actual = self.after - self.before
+                check = rate_check(actual, points)
+                if check == "Matches rounding":
+                    return ""
+                label = "Different change" if check == "Different rate" else check
+                digits = max(2, 1 - points.as_tuple().exponent)
+                shown = f"{actual:+,.{digits}f}".replace("-", "−")
+                return f"{label} · Calculated {shown} pp {self.period}"
         basis = {"revenue": "Revenues", "net income": "NetIncomeLoss"}.get(self.subject)
         if not basis:
             return ""
@@ -99,11 +130,11 @@ class ThesisTarget:
         return "Later note matches my thesis test"
 
 
-def _value(report, subject):
+def _value(report, subject, basis):
     if subject == "net income":
         return report.figures.get("NetIncomeLoss")
-    revenue = report.figures.get("Revenues")
-    if subject == "revenue":
+    revenue = report.figures.get(basis)
+    if subject in ("revenue", "net sales"):
         return revenue
     income = report.period.facts.get("operating_income")
     if revenue and revenue > 0 and income and income.definition == ("us-gaap", "OperatingIncomeLoss"):
@@ -111,7 +142,7 @@ def _value(report, subject):
     return None
 
 
-def _movement(subject, expected_up, before, after, period):
+def _movement(subject, direction, before, after, period):
     with localcontext() as ctx:
         ctx.prec = 60
         delta = after - before
@@ -121,9 +152,6 @@ def _movement(subject, expected_up, before, after, period):
         else:
             amounts = f"USD {_amount(before)} → {_amount(after)} ({sign}{_amount(abs(delta))})"
         verb_past = "rose" if delta > 0 else "fell" if delta < 0 else "was unchanged"
-        direction = "No change"
-        if delta:
-            direction = "Same direction" if (delta > 0) == expected_up else "Opposite direction"
         return f"{subject.capitalize()} {verb_past} {period} · {amounts} · {direction}"
 
 
@@ -134,7 +162,7 @@ def filed_test(issuer, follow, snapshot, checked, now):
     condition = active_condition(issuer, follow, now)
     prediction = _prediction(condition.summary, thesis_test=True) if condition else None
     if (not prediction or prediction[2] not in (YEAR_OVER_YEAR, QUARTER_OVER_QUARTER)
-            or prediction[0] not in ("revenue", "operating margin", "net income")):
+            or prediction[0] not in ("revenue", "net sales", "operating margin", "net income")):
         return None
     current, _ = _direct_quarter(issuer, snapshot, checked, now)
     if not current:
@@ -159,16 +187,22 @@ def filed_test(issuer, follow, snapshot, checked, now):
     original = original_period_filing(checked, prior.period.end)
     if not original or original["accession"] != prior.period.accession:
         return None
+    basis = ""
+    if subject != "net income":
+        concepts = _SALES.intersection(current.figures, prior.figures)
+        if len(concepts) != 1 or (subject == "net sales" and "SalesRevenueNet" not in concepts):
+            return None
+        basis = next(iter(concepts))
     with localcontext() as ctx:
         ctx.prec = 60
-        before, after = (_value(report, subject) for report in (prior, current))
+        before, after = (_value(report, subject, basis) for report in (prior, current))
     if before is None or after is None:
         return None
     scope = (issuer.ticker, issuer.sec_cik, follow.journal.current_thesis, condition, review,
              checked["packet_digest"], latest_snapshot(snapshot)["snapshot_sha256"])
     receipt = sha256(repr(scope).encode()).hexdigest()
     sources = tuple((r.period.end, r.period.source_url) for r in (prior, current))
-    return FiledTest(subject, verb in _RISING, before, after, sources, receipt, window)
+    return FiledTest(subject, verb in _RISING, before, after, sources, receipt, window, basis)
 
 
 def render_filed_test(st, issuer, comparison):

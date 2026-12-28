@@ -399,6 +399,42 @@ def _linked_recovery(st, dates, history, groups):
     return ""
 
 
+def _offset_losses(dates, history, memberships):
+    """Find declines in each reviewed group that gains elsewhere fully offset."""
+    numbers = sorted(set().union(*memberships.values()))
+    groups = [(f"#{n}", {k[0] for k, links in memberships.items() if n in links}) for n in numbers]
+    union = {k[0] for k in memberships}
+    if all(names != union for _, names in groups):
+        groups.append(("Any selected", union))
+    rows = []
+    with localcontext() as ctx:
+        ctx.prec = 128
+        sessions = []
+        counts = [0, 0]
+        for i, (before, after) in enumerate(pairwise(history)):
+            opening = sum(before.values())
+            move = sum(after.values()) - opening
+            if move >= 0:
+                counts[i // 10] += 1
+                sessions.append((i, opening, move, {k: after[k] - v for k, v in before.items()}))
+        for label, names in groups:
+            hits = [0, 0]
+            worst = None
+            for i, opening, move, changes in sessions:
+                linked = sum(changes[name] for name in names)
+                if linked < 0:
+                    hits[i // 10] += 1
+                    rate = 100 * linked / opening
+                    if worst is None or rate < worst[0]:
+                        worst = rate, dates[i + 1], 100 * (move - linked) / opening, 100 * move / opening
+            if worst:
+                rate, day, rest, total = worst
+                frequency = [f"{n} of {m}" if m else "—" for n, m in zip(hits, counts, strict=True)]
+                rows.append((f"{label} · {', '.join(sorted(names))}", *frequency, day, scenario_rate(rate, " pp"),
+                             scenario_rate(rest, " pp"), scenario_rate(total)))
+    return rows
+
+
 def render_overlap_losses(st, profile, memberships, checks, now, as_of):
     """Partition current positions before taking daily changes so no stock appears twice."""
     groups = {}
@@ -417,6 +453,14 @@ def render_overlap_losses(st, profile, memberships, checks, now, as_of):
         if not dates:
             st.caption("This comparison needs 21 consecutive matching closes for every holding, including unlinked stocks.")
             return
+        if offsets := _offset_losses(dates, history, memberships):
+            st.markdown("**Which linked holdings lost ground while my stocks held up?**")
+            fields = ("Assumption", "Earlier 10", "Latest 10", "Worst date", "Linked", "Other stocks", "Portfolio")
+            st.html(view._wrap(view._table("Linked losses on flat or rising portfolio days", fields, offsets)))
+            st.caption(f"Count group declines on flat or rising stock portfolio days, splitting the 20 sessions "
+                       f"at the {dates[10]} close. A dash means no qualifying days. Only groups with a loss appear. "
+                       "The first largest drag uses the previous close’s full stock value and today’s shares and "
+                       "links. Each stock counts once per row. Rows can overlap and cannot establish a cause.")
         message = _linked_recovery(st, dates, history, partitions)
         if not overlap:
             if message:

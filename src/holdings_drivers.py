@@ -496,6 +496,30 @@ def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key
         from src.holdings_kpi_review import recheck_thresholds
         return recheck_thresholds(project_root, issuers, snapshots or {}, inventories, checks or {}, coverage or {}, now)
 
+    def linked_forecasts(linked):
+        """Reuse the checked forecast path for the statements displayed in this render."""
+        from src.holdings_intelligence import overview_expectations
+        from src.holdings_post_earnings import _checked_tests, _estimate_comparisons
+
+        companies = {(i.ticker, i.sec_cik): i for i in issuers}
+        available = {}
+        for key, research in linked.items():
+            if (key not in companies or not research.statement or not (snapshots or {}).get(key)
+                    or (coverage or {}).get(key) != "Checked" or key not in inventories):
+                continue
+            period, accepted = research.statement
+            anchor = inventories[key]["latest"].get("quarterly")
+            if (period.form == "10-Q" and anchor and period.accession == anchor["accession"]
+                    and accepted == _utc_timestamp(anchor["accepted_at"])):
+                available[key] = period, anchor, ()
+        if not available:
+            return {}, {}
+        entries = overview_expectations(st, project_root) or ()
+        reviews, matched = _estimate_comparisons(companies, available, entries, snapshots, inventories,
+                                                 checks, coverage, now)
+        checked = {key: reviews[key] for key in available if key in matched}
+        return checked, _checked_tests(checked.values(), profile, project_root, now)
+
     if focus is not None:
         hits = thresholds()
         if (not profile or profile.revision != revision
@@ -524,7 +548,8 @@ def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key
             held = tuple(p.identity for p in profile.positions)
             render_overlap(st, project_root, profile, checks, now,
                            lambda question: _displayed_evidence(question, held, summaries),
-                           watchlist=watchlist, limits=limits, thresholds=thresholds)
+                           watchlist=watchlist, limits=limits, thresholds=thresholds, summaries=summaries,
+                           linked_forecasts=linked_forecasts)
         if matches is not None:
             if not matches:
                 st.caption("Choose All operating notes to inspect filings for any current holding.")

@@ -14,6 +14,7 @@ from test_holdings_fundamentals import FICT, KEY, NOW, _context
 
 
 TITLE = "Revenue and margin effects on past income estimates"
+RANGES = "Income across my sales range at earlier margins"
 
 
 def _pair(entry, sales, income):
@@ -86,6 +87,41 @@ def test_revenue_can_dominate_even_at_a_loss_and_ties_are_neutral():
     assert effect("100", "20", "130", "13").larger_effect() == "Margin"
 
 
+def test_income_scenarios_use_the_exact_reported_margin_before_rounding_and_include_offsets():
+    def scenarios(sales, income, actual_sales, actual_income):
+        a, b = _pair(ENTRY, sales, income)
+        b = replace(b, low_usd="9.50", high_usd="10.50", review_when="Above", review_usd="10.50")
+        figures = review.MatchedEstimate(a, Decimal(actual_sales)), review.MatchedEstimate(b, Decimal(actual_income))
+        bridge = review.ExpectationReview(ENTRY.end, figures=figures).income_bridge()
+        return bridge.income_cases()
+
+    # Either change alone would leave the range, in opposite directions. The filing hits the point.
+    assert scenarios("100", "10", "125", "10") == (
+        "$12.50 · Above · Met", "$8.00 · Below · Not met", "$10.00 · Inside · Not met")
+    # A display tie is still a miss. An exact endpoint is inside and does not satisfy a strict rule.
+    assert scenarios("100", "10", "105.01", "12")[0] == "≈$10.50 · Above · Met"
+    assert scenarios("100", "10", "105", "12")[0] == "$10.50 · Inside · Not met"
+    assert scenarios("100", "10", "100", "-5")[-2:] == ("−$5.00 · Below · Not met",) * 2
+
+
+def test_income_scenarios_never_join_different_issuers_or_periods():
+    sales, income = _pair(ENTRY, "100", "10")
+    for change in (dict(ticker="OTHER"), dict(sec_cik="0000001111"), dict(start="2025-07-02")):
+        pair = (review.MatchedEstimate(replace(sales, **change), Decimal(125)),
+                review.MatchedEstimate(income, Decimal(10)))
+        assert review.ExpectationReview(ENTRY.end, figures=pair).income_bridge() is None
+
+
+def test_recent_income_scenarios_keep_unpaired_quarters_out_of_the_draft(tmp_path, monkeypatch):
+    sales, income = _pair(ENTRY, "140", "10")
+    income = replace(income, low_usd="8", high_usd="11")
+    app, _ = _draft(tmp_path, monkeypatch, [replace(SECOND, low_usd="-1", high_usd="1"), sales, income])
+    rows = _summary(app, "Income tests at reported sales or margin")
+    assert len(rows) == 1 and ENTRY.end in rows[0][0]
+    assert rows[0][-3:] == ["≈$9.29 · Inside · No rule", "$14.00 · Above · No rule", "$13.00 · Above · No rule"]
+    assert not app.text_input[0].value
+
+
 def test_unsaved_income_at_earlier_margins_is_rechecked_when_only_a_historical_result_changes(tmp_path, monkeypatch):
     sales = replace(FUTURE, basis="Revenues", usd="150", saved_at="2026-10-29T20:00:00+00:00")
     _seed(tmp_path, monkeypatch, [sales])
@@ -143,6 +179,33 @@ def test_prior_margins_exclude_later_filings_other_definitions_and_a_different_i
     assert not eligible(replace(sales, usd="0"), income)
 
 
+def test_income_range_overlap_uses_both_endpoints_and_tests_unflagged_misses_between_them():
+    from types import SimpleNamespace
+
+    revenue, income = _pair(FUTURE, "150", "15")
+    revenue = replace(revenue, low_usd="100", high_usd="200")
+    income = replace(income, low_usd="12", high_usd="20", review_when="Below", review_usd="11")
+
+    def case(profit, sales="100", target=income, source=revenue):
+        period = SimpleNamespace(end=ENTRY.end, sales=Decimal(sales), income=Decimal(profit))
+        return review._margin_range_cases(source, target, (period,))
+
+    # The lower endpoint triggers review, but 11 is a miss and does not trigger it.
+    assert case("10") == [(ENTRY.end, "$10.00", "$20.00", "Some", "Below")]
+    assert case("10", target=replace(income, review_usd="12"))[0][-1] == "None"
+    assert case("20")[0][-2:] == ("One endpoint", "Above")
+    assert case("20.00001")[0][-2:] == ("None", "Above")
+    assert case("0")[0][-2:] == ("None", "None")
+    assert case("-0.001")[0][1:3] == ("Loss under $0.01", "Loss under $0.01")
+    loss = replace(income, usd="-15", low_usd="-18", high_usd="-12", review_when="Above", review_usd="-11")
+    assert case("-10", target=loss) == [(ENTRY.end, "−$10.00", "−$20.00", "Some", "Both sides")]
+    assert case("-10", target=replace(loss, review_usd="-12"))[0][-1] == "Below"
+    wide = replace(income, low_usd="0", high_usd="100", review_when="", review_usd="")
+    assert case("0", target=wide) == [(ENTRY.end, "$0.00", "$0.00", "All")]
+    assert not case("10", source=replace(revenue, low_usd="0"))
+    assert not case("10", target=replace(income, low_usd="", high_usd=""))
+
+
 def test_sales_draft_at_an_exact_prior_margin_has_no_spurious_outside_range_prompt(tmp_path, monkeypatch):
     income = replace(FUTURE, usd="15", saved_at="2026-10-29T20:00:00+00:00")
     _seed(tmp_path, monkeypatch, [income])
@@ -157,3 +220,46 @@ def test_sales_draft_at_an_exact_prior_margin_has_no_spurious_outside_range_prom
     rows = _summary(app, "Income at previously reported margins")
     assert not app.exception and rows[0] == [ENTRY.end, "10.00%", "0.00 pp", "$15.00", "$0.00"]
     assert "above all" not in _text(app) and "below all" not in _text(app)
+    assert not _summary(app, RANGES)
+
+
+def test_draft_sales_range_compares_locked_income_and_rechecks_the_range_before_saving(tmp_path, monkeypatch):
+    from datetime import datetime
+    from test_holdings_expectations import _held
+
+    income = replace(FUTURE, usd="15", low_usd="12", high_usd="20", review_when="Below", review_usd="11",
+                     saved_at="2026-10-29T20:00:00+00:00")
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: datetime.fromisoformat(income.saved_at))
+    review._save(tmp_path, (KEY,), None, KEY, income.start, income.end, income.basis, income.usd,
+                 low_usd=income.low_usd, high_usd=income.high_usd, review_when=income.review_when,
+                 review_usd=income.review_usd)
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    assert review.expectations(tmp_path)[0][0] == income
+    original = _path(tmp_path).read_bytes()
+    context = _context()
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(context)})
+    app.session_state["inventories"] = {KEY: context["filing_inventory"]}
+    dates = next(w for w in app.selectbox if w.label == "Fiscal dates")
+    dates.select(dates.options[1]).run()
+    next(w for w in app.selectbox if w.label == "US GAAP figure").select("Revenues").run()
+    app.text_input[0].set_value("150")
+    next(w for w in app.text_input if w.label == "Lowest expected USD").set_value("100")
+    next(w for w in app.text_input if w.label == "Highest expected USD").set_value("200")
+
+    def preview():
+        next(b for b in app.button if b.label == "Preview before locking").click().run()
+        assert not app.exception and _path(tmp_path).read_bytes() == original
+        return _summary(app, RANGES)
+
+    assert preview() == [
+        [ENTRY.end, "$10.00", "$20.00", "Some", "Below"],
+        [SECOND.end, "$0.00", "$0.00", "None", "None"],
+        [FIRST.end, "−$12.00", "−$24.00", "None", "None"]]
+    next(w for w in app.text_input if w.label == "Lowest expected USD").set_value("120")
+    app.button[0].click().run()
+    assert not app.exception and _path(tmp_path).read_bytes() == original
+    assert "preview no longer matches" in _text(app)
+    assert preview()[0][1:] == ["$12.00", "$20.00", "All", "None"]
+    app.session_state["incomplete"] = {KEY}
+    assert not preview()

@@ -238,6 +238,16 @@ def test_grouped_revenue_separates_my_miss_from_guidance_known_at_lock(tmp_path,
                for b in app.get("link_button"))
     assert any("Below my estimate but within guidance · FICT · 8.58%" in c.value for c in app.caption)
     assert any("Below both · MOCK" in c.value for c in app.caption)
+    inside = "Inside revenue estimates across holdings"
+    assert _rows(app, inside) == [
+        ["MOCK", "2025-09-28", "During", "Below", "$150.00", "$151.50", "$147.00", "Closer by $1.50"]]
+    inside_picker = next(w for w in app.selectbox if w.label == "Revisit a forecast inside guidance")
+    assert inside_picker.options == ["MOCK"] and inside_picker.value is None
+    assert not any(entries[2].reason in t.value for t in app.text)
+    inside_picker.select(keys[1])
+    _render(app)
+    assert any(entries[2].reason in t.value for t in app.text)
+    assert any("below $150.75" in t.value and "Closer by $1.50" in t.value for t in app.text)
     comparison = "Outside revenue estimates across holdings"
     assert _rows(app, comparison) == [
         ["FICT", "2025-09-30", "Before", "Above", "$140.00", "$130.00", "$130.00", "Inside guidance",
@@ -268,13 +278,14 @@ def test_grouped_revenue_separates_my_miss_from_guidance_known_at_lock(tmp_path,
         ["MOCK", "2025-09-28", "During", "Below", "$150.00", "$155.00", "$147.00",
          "Same side · Gap underestimated by $3.00", "Closer by $5.00"]]
     assert any("Below guidance · 1 closer" in c.value and "%" not in c.value for c in app.caption)
+    assert not _rows(app, inside) and not any(entries[2].reason in t.value for t in app.text)
     assert recall().options == ["FICT", "MOCK"] and recall().value is None
     assert not any(entries[1].reason in w.value for w in app.text)
     records[0] = replace(records[0], low="120", high="130")
     records[1] = replace(records[1], low="148", high="155")
     app.checkbox(key="hp-forecast-ranges").check()
     _render(app)
-    assert not _rows(app, comparison) and not recall()
+    assert not _rows(app, comparison) and not _rows(app, inside) and not recall()
     assert _rows(app, title)[0][-2:] == ["Within range", "Within range"]
     assert any(c.value == "Below both · MOCK" for c in app.caption)
     assert not any("Below my estimate" in c.value for c in app.caption)
@@ -362,6 +373,16 @@ def test_later_guidance_separates_wider_ranges_from_better_midpoints_and_keeps_l
     assert [r[:4] for r in _rows(app, label)] == [["MOCK", "2025-09-28", "$141.00 to $147.00", "$0.00"]]
     assert any("FICT · Same bounds as at lock" in c.value for c in app.caption)
     assert any(b.proto.url == history[3].source for b in app.get("link_button"))
+    middle = record(1, "125", "130", "2025-07-03")
+    history.insert(3, middle)
+    _render(app)
+    assert any("Returned to original range · Above → Inside → Above" in c.value for c in app.caption)
+    assert _rows(app, original) == saved and [r[0] for r in _rows(app, label)] == ["MOCK"]
+    assert any(b.proto.url == middle.source and "Intermediate" in b.label for b in app.get("link_button"))
+    history[3] = replace(middle, published="2025-06-20")
+    _render(app)
+    assert not any("Returned to original range" in c.value for c in app.caption)
+    history.pop(3)
     history[3] = replace(history[3], low="100", high="130", published="2025-06-30")
     history[4] = replace(history[4], saved_at="2025-09-28T00:00:00+00:00")
     history.sort(key=lambda r: r.saved_at)
@@ -650,9 +671,20 @@ def test_operating_replay_uses_only_the_baseline_on_file_at_each_lock_and_preser
     assert any(all(v in row for v in ("Revenue", "−19 million USD", "−1 million USD", "−2 million USD"))
                for row in rows)
     assert all("180" not in str(row) for row in rows)
+    title = "Operating test after a baseline correction"
+    assert _rows(app, title) == [
+        ["Revenue", "Net deposits", "Year ago · 2024-09-30", "180 million USD",
+         "−200 million USD", "−201 million USD", "Unchanged would pass"]]
+    assert any("Net income" in c.value and "Lock timing unclear" in c.value for c in app.caption)
     for label in ("At first lock.", "At second lock."):
         assert any(label in w.value for w in app.text)
     result = operating_tests(entries[:2], tmp_path)[entries[0]]
+    from datetime import datetime
+    cutoff = datetime.fromisoformat("2025-07-12T09:59:59Z")
+    before = operating_tests(entries[:2], tmp_path, now=cutoff)[entries[1]]
+    assert not before.baseline_revisions
+    at = operating_tests(entries[:2], tmp_path, now=cutoff + timedelta(seconds=1))[entries[1]]
+    assert len(at.baseline_revisions) == 1 and at.baseline_revisions[0].current.amount == "180"
     legacy = {"rule": result.rule, "comparison": asdict(result.comparison)}
     assert result.receipt == sha256(_json(legacy)).hexdigest()
     from src import holdings_expectations
@@ -664,18 +696,20 @@ def test_operating_replay_uses_only_the_baseline_on_file_at_each_lock_and_preser
     assert not _rows(history, "Operating change since forecast lock")
     next(w for w in history.selectbox if w.label == "Saved expectations").select("FICT · 2025-09-30").run()
     assert sorted(_rows(history, "Operating change since forecast lock")) == sorted(rows)
+    assert _rows(history, title) == _rows(app, title)
     readings.append(replace(readings[-1], unit="USD", saved_at="2025-11-07T12:00:00Z"))
-    assert not replay()
+    assert not replay() and not _rows(app, title)
     readings.pop()
     checks[KEY]["filing_comparison_incomplete"] = True
-    assert not replay()
+    assert not replay() and not _rows(app, title)
 
 
 def test_failed_operating_conditions_use_the_same_forecast_and_visible_valuation_only(
         tmp_path, portfolio, results, review, monkeypatch):
     from datetime import date
-    from types import SimpleNamespace
+    from decimal import Decimal
     from src import holdings_growth_review as growth, holdings_review_ui as ui
+    from src.holdings_hurdle_store import OperatingHurdle
     from src.holdings_profile import load_position_profile, save_positions
     from test_holdings_daily import _daily
 
@@ -684,10 +718,11 @@ def test_failed_operating_conditions_use_the_same_forecast_and_visible_valuation
     readings = _link_deposits(entries, monkeypatch)
     saved, inventories = review
     profile = load_position_profile("local", tracked, project_root=tmp_path)
-    plan = SimpleNamespace(saved_at="2025-10-01T00:00:00+00:00")
+    plan = OperatingHurdle(*KEY, "a"*64, "b"*64, 3, 0., 15., 30., "2025-10-01T00:00:00+00:00",
+                           revenue_m=100., margin_pct=9., shares_m=10.)
     annual = dict(period_end="2024-12-31", filing_ref="https://example.org/annual")
-    change = growth.GrowthChange(plan, date(2028, 12, 31), 3, ((15, 1, 5), (30, 1, 3)),
-                                 ((15, 1, 6), (30, 1, 4)), dict(annual, price_date="2025-09-30"),
+    change = growth.GrowthChange(plan, date(2028, 12, 31), 3, ((15, Decimal("1.6"), 5), (30, Decimal(".8"), 3)),
+                                 ((15, Decimal(2), 6), (30, Decimal(1), 4)), dict(annual, price_date="2025-09-30"),
                                  dict(annual, price_date="2025-11-04"))
 
     def research(*args, history, **kwargs):
@@ -715,14 +750,34 @@ def test_failed_operating_conditions_use_the_same_forecast_and_visible_valuation
     app.checkbox(key="hp-forecast-growth").check()
     _render(app)
     assert "2025-11-04" in str(_rows(app, title)) and "Saved before close" in str(_rows(app, title))
+    plans = "Missed tests and plans below both EPS targets"
+    assert not _rows(app, plans)
+    app.checkbox(key="hp-forecast-operating").check()
+    _render(app)
+    overlaps = _rows(app, plans)
+    assert len(overlaps) == 1 and overlaps[0].count("FICT") == 1
+    assert all(s in overlaps[0] for s in ("2025-11-04", "2028-12-31", "30.00×", "Above → Below",
+                                          "$111.112", "10.000%", "Saved before close"))
+    assert any("Missed test and plan below both EPS targets · FICT · 8.58%" in c.value for c in app.caption)
     readings.append(replace(readings[-1], saved_at="2025-11-04T21:00:00Z"))
     _render(app)
     assert "Saved before close" not in str(_rows(app, title)) and "at or after close" in str(_rows(app, title))
+    assert "Saved at or after close" in _rows(app, plans)[0]
+    plan = replace(plan, margin_pct=9.96)
+    change = replace(change, plan=plan)
+    _render(app)
+    assert not _rows(app, plans) and _rows(app, title)  # Near a target is not a shortfall.
+    plan = replace(plan, margin_pct=0.)
+    change = replace(change, plan=plan, updated=((15, Decimal(2), 4), (30, Decimal(1), 2)))
+    _render(app)
+    assert "—" in _rows(app, plans)[0] and "Below → Below" in _rows(app, plans)[0]
+    assert "2025-11-04" not in str(_rows(app, title))
     entries[0] = replace(entries[0], low_usd="", high_usd="")
     app.checkbox(key="hp-forecast-ranges").check()
     app.checkbox(key="hp-post-business-first").check()
     _render(app)
     assert len(_rows(app, title)) == 1 and "2025-11-04" not in str(_rows(app, title))
+    assert not _rows(app, plans)
     assert not any("Missed operating test · FICT · 8.58%" in c.value for c in app.caption)
     readings.append(replace(readings[-1], amount="-20", saved_at="2025-11-06T00:00:00Z"))
     _render(app)
@@ -979,6 +1034,7 @@ def test_portfolio_lesson_revisions_count_each_figure_once_and_refresh_the_revie
     for i, initial in enumerate(("0", "", "144", "150")):
         entries[i] = replace(entries[i], before_lesson_usd=initial, lesson_ref=str(i) * 64,
                              lesson_change=f"Private revision {i}.")
+    entries[1] = replace(entries[1], review_when="Below", review_usd="131")
     missing = set()
     inspected = []
 
@@ -990,7 +1046,7 @@ def test_portfolio_lesson_revisions_count_each_figure_once_and_refresh_the_revie
             return None
         prior = replace(row, start="2024-07-16" if row.ticker == "SAMP" else "2024-07-01",
                         end="2024-09-30", saved_at="2024-06-29T08:00:00Z",
-                        lesson_change="", lesson_ref="", before_lesson_usd="")
+                        lesson_change="", lesson_ref="", before_lesson_usd="", review_when="", review_usd="")
         lesson = SimpleNamespace(learning=f"Earlier {row.ticker} test <b>.", reviewed_at="2024-11-01T10:00:00Z")
         return forecasts.MatchedEstimate(prior, Decimal("30")), lesson, f"https://example.org/{row.ticker}/earlier"
 
@@ -1003,7 +1059,11 @@ def test_portfolio_lesson_revisions_count_each_figure_once_and_refresh_the_revie
     app.checkbox(key="hp-forecast-lessons").check()
     _render(app)
     rows = _rows(app, title)
-    assert len(rows) == 3 and len(inspected) == 3
+    assert len(rows) == 3 and len(inspected) == 4
+    conditions = "Review conditions after verified lessons"
+    assert _rows(app, conditions) == [
+        ["FICT", "Revenue", "2024-09-30", "No rule", "$30.00 · Below · No rule",
+         ENTRY.end, "Below $131.00", "Added · No rule → Met", "$130.00 · Inside · Met"]]
     assert rows[0][:2] == ["FICT", "Net income"] and rows[0][-4:] == ["$0.00", "$10.00", "$13.00", "+$10.00"]
     assert rows[1][0] == "MOCK" and rows[1][-1] == "$0.00"
     assert rows[2][0] == "SAMP" and rows[2][-1] == "+$20.00"
@@ -1043,6 +1103,11 @@ def test_portfolio_lesson_revisions_count_each_figure_once_and_refresh_the_revie
 
     assert [r[0] for r in confirm()] == ["FICT", "MOCK"]
     assert revisit().value is None
+    assert _rows(app, conditions)
+    entries[1] = replace(entries[1], review_usd="130")
+    _render(app)
+    assert not _rows(app, conditions) and confirm()
+    assert _rows(app, conditions)[0][-1] == "$130.00 · Inside · Not met"
     assert not any("SAMP" in b.label for b in app.get("link_button") if "Earlier lesson" in b.label)
     missing.add("MOCK")
     _render(app)
@@ -1053,6 +1118,7 @@ def test_portfolio_lesson_revisions_count_each_figure_once_and_refresh_the_revie
     app.checkbox(key="hp-forecast-ranges").check()
     _render(app)
     assert not confirm() and not any(c.key == "hp-forecast-lessons" for c in app.checkbox)
+    assert not _rows(app, conditions)
 
 
 def test_lesson_revision_compares_one_crossed_guidance_bound_at_lock(tmp_path, results, linked_results, monkeypatch):
@@ -1118,9 +1184,537 @@ def test_lesson_revision_compares_one_crossed_guidance_bound_at_lock(tmp_path, r
     history[1] = guide(entries[2], "146", "150", 21)
     _render(app)
     assert picker().value is None and len(summary()) == 1 and "1 of 1 closer" in summary()[0]
+    assert any("Below to above guidance · 0 of 1" in c.value for c in app.caption)
+    picker().select_index(1)
+    _render(app)
+    assert any("Recalled $21.00 · Lower bound $20.00 · Upper bound $0.00 · Locked $10.00" in c.value
+               and "upper bound was closer" in c.value for c in app.caption)
     app.checkbox(key="hp-forecast-guidance").uncheck()
     _render(app)
     assert not summary() and _rows(app, "Forecast revisions across holdings")
+    assert not any("Below to above guidance" in c.value or "upper bound was closer" in c.value for c in app.caption)
+
+
+def test_linked_misses_use_comparable_figures_and_count_rule_outcomes_without_hidden_double_counts(
+        tmp_path, portfolio, results, linked_results):
+    from src.holdings_profile import load_position_profile
+
+    profile, _, groups = linked_results
+    keys, entries = results
+    tracked, checks = portfolio
+    # Two assumptions include the same two companies. MOCK's fiscal window differs.
+    extra = groups[1].links[1]
+    groups[0] = replace(groups[0], links=(*groups[0].links, extra))
+    groups[1] = replace(groups[1], links=(groups[0].links[0], extra), saved_at="2025-04-01T00:00:00Z")
+    entries[1] = replace(entries[1], reason="Private renewals case.", alternative="Prices rose.",
+                         review_when="Below", review_usd="130")
+    entries[4] = replace(entries[4], basis="Revenues", usd="135", low_usd="132", high_usd="139",
+                         review_when="Below", review_usd="131", reason="Private order case.")
+    title = "Shared forecast misses"
+    app = _open(tmp_path)
+    _show(app)
+    assert not _rows(app, title)
+    next(w for w in app.multiselect if w.label == "Focus on a shared business assumption").set_value(
+        [g.saved_at for g in groups])
+    _render(app)
+
+    def confirm():
+        assert not _rows(app, title)
+        next(c for c in app.checkbox if c.label.startswith("I reviewed the business links")).check()
+        _render(app)
+        return _rows(app, title)
+
+    fields = [ENTRY.start, ENTRY.end, "Revenue", "Before", "Below", "2 of 2", "TEST", "FICT", "—"]
+    assert confirm() == [[name, *fields, "51.42%"] for name in ("Demand", "Costs")]
+    assert any("2 distinct holdings" in c.value and "51.42%" in c.value for c in app.caption)
+    assert not any("Private order case" in t.value for t in app.text if "Disproof" in t.value)
+    next(w for w in app.selectbox if w.label == "Revisit a shared forecast miss").select_index(0)
+    _render(app)
+    assert any("Private order case." in t.value and "Check orders." in t.value for t in app.text)
+    assert any("Prices rose." in t.value and "condition not met" in t.value for t in app.text)
+    assert len([b for b in app.get("link_button") if "Shared miss" in b.label]) == 2
+    app.checkbox(key="hp-forecast-ranges").check()
+    _render(app)
+    assert not confirm()  # FICT landed exactly on the lower bound.
+    entries[1] = replace(entries[1], low_usd="130.01", review_when="", review_usd="")
+    app.checkbox(key="hp-post-business-first").check()
+    _render(app)
+    assert confirm() == [[name, *fields[:-2], "—", "FICT"] for name in ("Demand", "Costs")]
+    checks[keys[3]]["filing_comparison_incomplete"] = True
+    _render(app)
+    assert not confirm()
+    assert not any(b.label.startswith("Shared miss") for b in app.get("link_button"))
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_shared_operating_misses_count_checked_passes_and_hold_missing_readings_apart(linked_results):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from src.holdings_estimate_exposure import _gaps, _shared_operating_misses
+    from src.holdings_expectations import MatchedEstimate
+
+    _, _, groups = linked_results
+    group = replace(groups[0], links=(*groups[0].links, groups[1].links[1]))
+    entries = [replace(ENTRY, ticker=link.ticker, sec_cik=link.sec_cik, measure_ref="a" * 64,
+                       measure_rule="range", reason="Volume stayed stable.") for link in group.links]
+    results = {e: SimpleNamespace(met=False) for e in entries[:2]}
+
+    def check(selected=group):
+        comparisons = {link.identity: _gaps([MatchedEstimate(entry, Decimal("10"))], False)
+                       for link, entry in zip(selected.links, entries, strict=True)}
+        return list(_shared_operating_misses([selected], comparisons, results))
+
+    (_, _, misses, passed, pending), = check()
+    assert list(misses) == list(group.links[:2]) and not passed and pending == ["TEST"]
+    results[entries[2]] = SimpleNamespace(met=None)
+    assert check()[0][-2:] == ([], ["TEST"])
+    results[entries[2]] = SimpleNamespace(met=True)
+    assert check()[0][-2:] == (["TEST"], [])
+    entries[2] = replace(entries[2], measure_rule="", measure_ref="")
+    assert check()[0][-2:] == ([], [])
+    assert not check(replace(group, saved_at=ENTRY.saved_at))
+    entries[0] = replace(entries[0], saved_at="2025-07-02T12:00:00Z")
+    results[entries[0]] = SimpleNamespace(met=False)
+    assert not check()
+
+
+def _linked_operating_examples(results, linked_results, monkeypatch):
+    from src import holdings_operating_test
+    from src.holdings_measure_guidance import measure_reference
+    from test_holdings_business_store import READING, _outlook
+
+    _, _, groups = linked_results
+    keys, entries = results
+    pair = (groups[0].links[0], groups[1].links[1])
+    groups[0] = replace(groups[0], links=pair)
+    groups[1] = replace(groups[1], links=pair, saved_at="2025-04-01T00:00:00Z")
+    target = replace(_outlook(), start=ENTRY.start, end=ENTRY.end, published="2025-06-25",
+                     saved_at="2025-06-26T10:00:00Z", source="https://example.org/initial")
+    lower = replace(target, low="-22", published="2025-08-01", saved_at="2025-08-02T10:00:00Z",
+                    source="https://example.org/lowered", excerpt="Updated minimum of minus 22.")
+    costs = dict(ticker=keys[3][0], sec_cik=keys[3][1], metric="Churn", definition="Share of customers lost.",
+                 unit="Percent")
+    ceiling = replace(target, **costs, low="0", high="5", excerpt="Churn up to five percent.")
+    first = replace(READING, start=ENTRY.start, end=ENTRY.end, published="2025-11-03", amount="-21",
+                    saved_at="2025-11-04T10:00:00Z", excerpt="Net deposits of minus 21.")
+    second = replace(first, **costs, amount="5.01", excerpt="Churn of 5.01%.", saved_at="2025-11-04T11:00:00Z")
+    readings = [first, second]
+    monkeypatch.setattr(holdings_operating_test, "operating_evidence",
+                        lambda *a, **kw: ((target, ceiling, lower), readings))
+    entries[1] = replace(entries[1], measure_ref=measure_reference(target), measure_rule="floor",
+                         reason="Deposits hold up.")
+    entries[4] = replace(entries[4], basis="Revenues", usd="135", low_usd="132", high_usd="139",
+                         measure_ref=measure_reference(ceiling), measure_rule="ceiling", reason="Customers renew.")
+    return readings, target, lower
+
+
+def test_shared_operating_misses_expose_in_range_results_once_and_recheck_corrected_evidence(
+        tmp_path, results, linked_results, portfolio, monkeypatch):
+    from src.holdings_profile import load_position_profile
+
+    profile, _, groups = linked_results
+    keys, _ = results
+    readings, target, lower = _linked_operating_examples(results, linked_results, monkeypatch)
+    first, second = readings
+    title = "Operating misses under a shared assumption"
+    app = _open(tmp_path)
+    _show(app)
+    assert not _rows(app, title)
+    next(w for w in app.multiselect if w.label == "Focus on a shared business assumption").set_value(
+        [g.saved_at for g in groups])
+    _render(app)
+
+    def confirm():
+        assert not _rows(app, title)
+        next(c for c in app.checkbox if c.label.startswith("I reviewed the business links")).check()
+        _render(app)
+        return _rows(app, title)
+
+    fields = [ENTRY.start, ENTRY.end, "Revenue", "Before", "2 of 2", "FICT, TEST", "FICT", "FICT", "—"]
+    assert confirm() == [[name, *fields, "51.42%"] for name in ("Demand", "Costs")]
+    assert any("2 distinct holdings missed" in c.value and "51.42%" in c.value for c in app.caption)
+    next(w for w in app.selectbox if w.label == "Inspect linked operating misses").select_index(0)
+    _render(app)
+    assert any("Churn" in t.value and "at most 5%" in t.value and "5.01%" in t.value for t in app.text)
+    assert any("Deposits hold up." in t.value and "at least −22 million USD" in t.value for t in app.text)
+    assert any("My estimate · $140.00" in t.value and "My range · USD 130 to 144" in t.value for t in app.text)
+    assert {lower.source, first.source, target.source} <= {b.proto.url for b in app.get("link_button")}
+    assert len([b for b in app.get("link_button") if b.label.startswith("Operating miss filing")]) == 2
+    app.checkbox(key="hp-forecast-ranges").check()
+    app.checkbox(key="hp-post-business-first").check()
+    _render(app)
+    assert confirm() == [[name, *fields] for name in ("Demand", "Costs")]
+    readings.append(replace(second, amount="5", saved_at="2025-11-05T10:00:00Z"))
+    _render(app)
+    assert not confirm()
+    readings.pop()
+    portfolio[1][keys[3]]["filing_comparison_incomplete"] = True
+    _render(app)
+    assert not confirm()
+    assert not any(b.label.startswith("Operating miss filing") for b in app.get("link_button"))
+    assert load_position_profile("local", portfolio[0], project_root=tmp_path) == profile
+
+
+@pytest.fixture
+def candidate_tests(tmp_path, portfolio, results, linked_results, monkeypatch):
+    from src import holdings_hypothesis_ui, holdings_review_ui
+    from src.holdings_profile import save_positions
+    from test_holdings_fundamentals import _context
+    from test_holdings_post_earnings import _after_close
+    from test_holdings_review_ui import _section
+    from test_holdings_watchlist_fit import _open_shortlist, _research
+
+    tracked, checks = portfolio
+    original, summaries, groups = linked_results
+    keys, _ = results
+    readings, _, _ = _linked_operating_examples(results, linked_results, monkeypatch)
+    groups.pop()
+    monkeypatch.setattr(holdings_hypothesis_ui, "load_hypotheses", lambda *a: (tuple(groups), (1,)))
+    sheet = save_positions("local", tracked, tuple(p for p in original.positions if p.identity != keys[2]),
+                           project_root=tmp_path, as_of=original.as_of)
+
+    def quarter(facts, filings):
+        _after_close(facts, filings)
+        filings[:] = [f for f in filings if f["reportDate"] <= ENTRY.end]
+
+    stamp = checks[KEY]["filing_success_at"]
+    records = {key: _research(key, _context(quarter), stamp) for key in (keys[0], keys[2], keys[3])}
+    checks[keys[2]]["closes"] = []
+
+    def load(warn, issuers, scope, *, history=None):
+        wanted = {(c.ticker, c.sec_cik) for c in issuers}
+        return ({k: s for k, (s, _) in records.items() if k in wanted},
+                {k: i for k, (_, i) in records.items() if k in wanted}, set())
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", load)
+    app = _open(tmp_path)
+    _section(app, "Financials")
+    _open_shortlist(app)
+    next(w for w in app.selectbox if w.label == "Unheld company to compare").select(keys[2])
+    _open_shortlist(app)
+    assert len(_rows(app, "Watchlist business changes")) == 3
+    return app, readings, records, sheet
+
+
+def test_candidate_checks_linked_operating_misses_without_prices_and_excludes_stale_or_later_periods(
+        tmp_path, candidate_tests, results, portfolio, linked_results):
+    from src.holdings_profile import load_position_profile
+    from test_holdings_fundamentals import _context
+    from test_holdings_watchlist_fit import _open_shortlist, _research
+
+    app, readings, records, sheet = candidate_tests
+    keys, _ = results
+    _, summaries, groups = linked_results
+    original = tuple(groups)
+    title = "Operating tests behind the candidate comparison"
+    assert not _rows(app, title)
+    next(c for c in app.checkbox if c.label == "Check operating tests behind this assumption").check()
+    _open_shortlist(app)
+
+    def review():
+        assert not _rows(app, title)
+        next(c for c in app.checkbox if c.label.endswith("before comparing SAMP")).check()
+        _open_shortlist(app)
+        return _rows(app, title)
+
+    first = ["FICT", ENTRY.end, "Revenue", "Net deposits", "at least −20 million USD", "−21 million USD",
+             "Missed", "Within", "Met"]
+    second = ["TEST", ENTRY.end, "Revenue", "Churn", "at most 5%", "5.01%", "Missed", "Below", "—"]
+    assert review() == [first, second]
+    assert any("FICT, TEST" in c.value and "missed" in c.value and "SAMP" in c.value for c in app.caption)
+    assert any("FICT" in c.value and "inside" in c.value for c in app.caption)
+    assert {readings[0].source, "https://example.org/lowered"} <= {b.proto.url for b in app.get("link_button")}
+    readings.append(replace(readings[-1], amount="5", saved_at="2025-11-05T10:00:00Z"))
+    _open_shortlist(app)
+    assert review() == [first, [*second[:5], "5%", "Met", "Below", "—"]]
+    assert not any("FICT, TEST" in c.value and "missed" in c.value for c in app.caption)
+    portfolio[1][keys[3]]["filing_comparison_incomplete"] = True
+    _open_shortlist(app)
+    assert review() == [first]
+    assert any("1 of 2" in c.value and "linked holdings" in c.value for c in app.caption)
+    records[KEY] = _research(KEY, _context(), portfolio[1][KEY]["filing_success_at"])
+    _open_shortlist(app)
+    assert not _rows(app, title) and not any(c.label.endswith("before comparing SAMP") for c in app.checkbox)
+    assert _rows(app, "Watchlist business changes")
+    assert load_position_profile("local", portfolio[0], project_root=tmp_path) == sheet and tuple(groups) == original
+    summaries.pop(KEY)
+    _open_shortlist(app)
+    assert not app.exception and not any("behind this assumption" in c.label for c in app.checkbox)
+
+
+def test_candidate_skips_late_links_and_clears_operating_review_when_company_only(candidate_tests, results):
+    from test_holdings_watchlist_fit import _open_shortlist
+
+    app, readings, _, _ = candidate_tests
+    _, entries = results
+    entries[1] = replace(entries[1], saved_at="2025-03-01T20:00:00Z")
+    readings.append(replace(readings[-1], definition="Other customers.", saved_at="2025-11-06T10:00:00Z"))
+    next(c for c in app.checkbox if c.label == "Check operating tests behind this assumption").check()
+    _open_shortlist(app)
+    next(c for c in app.checkbox if c.label.endswith("before comparing SAMP")).check()
+    _open_shortlist(app)
+    assert not _rows(app, "Operating tests behind the candidate comparison")
+    assert any("TEST · Revenue · Basis changed" in c.value for c in app.caption)
+    assert any("0 of 2 linked holdings" in c.value for c in app.caption)
+    next(s for s in app.selectbox if s.label == "Saved assumption to test").select_index(1)
+    _open_shortlist(app)
+    assert not any("behind this assumption" in c.label or "before comparing SAMP" in c.label for c in app.checkbox)
+    assert len(_rows(app, "Watchlist business changes")) == 1
+
+
+def test_candidate_mix_keeps_the_possible_link_separate_from_missed_test_weights(candidate_tests, portfolio, results):
+    from test_holdings_review_ui import _DAYS
+    from test_holdings_watchlist_fit import _open_shortlist
+
+    app, readings, _, _ = candidate_tests
+    keys, _ = results
+    for key, price in zip(keys, (100, 100, 10, 50), strict=True):
+        closes = [(d, price) for d in _DAYS]
+        if key == keys[2]:
+            closes[-1] = _DAYS[-1], 20
+        portfolio[1][key].update(closes=closes, close=closes[-1][1])
+    title = "Operating tests at the final mix weights"
+
+    def render():
+        _open_shortlist(app)
+        return _rows(app, title)
+
+    def check(label):
+        next(w for w in app.checkbox if w.label.startswith(label)).check()
+        return render()
+
+    assert not check("Check operating tests behind this assumption")
+    assert not check("I reviewed the existing holdings")
+    assert not check("Compare on portfolio down days")
+    next(w for w in app.number_input if w.label.startswith("Hypothetical opening weight")).set_value(20.)
+    assert not render()
+    approval = "I reviewed these links and excerpts"
+    rows = check(approval)
+    # The candidate doubled. The closing weight of the proposed link is now a third, not the opening fifth.
+    assert rows == [
+        ["Miss inside financial range", "FICT", "20.00%", "13.33%", "−6.67 pp"],
+        ["Other miss", "TEST", "40.00%", "26.67%", "−13.33 pp"],
+        ["Possible new link", "SAMP", "—", "33.33%", "+33.33 pp"]]
+    assert any("60.00%" in c.value and "40.00%" in c.value and "missed" in c.value for c in app.caption)
+    assert "MOCK" not in str(rows)
+    timing = "When the current operating miss evidence arrived"
+    assert [row[-1] for row in _rows(app, timing)] == ["Before first close", "Before first close"]
+    readings.append(replace(readings[-1], source="https://example.org/correction", saved_at="2026-12-15T21:00:00Z"))
+    assert not render() and not _rows(app, timing)
+    assert check("I reviewed the existing holdings") == rows
+    assert _rows(app, timing)[1][-2:] == ["2026-12-15 21:00:00", "At or after final close"]
+    assert any("before the final close" in c.value and "20.00%" in c.value and "13.33%" in c.value
+               for c in app.caption)
+    readings.append(replace(readings[-1], amount="5", saved_at="2026-12-15T21:20:00Z"))
+    assert not render()
+    assert check("I reviewed the existing holdings") == [
+        rows[0], ["Tests met", *rows[1][1:]], rows[-1]]
+    assert len(_rows(app, timing)) == 1
+    next(w for w in app.number_input if w.label.startswith("Hypothetical opening weight")).set_value(50.)
+    assert not render()
+    assert check(approval)[-1][3] == "66.67%"
+    portfolio[1][keys[1]]["closes"] = []
+    assert not render() and _rows(app, "Operating tests behind the candidate comparison")
+
+
+def test_candidate_miss_timing_uses_both_inputs_and_excludes_ties_at_early_closes():
+    from datetime import datetime
+    from src.holdings_watchlist_scenario import _miss_timing
+
+    def date_time(stamp):
+        return datetime.fromisoformat(stamp + "+00:00")
+
+    early, late = "2026-11-03", "2026-11-27"
+    prior = date_time(early + "T20:59:59")
+    opening = date_time(early + "T21:00:00")
+    closing = date_time(late + "T18:00:00")
+    other = ("MOCK", "0000005678")
+    inputs = [(KEY, "Revenue", prior, prior), (KEY, "Net income", prior, closing),
+              (other, "Revenue", closing, prior), (other, "Net income", prior, opening)]
+    rows, by_close = _miss_timing(early, late, inputs)
+    assert [r[-1] for r in rows] == ["Before first close", "At or after final close",
+                                    "At or after final close", "During window"]
+    assert by_close == {KEY, other}
+    assert _miss_timing(early, late, inputs[:-1])[1] == {KEY}
+    assert not _miss_timing(early, late, inputs[1:3])[1]
+
+
+def test_candidate_miss_groups_count_each_issuer_once_and_keep_unchecked_names_apart():
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from src.holdings_expectations import MatchedEstimate
+    from src.holdings_watchlist_fit import _test_groups
+
+    keys = (KEY, ("MOCK", "0000005678"), ("SAMP", "0000007755"), ("TEST", "0000008755"))
+    inside = MatchedEstimate(replace(ENTRY, low_usd="8", high_usd="11"), Decimal("11"))
+    outside = MatchedEstimate(replace(ENTRY, basis="Revenues"), Decimal("12"))
+    passed, failed = SimpleNamespace(met=True), SimpleNamespace(met=False)
+    selected = [(keys[0], outside, failed), (keys[0], inside, failed), (keys[0], inside, failed),
+                (keys[1], inside, passed), (keys[1], outside, None), (keys[2], inside, passed)]
+    expected = {"Miss inside financial range": [keys[0]], "Unresolved": [keys[1]], "Tests met": [keys[2]],
+                "No qualifying test": [keys[3]]}
+    assert _test_groups(keys, selected) == expected
+    assert _test_groups(keys, selected[::-1]) == expected
+
+
+def test_linked_repeats_use_each_verified_lesson_and_date_the_link_against_both_locks(
+        tmp_path, results, linked_results, monkeypatch):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from src import holdings_expectations as forecasts
+
+    keys, entries = results
+    _, _, groups = linked_results
+    pair = groups[0].links[0], groups[1].links[1]
+    groups[0] = replace(groups[0], links=pair, saved_at="2024-05-01T00:00:00Z")
+    groups[1] = replace(groups[1], links=pair, saved_at="2024-06-29T08:00:00Z")
+    entries[1] = replace(entries[1], lesson_ref="a" * 64, lesson_change="Checked orders <again>.")
+    entries[4] = replace(entries[4], basis="Revenues", usd="135", before_lesson_usd="135.00",
+                         lesson_ref="b" * 64, lesson_change="Kept pricing.")
+    held = set()
+
+    def verify(row, *args):
+        if row.ticker in held:
+            return None
+        earlier = replace(row, start="2024-07-01", end="2024-09-30", saved_at="2024-06-29T08:00:00Z",
+                          lesson_change="", lesson_ref="", before_lesson_usd="")
+        note = SimpleNamespace(learning=f"Review {row.ticker} volumes.", reviewed_at="2024-11-01T10:00:00Z")
+        return forecasts.MatchedEstimate(earlier, Decimal("120")), note, f"https://example.org/{row.ticker}/prior"
+
+    monkeypatch.setattr(forecasts, "_lesson_at_lock", verify)
+    app = _open(tmp_path)
+    _show(app)
+    title = "Repeated misses across linked holdings"
+    next(w for w in app.multiselect if w.label == "Focus on a shared business assumption").set_value(
+        [g.saved_at for g in groups])
+    _render(app)
+
+    def confirm():
+        assert not _rows(app, title)
+        next(c for c in app.checkbox if c.label.startswith("I reviewed the business links")).check()
+        _render(app)
+        return _rows(app, title)
+
+    assert not confirm()
+    app.checkbox(key="hp-forecast-lessons").check()
+    _render(app)
+    fields = [ENTRY.start, ENTRY.end, "Revenue", "Before", "Too high", "2 of 2",
+              "FICT · 2024-09-30, TEST · 2024-09-30"]
+    assert confirm() == [["Demand", *fields, "FICT, TEST", "51.42%"], ["Costs", *fields, "—", "51.42%"]]
+    assert any("2 distinct holdings repeated" in c.value and "51.42%" in c.value for c in app.caption)
+    assert not any("Review FICT volumes." in t.value for t in app.text)
+    next(w for w in app.selectbox if w.label == "Revisit a shared forecast miss").select_index(0)
+    _render(app)
+    assert any("Checked orders <again>." in t.value and "Review FICT volumes." in t.value for t in app.text)
+    assert len([b for b in app.get("link_button") if b.label.startswith("Shared miss lesson")]) == 2
+    held.add(keys[3][0])
+    _render(app)
+    assert not confirm() and _rows(app, "Shared forecast misses")
+    assert not any("Review FICT volumes." in t.value for t in app.text)
+    assert not any(b.label.startswith("Shared miss lesson") for b in app.get("link_button"))
+
+
+def test_lesson_directions_require_comparable_locks_and_distinguish_exact_hits():
+    from decimal import Decimal
+    from src.holdings_expectations import MatchedEstimate, lesson_directions
+
+    current = MatchedEstimate(ENTRY, Decimal("13"))
+    old = replace(ENTRY, start="2025-01-01", end="2025-03-31", saved_at="2024-11-30T12:00:00Z")
+
+    def compare(entry):
+        return lesson_directions(MatchedEstimate(entry, Decimal("10")), current)
+
+    assert compare(old) == ("Matched", "Too low")
+    assert compare(replace(old, usd="9")) == ("Too low", "Too low")
+    assert compare(replace(old, usd="11")) == ("Too high", "Too low")
+    assert not compare(replace(old, start="2025-01-18"))
+    assert not compare(replace(old, saved_at="2025-01-01T00:00:00Z"))
+    assert not compare(replace(old, basis="ProfitLoss"))
+    assert not compare(replace(old, sec_cik="0000000099"))
+    assert not compare(ENTRY)
+
+
+def test_shared_misses_include_nonmisses_in_the_comparable_count_and_reject_late_links(linked_results):
+    from decimal import Decimal
+    from src.holdings_estimate_exposure import _gaps, _shared_misses
+    from src.holdings_expectations import MatchedEstimate
+
+    _, _, groups = linked_results
+    group = replace(groups[0], links=(*groups[0].links, groups[1].links[1]))
+
+    def compare(third, stamp=group.saved_at):
+        entries = [replace(ENTRY, ticker=link.ticker, sec_cik=link.sec_cik, usd=amount)
+                   for link, amount in zip(group.links, ("-8", "-6", third), strict=True)]
+        comparisons = {link.identity: _gaps([MatchedEstimate(entry, Decimal("-5"))], False)
+                       for link, entry in zip(group.links, entries, strict=True)}
+        return list(_shared_misses([replace(group, saved_at=stamp)], comparisons))
+
+    for other in ("-5", "-2"):
+        (_, _, side, peers, misses), = compare(other)
+        assert side == "Above" and len(peers) == 3 and len(misses) == 2
+    assert not compare("-5", ENTRY.saved_at)
+
+
+def test_forecast_contrast_needs_the_same_definition_window_timing_and_a_preexisting_link(linked_results):
+    from decimal import Decimal
+    from src.holdings_estimate_exposure import _gaps, _opposite_forecast_gaps
+    from src.holdings_expectations import MatchedEstimate
+
+    _, _, groups = linked_results
+    group = groups[0]
+    left, right = (link.identity for link in group.links)
+    peer = replace(ENTRY, ticker=right[0], sec_cik=right[1], usd="15")
+
+    def split(other, links=(group,)):
+        pairs = {key: _gaps([MatchedEstimate(entry, Decimal("13"))], False)
+                 for key, entry in ((left, ENTRY), (right, other))}
+        return list(_opposite_forecast_gaps(links, pairs))
+
+    assert split(peer, groups) == [("Demand", ENTRY.start, ENTRY.end, "Net income", "Before",
+                                    "MOCK −$2.00", "FICT +$3.00")]
+    assert not split(replace(peer, basis="ProfitLoss"))
+    assert not split(replace(peer, start="2025-07-02"))
+    assert not split(replace(peer, end="2025-09-29"))
+    assert not split(replace(peer, saved_at="2025-07-01T00:00:00Z"))
+    assert not split(replace(peer, saved_at=group.saved_at))
+    assert not split(peer, (replace(group, saved_at="2025-07-02T00:00:00Z"),))
+    assert not split(replace(peer, usd="13"))
+
+
+def test_opposite_forecast_gaps_survive_mixed_company_results_and_recheck_at_range_boundaries(
+        tmp_path, portfolio, results, linked_results):
+    _, _, groups = linked_results
+    keys, entries = results
+    groups[0] = replace(groups[0], links=(*groups[0].links, groups[1].links[1]))
+    entries[4] = replace(entries[4], basis="Revenues", usd="120", low_usd="115", high_usd="125")
+    title = "Opposite forecast gaps under one assumption"
+    app = _open(tmp_path)
+    _show(app)
+    assert not _rows(app, title)
+    app.checkbox(key="hp-post-business-first").check()
+    next(w for w in app.multiselect if w.label == "Focus on a shared business assumption").set_value(
+        [g.saved_at for g in groups])
+    _render(app)
+
+    def confirm():
+        assert not _rows(app, title)
+        next(c for c in app.checkbox if c.label.startswith("I reviewed the business links")).check()
+        _render(app)
+        return _rows(app, title)
+
+    group = ["Demand", ENTRY.start, ENTRY.end, "Revenue", "Before"]
+    assert confirm() == [[*group, "FICT −$10.00", "TEST +$10.00"]]
+    assert ["Mixed", "FICT"] in _rows(app)
+    # FICT's reported revenue is exactly on its lower bound. Its income beat stays separate.
+    app.checkbox(key="hp-forecast-ranges").check()
+    _render(app)
+    assert not confirm()
+    entries[1] = replace(entries[1], low_usd="130.01")
+    _render(app)
+    assert confirm() == [[*group, "FICT −$0.01", "TEST +$5.00"]]
+    portfolio[1][keys[3]]["filing_comparison_incomplete"] = True
+    _render(app)
+    assert not confirm()
 
 
 def test_linked_operating_changes_use_unique_holdings_and_only_visible_valuation_closes(

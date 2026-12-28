@@ -223,6 +223,46 @@ def test_personal_coverage_uses_the_range_midpoint_even_when_the_point_is_at_an_
         assert "change from guidance" not in guidance._range_outcome(item, guide, Decimal("20"))
 
 
+def test_reversal_requires_two_distinct_bounds_and_strictly_opposite_sides():
+    row = _guide()
+    assert guidance.guidance_reversal(row, 109, 126)
+    assert guidance.guidance_reversal(row, 126, 109)
+    for start, end in ((110, 126), (126, 110), (109, 125), (125, 109), (108, 109), (130, 126)):
+        assert not guidance.guidance_reversal(row, start, end)
+    for invalid in (None, replace(row, high=row.low), replace(row, low="", high="", withdrawn=True)):
+        assert not guidance.guidance_reversal(invalid, 109, 126)
+
+
+@pytest.mark.parametrize("start,end,actual,win,detail", [
+    ("120", "150", "141", False, "upper bound was closer"),
+    ("120", "150", "145", False, "Tied the upper bound"),
+    ("120", "150", "145.01", True, "Closer than all three"),
+    ("150", "120", "125.01", False, "lower bound was closer"),
+    ("150", "120", "125", False, "Tied the lower bound"),
+    ("150", "120", "124.99", True, "Closer than all three"),
+])
+def test_reversed_forecast_scores_the_recall_and_each_bound(start, end, actual, win, detail):
+    row = replace(_guide(), low="130", high="140")
+    reversal = guidance.guidance_reversal(row, Decimal(start), Decimal(end))
+    closer, text = reversal.result(Decimal(actual))
+    assert closer is win and detail in text
+
+
+def test_inside_guidance_uses_an_exact_calculated_reference_and_keeps_ties_separate():
+    row = replace(_guide(), low="119.99", high="120.00")
+    target = Decimal("119.99")
+    assert guidance.inside_midpoint(row, target) == Decimal("119.995")
+    assert "below $119.9925" in guidance._inside_test(row, target)
+    assert "Tied" in guidance._inside_test(row, target, Decimal("119.9925"))
+    assert "Farther by $0.005" in guidance._inside_test(row, target, Decimal("120"))
+    assert "Closer by $0.005" in guidance._inside_test(row, target, Decimal("119"))
+    assert "same as the calculated midpoint" in guidance._inside_test(
+        replace(row, low="120"), Decimal("120"))
+    assert not guidance._inside_test(row, Decimal("119.98"))
+    assert not guidance._inside_test(replace(row, withdrawn=True, low="", high=""), target)
+    assert not guidance._inside_test(None, target)
+
+
 def test_outside_guidance_uses_nearest_boundary_and_preserves_exact_half_cents():
     row = _guide()
     test = guidance._boundary_test
@@ -446,10 +486,11 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
         # A changed intermediate range was followed by a return to the original bounds.
         rows = (*saved[0][:-1], replace(saved[0][-1], low="110.00", high="125.0"))
         other.setattr(guidance, "saved_guidance", lambda root: (rows, saved[1]))
-        assert "Same bounds" in table() and departures() == comparison
+        assert "Returned to original range · Above → Above → Above" in table() and departures() == comparison
         assert any("0 of 2 comparable quarters" in c.value and "0 of 1 revised quarters" in c.value
                    for c in app.caption)
         assert any("Same bounds" in t.value for t in app.text)
+        assert any("Returned to original range" in t.value for t in app.text)
     earlier, later = forecasts_saved[0][-2:]
     entries = [replace(earlier, reason="Retention rose. <script>inert</script>", alternative="Timing shifted."),
                replace(later, saved_at="2025-07-15T22:00:00+00:00")]
@@ -470,8 +511,14 @@ def test_guidance_across_quarters_counts_a_revision_once_and_excludes_withdrawn_
     assert "1 of 2 quarters paired" in status and "0 outside" in status and "1 inside" in status
     assert any("No matching estimate · 2025-06-30" in w.value for w in app.caption)
     assert not departures() and not any(w.label.startswith("Boundary source") for w in app.get("link_button"))
+    from test_holdings_risk_mix import _weight_rows
+    label = "Inside guidance at lock"
+    assert _weight_rows("".join(h.proto.body for h in app.get("html")), label) == [
+        ["2025-09-30", "During", "Above", "$125.00", "$117.50", "$130.00", "Closer by $7.50"]]
+    assert any(w.label.startswith("Guidance source") and "2025-07-15" in w.label for w in app.get("link_button"))
     entries.clear()
     assert "0 of 2 quarters paired" in coverage() and not departures()
+    assert not _weight_rows("".join(h.proto.body for h in app.get("html")), label)
     checks[KEY]["filing_comparison_incomplete"] = True
     held = table()
     assert "Closer" not in held and "Farther" not in held and held.count("Check 10-Q") == 2

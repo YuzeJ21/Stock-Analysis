@@ -152,7 +152,7 @@ def _panel():
     key = issuer.ticker, issuer.sec_cik
     saved = st.session_state.saved
     render_holdings_valuation(st, (issuer,), {key: saved[0]}, history={key: saved},
-                              today=date(2026, 12, 23))
+                              today=date(2026, 12, 23), checks=st.session_state.get("checks"))
 
 
 def test_dcf_history_exposes_order_sensitive_effects_and_clears_them_on_a_new_pair():

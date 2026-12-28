@@ -150,7 +150,8 @@ def _threshold_weights(st, groups, result):
                "as the denominator and cannot establish business impact.")
 
 
-def render_overlap(st, root, profile, checks, now, evidence_for, *, thresholds, watchlist=(), limits=None):
+def render_overlap(st, root, profile, checks, now, evidence_for, *, thresholds, watchlist=(), limits=None, summaries=None,
+                   linked_forecasts=None):
     """Compare membership across owner-selected questions, counting each stock once per row."""
     from src import holdings_review as view
     from src.holdings_analytics import analyze_holdings
@@ -166,11 +167,12 @@ def render_overlap(st, root, profile, checks, now, evidence_for, *, thresholds, 
         rows, revision = (), None
     current = list(_current_groups(rows, evidence_for))
     # A disclosure can return to earlier wording. Only the latest saved version can supply an active link.
-    choices = [row for row, _, match in current if match == row]
+    choices = [row for row, _, match in current if match == row and _utc_timestamp(row.saved_at) <= now]
     comparison = None
     if watchlist:
         from src.holdings_watchlist_fit import render_candidate
-        comparison = render_candidate(st, watchlist, profile, choices, revision, checks, now, limits=limits)
+        comparison = render_candidate(st, watchlist, profile, choices, revision, checks, now,
+                                      limits=limits, summaries=summaries, linked_forecasts=linked_forecasts)
     if len(choices) < 2 or not st.checkbox("Compare overlap across saved assumptions", key="hp-business-overlap"):
         return
     st.caption("Only assumptions that still match all linked issuers and displayed disclosures appear here. "
@@ -454,7 +456,7 @@ def render_draft_review(st, root, profile, issuer, summaries, snapshots, invento
     scope = (previous, start, end, figure, profile.revision)
     receipt = sha256(repr(scope).encode()).hexdigest()
     if not st.checkbox(f"Revisit my {issuer.ticker} KPI review before forecasting", key="hp-draft-kpi-" + receipt):
-        return
+        return ()  # A shared review is available. Avoid offering the same KPI twice.
     st.caption("Latest matching review of a shared business assumption. The KPI can cover a different "
                "measure or reporting period from this estimate.")
     st.text(f"{row.event}\n{issuer.ticker} · {link.role}\nWhat would disprove it · {link.test}\n"
@@ -465,7 +467,7 @@ def render_draft_review(st, root, profile, issuer, summaries, snapshots, invento
         st.link_button(f"Earlier KPI period · {hit.prior[0]}", hit.prior[1], key="hp-draft-prior-" + receipt)
     st.caption(f"Would the same assumption affect {figure.lower()} this quarter? "
                "What could offset it? Nothing here is copied to your estimate.")
-    return receipt
+    return receipt, hit
 
 
 def _linked_statements(st, row, watchlist, scope):

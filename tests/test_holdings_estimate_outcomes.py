@@ -302,14 +302,99 @@ def deposit_test(tmp_path, portfolio, review, monkeypatch, request):
                           guidance_receipt=receipt, **bounds)
     clock[0] = _NOW - timedelta(days=1)
 
-    def record(**fields):
-        clock[0] += timedelta(seconds=1)
+    def record(*, when=None, **fields):
+        clock[0] = when or clock[0] + timedelta(seconds=1)
         row = replace(READING, start=ENTRY.start, end=ENTRY.end, published="2025-11-03", amount="4",
                       saved_at=clock[0].isoformat(), excerpt="Reported four million. <owner>")
         return store.save_reading(tmp_path, replace(row, **fields), profile_revision=profile.revision,
                                   revision=store.load_readings(tmp_path)[1])
 
     return paths, record
+
+
+def test_same_thesis_exposes_a_weaker_reading_that_passed_only_the_new_floor(
+        tmp_path, portfolio, deposit_test, review, monkeypatch):
+    from src import holdings_business_store as store, holdings_operating_test as operating
+    from src.holdings_measure_guidance import measure_reference
+    from test_holdings_business_store import READING
+    from test_holdings_risk_mix import _weight_rows
+
+    paths, record = deposit_test
+    record(amount="-15")
+    monkeypatch.setattr(estimates, "_now", lambda: _NOW)
+    guides, readings = store.operating_evidence(tmp_path)
+    current = next(e for e in estimates.expectations(tmp_path)[0] if e.measure_ref)
+    previous = replace(guides[0], low="-10", start="2025-04-01", end="2025-06-30",
+                       published="2025-05-10", saved_at="2025-05-11T12:00:00Z",
+                       excerpt="At least minus ten million.", source="https://example.org/first-floor")
+    reading = replace(READING, start=previous.start, end=previous.end, amount="-8", published="2025-07-07",
+                      saved_at="2025-07-10T12:00:00Z", excerpt="Net outflows of eight million.")
+    rows = [replace(current, measure_ref=measure_reference(previous), start=previous.start, end=previous.end,
+                    saved_at="2025-06-12T12:00:00Z"), replace(current, saved_at="2025-07-20T12:00:00Z")]
+    values = [reading, *readings]
+    # Let the portfolio load its normal readers before substituting the history panel's synthetic rows.
+    app = _open(tmp_path)
+    monkeypatch.setattr(operating, "operating_evidence", lambda *a, **kw: ((previous, *guides), values))
+    monkeypatch.setattr(estimates, "expectations", lambda root: (tuple(rows), None))
+    app.session_state["hp-expectations"] = True
+    app.radio(key="hp-section").set_value("Financials").run()
+    app.checkbox(key="hp-estimate-review-detail").check().run()
+
+    def changes():
+        assert not app.exception
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Operating thresholds on the same thesis")
+
+    assert changes() == [["FICT", "Net income", "Net deposits", "2025-06-30", "at least −10 million USD",
+                          "−8 million USD", ENTRY.end, "at least −20 million USD", "−15 million USD", "Missed → Met"]]
+    assert any("earlier threshold" in c.value and "later reading" in c.value for c in app.caption)
+    picker = _control(app.selectbox, "Inspect a change in operating conditions")
+    picker.select_index(0).run()
+    assert any("−7 million USD" in t.value and "before the later lock" in t.value for t in app.text)
+    assert any(b.proto.url == previous.source for b in app.get("link_button"))
+    values[0] = replace(reading, saved_at=rows[1].saved_at)
+    app.run()
+    assert changes() and _control(app.selectbox, picker.label).value is None
+    _control(app.selectbox, picker.label).select_index(0).run()
+    assert any("unavailable at the later lock" in t.value for t in app.text)
+    values[1] = replace(values[1], amount="-10")
+    app.run()
+    assert not changes() and not any(b.proto.url == previous.source for b in app.get("link_button"))
+    values[1] = readings[0]
+    rows[0] = replace(rows[0], thesis_ref="f" * 64)
+    app.run()
+    assert not changes() and not paths.outcomes.exists()
+
+
+def test_condition_replay_keeps_different_theses_timing_definitions_and_held_reviews_apart():
+    from src.holdings_measure_guidance import Comparison, measure_reference
+    from src.holdings_operating_test import OperatingTest, _changed_operating_results
+    from test_holdings_business_store import READING, _outlook
+
+    early = replace(_outlook(), start=READING.start, end=READING.end, high="10", published="2026-01-12",
+                    saved_at="2026-01-15T12:00:00Z")
+    later = replace(_outlook(), saved_at="2026-04-15T12:00:00Z")
+    new_value = replace(READING, start=later.start, end=later.end, amount="10", published="2026-07-01",
+                        saved_at="2026-07-02T12:00:00Z")
+    old = replace(ENTRY, start=early.start, end=early.end, saved_at="2026-01-20T20:00:00Z",
+                  thesis_ref="a" * 64, measure_ref=measure_reference(early), measure_rule="ceiling", reason="Costs.")
+    new = replace(old, start=later.start, end=later.end, saved_at="2026-04-20T20:00:00Z",
+                  measure_ref=measure_reference(later))
+
+    def replay(entry=new, value=new_value, state="Open", target=later):
+        records = {old: ("Open", None), entry: (state, None)}
+        tests = {old: OperatingTest(old.measure_rule, Comparison((early,), READING)),
+                 entry: OperatingTest(entry.measure_rule, Comparison((target,), value))}
+        return list(_changed_operating_results(records, set(records), tests))
+
+    assert len(replay()) == 1
+    assert not replay(replace(new, thesis_ref="b" * 64))
+    assert not replay(replace(new, saved_at="2026-03-22T20:00:00Z"))
+    assert not replay(replace(new, start="2026-04-02"))
+    assert not replay(replace(new, measure_rule="range"))
+    assert not replay(value=replace(new_value, amount="0"))
+    assert not replay(state="Check Notes")
+    assert not replay(target=replace(later, definition="Includes transfers."),
+                      value=replace(new_value, definition="Includes transfers."))
 
 
 def test_quarter_history_keeps_missing_operating_results_and_stale_filings_out_of_the_open_count(
@@ -507,6 +592,8 @@ def test_post_earnings_checks_the_personal_floor_and_invalidates_corrected_lesso
     assert not _summary(app, title)
     updated = record(source="https://example.org/correction")
     assert "Check Notes" in table() and not prior()
+    # The correction is backdated before the assessment. Its receipt does not match.
+    assert not _summary(app, "Operating reading at assessment and now")
     assert any("Same amount, updated evidence" in c.value for c in app.caption)
     assert _summary(app, title) == [
         ["Superseded", actual.saved_at, actual.published, "4 million USD", "Met"],
@@ -527,6 +614,97 @@ def test_post_earnings_checks_the_personal_floor_and_invalidates_corrected_lesso
     assert not any("My operating test" in t.value for t in app.text)
     assert "Assessment open" not in _daily(app) and "Check operating test" not in _daily(app)
     assert paths.outcomes.read_bytes() == saved
+
+
+def test_review_separates_a_lowered_target_from_a_corrected_amount_and_keeps_the_lock(
+        tmp_path, deposit_test, portfolio, monkeypatch):
+    from src import holdings_business_store as store
+    from test_holdings_estimate_accuracy import _summary
+
+    paths, record = deposit_test
+    saved = estimates.expectations(tmp_path)
+    profile = load_position_profile("local", portfolio[0], project_root=tmp_path)
+    (first,), revision = store.load_measure_guidance(tmp_path)
+    when = BEFORE + timedelta(days=16)
+    later = replace(first, low="-25", published="2025-07-15", saved_at=when.isoformat(),
+                    source="https://example.org/lower", excerpt="Minimum revised to minus twenty-five.")
+    with monkeypatch.context() as clock:
+        clock.setattr(store, "_now", lambda: when)
+        store.save_measure_guidance(tmp_path, later, profile_revision=profile.revision, revision=revision)
+    record(amount="-21", excerpt="Reported minus twenty-one.")
+    app = _open(tmp_path)
+    title = "My operating rule at original and revised targets"
+
+    def comparison():
+        _render(app)
+        assert not app.exception
+        assert any("Condition missed" in t.value and "at least −20 million USD" in t.value for t in app.text)
+        assert any("Latest revision · 2025-07-15 · at least −25 million USD" in t.value for t in app.text)
+        assert {first.source, later.source} <= {b.proto.url for b in app.get("link_button")}
+        return _summary(app, title)
+
+    assert comparison() == [["Latest", "−21 million USD", "Missed", "Met"]]
+    assert any("would turn a miss into a pass" in c.value for c in app.caption)
+    record(amount="-26", excerpt="Corrected to minus twenty-six.")
+    assert comparison() == [["Previous", "−21 million USD", "Missed", "Met"],
+                            ["Latest", "−26 million USD", "Missed", "Missed"]]
+    assert not any("would turn a miss into a pass" in c.value for c in app.caption)
+    portfolio[1][KEY]["filing_comparison_incomplete"] = True
+    _render(app)
+    assert not app.exception and not _summary(app, title)
+    assert estimates.expectations(tmp_path) == saved and not paths.outcomes.exists()
+
+
+def test_original_assessed_reading_survives_multiple_later_corrections_without_reusing_the_assessment(
+        tmp_path, deposit_test, portfolio, review, monkeypatch):
+    import test_holdings_review_ui
+    from test_holdings_daily import _daily
+    from test_holdings_estimate_accuracy import _summary
+
+    paths, record = deposit_test
+    initial = record()
+    app = _open(tmp_path)
+    _render(app)
+    _preview(app, "Net income")
+    _confirm(app)
+    saved = paths.outcomes.read_bytes()
+
+    def comparison():
+        _render(app)
+        assert not app.exception
+        return _summary(app, "Operating reading at assessment and now")
+
+    assert not comparison()
+    correction = record(when=_NOW + timedelta(seconds=1), source="https://example.org/replacement")
+    assert not comparison()  # The correction is still in the future for this view.
+    monkeypatch.setattr(test_holdings_review_ui, "_NOW", _NOW + timedelta(seconds=10))
+    assert comparison() == [
+        ["At assessment", initial.saved_at, "4 million USD", "Met"],
+        ["Latest", correction.saved_at, "4 million USD", "Met"]]
+    assert any("Same amount" in c.value and "assessment" in c.value for c in app.caption)
+    record(amount="-21", excerpt="Updated reading of minus 21.")
+    latest = record(amount="-22", excerpt="Corrected to minus 22.", source="https://example.org/latest")
+    assert comparison() == [
+        ["At assessment", initial.saved_at, "4 million USD", "Met"],
+        ["Latest", latest.saved_at, "−22 million USD", "Missed"]]
+    assert any("Latest correction · Missed → Missed" in c.value for c in app.caption)
+    assert any("Met → Missed" in c.value and "assessment" in c.value for c in app.caption)
+    assert "Check Notes · Net income" in _daily(app)
+    assert not any(c.label == "Assess my Net income assumption" for c in app.checkbox)
+    assert not any("My assessment · " in t.value for t in app.text)
+    assert {initial.source, latest.source} <= {b.proto.url for b in app.get("link_button")}
+    from src import holdings_estimate_outcomes as outcomes
+    read_notes = outcomes.load_company_notes
+
+    def ambiguous(*args, **kwargs):
+        notes = read_notes(*args, **kwargs)
+        return replace(notes, outcomes=notes.outcomes * 2)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outcomes, "load_company_notes", ambiguous)
+        assert not comparison()
+    record(amount="8", definition="Different scope.")
+    assert not comparison() and paths.outcomes.read_bytes() == saved
 
 
 @pytest.mark.parametrize("corrected", [True, False])
@@ -686,7 +864,10 @@ def test_revision_preview_challenges_both_references_and_rechecks_the_recalled_a
 
     assert "closer than both only below $139.995" in preview("145", "139.99")
     assert "always ties the crossed boundary" in preview("145", "140")
-    assert "closer than both" not in preview("120", "150")
+    reversal = preview("120", "150")
+    assert "Moved from below to above guidance" in reversal and "only above $145.00" in reversal
+    assert "ties the upper bound" in reversal and "closer than both" not in reversal
+    assert "only below $129.995" in preview("150", "129.99")
     assert "closer than both only above $140.005" in preview("135", "140.01")
     _control(app.text_input, initial).set_value("128")
     _control(app.button, "Save my expectation").click().run()

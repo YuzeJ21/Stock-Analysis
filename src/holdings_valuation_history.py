@@ -7,7 +7,10 @@ from math import isfinite
 from src.holdings_fundamentals import conflicting_facts
 from src.holdings_sensitivity import margin_change, render_reverse_cases
 from src.holdings_valuation import EPS_CONFLICT, REVENUE_CONFLICT, valuation_row
-from src.holdings_valuation_bridge import annual_pair_conflict, compare_annual_pe, same_eps_split_history
+from src.holdings_valuation_bridge import (
+    annual_pair_conflict, compare_saved_annual_pe, monitor_closes, monitor_price_conflict, monitor_split_conflict,
+    same_eps_split_history,
+)
 from src.holdings_valuation_monitor import _point
 from src.monitor_brief import _MODEL_FIELDS, assumption_changes
 from src.online_peer_valuation import _positive
@@ -31,7 +34,7 @@ def _replay(snapshot, row):
         return params, replay
 
 
-def valuation_comparison(issuer, before, after, *, today, inventory=None, saves=()):
+def valuation_comparison(issuer, before, after, *, today, inventory=None, saves=(), check=None):
     """A later save can contain older evidence. Present the observation dates explicitly."""
     history = (before, after, *saves)
     earlier = valuation_row(issuer, before, profile_key="local", today=today, history=history)
@@ -42,9 +45,12 @@ def valuation_comparison(issuer, before, after, *, today, inventory=None, saves=
         return report
     if earlier["peer"] and latest["peer"]:
         left, right = (r["peer"]["subject"] for r in (earlier, latest))
+        prices = monitor_closes(issuer, check, today)
         others = ((point[1], point[2], save["context"]) for save in saves[:10]
                   if save is not before and save is not after and (point := _point(issuer, save, today)))
-        if conflict := annual_pair_conflict(before["context"], after["context"], others):
+        if conflict := (annual_pair_conflict(before["context"], after["context"], others)
+                        or monitor_split_conflict(left, right, check)
+                        or monitor_price_conflict(left, prices) or monitor_price_conflict(right, prices)):
             report["pe_reason"] = conflict
         elif (
             left["price_date"] < right["price_date"]
@@ -59,7 +65,7 @@ def valuation_comparison(issuer, before, after, *, today, inventory=None, saves=
                 left[k] != right[k] for k in ("period_start", "period_end", "eps")):
             report["pe_reason"] = "The same filing has conflicting annual periods or diluted EPS. Check both saves."
         elif left["period_end"] != right["period_end"]:
-            report["annual_change"] = compare_annual_pe(before["context"], after["context"], inventory)
+            report["annual_change"] = compare_saved_annual_pe(before, after, inventory)
     old, new = earlier["annual"], latest["annual"]
     # Both selected versions can independently validate while naming different documents
     # for the same accession. A mismatch is not an economic change in the sales base.
@@ -278,7 +284,7 @@ def _show_required_margins(st, before, after, comparison, key):
                "to the required margin. It leaves the requirement unchanged.")
 
 
-def render_valuation_history(st, issuer, saves, *, inventory, today):
+def render_valuation_history(st, issuer, saves, *, inventory, today, check=None):
     if len(saves) < 2:
         st.caption("Save two Workbench versions for this company to compare valuations.")
         return
@@ -302,7 +308,7 @@ def render_valuation_history(st, issuer, saves, *, inventory, today):
     selected = st.selectbox("Compare later save with" if historical else "Compare latest save with",
                             ids[ids.index(later) + 1:], key=key + "-" + later, format_func=label)
     before, after = versions[selected], versions[later]
-    comparison = valuation_comparison(issuer, before, after, inventory=inventory, today=today, saves=saves)
+    comparison = valuation_comparison(issuer, before, after, inventory=inventory, today=today, saves=saves, check=check)
     left, right = comparison["earlier"], comparison["latest"]
     if not left["observed"] or not right["observed"]:
         st.caption("Comparison held. Check the filing and issuer behind both saves.")

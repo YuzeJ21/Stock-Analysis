@@ -12,10 +12,14 @@ import sys
 import tempfile
 
 from src import holdings_review as view
-from src.holdings_explanation_search import annual_predictions, comparison_period, dollar_direction, forecast_wording
+from src.holdings_explanation_search import (
+    annual_predictions, comparison_period, dollar_direction, forecast_wording, sequential_predictions,
+)
+from src.holdings_forecast_revision import ForecastRevision, sequential_reasoning
 from src.holdings_profile import positions_enabled
 from src.holdings_release_claims import (
-    _reported_amount, _reported_rate, amount_check, paired_amount_rate, rate_check, rate_half_step, reported_yoy_direction,
+    QUARTER_OVER_QUARTER, _reported_amount, _reported_rate, amount_check, operating_direction, paired_amount_rate, rate_check,
+    rate_half_step, reported_direction, reported_yoy_direction,
 )
 from src.holdings_review import exact_usd
 
@@ -55,16 +59,18 @@ _PAST_CONTRAST = re.compile(
     r"\b(?:but|yet|while|although|whereas) (?:[\w-]+ ){1,5}"
     r"(?:rose|grew|increased|fell|declined|decreased|dropped|exceeded|missed)\b", re.I)
 _QUARTER = r"(?:Q[1-4]|[1-4]Q|(?:first|second|third|fourth)[ -](?:fiscal )?quarter)"
-_FISCAL_YEAR = r"FY\s*(?:19|20)?\d{2}"
+_YEAR = r"(?:FY\s*(?:19|20)?\d{2}|(?:19|20)\d{2})"
+_GUIDANCE_CHANGE = re.compile(
+    r"\b(?:was|were|has been|have been) (?:raised|lowered|revised|withdrawn|reaffirmed|cut|exceeded|missed)\b", re.I)
 _METRIC_OUTLOOK = re.compile(
     r"^(?:(?:our|quarterly|annual|full[ -]year|adjusted|consolidated|non-gaap|gaap) ){0,3}"
     r"(?:revenue|sales|net income|operating income|(?:gross|operating|net) margin|(?:diluted )?eps|"
     r"earnings(?: per share)?|free cash flow|capital expenditures?) "
     r"(?:guidance|outlook|forecast|projection|target)"
-    rf"(?: for (?:next (?:quarter|year)|{_QUARTER}(?: {_FISCAL_YEAR})?|{_FISCAL_YEAR}))?"
-    r"(?:$|\s*[:–—]|\s+-\s+| assumes | calls for )", re.I)
+    rf"(?: for (?:next (?:quarter|year)|{_QUARTER}(?: {_YEAR})?|{_YEAR}))?"
+    r"(?:$|\s*[:–—]|\s+-\s+| assumes | calls for | of )", re.I)
 _PERIOD_HEADING = re.compile(
-    rf"^(?:{_FISCAL_YEAR}(?:\s+{_QUARTER})?|{_QUARTER}(?:\s*(?:{_FISCAL_YEAR}|['’]?(?:19|20)?\d{{2}}))?)"
+    rf"^(?:{_YEAR}(?:\s+{_QUARTER})?|{_QUARTER}(?:\s*(?:{_YEAR}|['’]?(?:19|20)?\d{{2}}))?)"
     r"(?=$|[\s.:,;–—-])[\s.:,;–—-]*", re.I)
 
 
@@ -78,7 +84,8 @@ def _outlook_only(text):
             continue
         if not (_OUTLOOK.match(clause) or _METRIC_OUTLOOK.match(clause)):
             return False
-        if _PAST_CONTRAST.search(clause) and not re.search(r"\b(?:if|unless)\b", clause, re.I):
+        if ((_PAST_CONTRAST.search(clause) or _GUIDANCE_CHANGE.search(clause))
+                and not re.search(r"\b(?:if|unless)\b", clause, re.I)):
             return False
     return True
 
@@ -155,7 +162,7 @@ def _selected_wording(st, entry, selected, periods):
 
 
 def _manual_challenge(wording, rate_conflicts, *, amount_conflicts=(), direction_conflicts=(), pairs=(),
-                      unresolved=(), different_periods=()):
+                      unresolved=(), different_periods=(), opposing=(), sequential=(), revisions=()):
     """Choose a check from selected passage IDs and deterministic comparisons only."""
     issues = [code for code in wording if code in rate_conflicts or code in amount_conflicts]
     if any(code in amount_conflicts for code in issues):
@@ -165,15 +172,25 @@ def _manual_challenge(wording, rate_conflicts, *, amount_conflicts=(), direction
     if issues:
         return (f"{', '.join(issues)} · Check the rate against the two 10-Qs first. "
                 "Could the passage use a different period, segment or accounting definition?")
+    if disputed := [code for code in wording if code in sequential]:
+        return (f"{', '.join(disputed)} · Check the quarter-over-quarter claim against the adjacent 10-Qs. "
+                "Does the passage use the immediately preceding fiscal quarter and the same measure?")
     if disputed := [code for code in wording if code in direction_conflicts]:
         return (f"{', '.join(disputed)} · The wording and the two 10-Qs differ on the year-over-year direction. "
                 "Do both use the same quarter, scope and accounting definition?")
     if pairs:
         return (f"{pairs[0][0]} · The stated figures differ beyond rounding. Do they cover the same period, "
                 "business and accounting definition? Check both sources before weighing the explanations.")
+    if opposing:
+        left, right, period = opposing[0]
+        return (f"{left} and {right} describe opposite {period} moves. "
+                "Do the quarter, comparison year and accounting definition match at both sources?")
     if pending := [code for code in wording if code in unresolved]:
         return (f"{', '.join(pending)} · Rounding leaves your review condition unresolved in these passages. "
                 "Which side of your threshold does the filed figure fall on?")
+    if pending := [code for code in wording if code in revisions]:
+        return (f"{', '.join(pending)} · Check the revision against the exact 10-Q amount. "
+                "Does the release give enough precision to tell which estimate was closer?")
     for subject, index in (("assumption", 0), ("alternative", 1)):
         same = next((code for code, pair in wording.items() if pair[index] == "Same"), None)
         contrary = next((code for code, pair in wording.items() if pair[index] == "Contrary"), None)
@@ -288,29 +305,135 @@ def _operating_contrast(st, entry, selected, operating):
     st.text("Private test · " + operating.summary, width="stretch")
 
 
-def _amount_boundaries(figure, amount, half_step):
-    """Only flag a changed or unresolved comparison. Include both possible rounding ties."""
+def _operating_claims(entry, selected, operating, prior_end, year_ago, previous_quarter):
+    """Use the filing only to check dates. The operating numbers come from private transcriptions."""
+    from src.holdings_measure_guidance import measure_reference
+
+    if (not entry.measure_ref or not operating or operating.problem or not operating.baselines
+            or operating.target.identity != (entry.ticker, entry.sec_cik)
+            or (operating.target.start, operating.target.end) != (entry.start, entry.end)
+            or measure_reference(operating.target) != entry.measure_ref):
+        return {}
+    baselines = {label: row for label, row, issue in operating.baselines if not issue}
+    matches, verified = {}, {}
+    for code, (_, text, _) in selected.items():
+        if _INSTRUCTIONS.search(text) or _outlook_only(text):
+            continue
+        cue = operating_direction(operating.target.metric, text)
+        if not cue:
+            continue
+        window, direction = cue
+        annual = window == "YoY"
+        base = baselines.get("Year ago" if annual else "Prior quarter")
+        lookup = year_ago if annual else previous_quarter
+        if not base or not lookup or (annual and str(prior_end) != base.end):
+            continue
+        update = operating.baseline_update(base)
+        rate = "%" in text
+        if rate:
+            if Decimal(operating.comparison.reading.amount) < 0:
+                continue
+            if Decimal(base.amount) <= 0 and (not update or update.issue or Decimal(update.current.amount) <= 0):
+                continue
+        if window not in verified:
+            verified[window] = lookup(entry)
+        report = verified[window]
+        if report and (str(report.period.start), str(report.period.end)) == (base.start, base.end):
+            matches[code] = window, direction, base, report.period.source_url, update, rate
+    return matches
+
+
+def _check_operating_claims(st, operating, claims, key):
+    from src.holdings_measure_guidance import measure_amount
+    from src.holdings_operating_test import _signed_change
+
+    if not claims:
+        return set()
+    latest = operating.comparison.reading
+    rows, conflicts, sources = [], set(), {}
+    holds = set()
+    for code, (window, direction, base, filing, update, rate) in claims.items():
+        levels = []
+        if rate and Decimal(base.amount) <= 0:
+            st.caption(f"Passage {code} · The {window} baseline at lock was not positive. "
+                       "Only the corrected baseline can support this percentage comparison.")
+        else:
+            levels.append((window, base))
+        issue = ""
+        if update:
+            issue = update.issue
+            if not issue and rate and Decimal(update.current.amount) <= 0:
+                issue = "A percentage needs a positive baseline"
+            if issue:
+                holds.add(f"{window} · {issue}")
+            else:
+                levels.append((window + " (corrected)", update.current))
+        for label, reading in levels:
+            before, after = Decimal(reading.amount), Decimal(latest.amount)
+            differs = dollar_direction(before, after) != direction
+            rows.append((code, latest.metric, label, direction, measure_amount(before, reading.unit),
+                         measure_amount(after, latest.unit), _signed_change(after - before, latest.unit),
+                         "Differs" if differs else "Same"))
+            if not issue and differs and reading is levels[-1][1]:
+                conflicts.add(code)
+        sources[window] = base, filing, update
+    columns = ("Passage", "Measure", "Period", "Wording", "Baseline", "Latest", "Change", "Direction")
+    st.markdown("**Selected passages against my operating readings**")
+    st.html(view._wrap(view._table("Selected passages against my operating readings", columns, rows)))
+    st.caption("Only the direction is compared. The 10-Q checks the period dates. The amounts come from your "
+               "private readings and stay outside the model request. Verify the definition and units at each source.")
+    if any(update for _, _, update in sources.values()):
+        st.caption("Unmarked periods use the baseline at lock. A corrected row changes only that baseline. "
+                   "The current comparison uses the correction when verified.")
+    for hold in sorted(holds):
+        st.caption(f"Current comparison unavailable · {hold}")
+    for window, (base, filing, update) in sources.items():
+        st.link_button(f"{window} reading at lock · {base.end}", base.source, key=f"{key}-base-{window}")
+        st.link_button(f"{window} dates · 10-Q · {base.end}", filing, key=f"{key}-dates-{window}")
+        if update and not update.issue:
+            st.link_button(f"{window} corrected baseline · {base.end}", update.current.source,
+                           key=f"{key}-corrected-{window}")
+    st.link_button(f"Latest private reading · {latest.end}", latest.source, key=key + "-current-reading")
+    return conflicts
+
+
+def _boundary_check(lower, upper, filed):
+    """The middle category is possible when the interval spans the whole point or range."""
+    if lower == upper == filed:
+        return "Same outcome"
+    if filed in (lower, upper) or (lower, upper) == ("Below", "Above"):
+        return "Rounding unresolved"
+    return "Different outcome"
+
+
+def _forecast_outcomes(figure, low, high):
     entry = figure.entry
-    values = (amount - half_step, amount + half_step, figure.reported)
+    values = (low, high, figure.reported)
 
     def estimate(value):
-        gap = entry.range_distance(value) if entry.low_usd else value - figure.target
-        if gap:
-            return "Below" if gap < 0 else "Above"
-        return "Inside" if entry.low_usd else "Equal"
+        return "Below" if value < figure.target else "Above" if value > figure.target else "Equal"
+
+    def band(value):
+        gap = entry.range_distance(value)
+        return "Below" if gap < 0 else "Above" if gap > 0 else "Inside"
 
     def condition(value):
         return "Triggered" if entry.test_result(value) else "No trigger"
 
-    tests = [(entry.range_label or f"My estimate · {exact_usd(figure.target)}", estimate)]
+    tests = [(entry.range_label, band)] if entry.low_usd else []
+    tests.append((f"My estimate · {exact_usd(figure.target)}", estimate))
     if entry.review_when:
         tests.append((entry.test_label(), condition))
     for label, outcome in tests:
         lower, upper, filed = map(outcome, values)
-        if lower != upper:
-            yield label, lower, upper, filed, "Rounding unresolved"
-        elif lower != filed:
-            yield label, lower, upper, filed, "Different outcome"
+        yield label, lower, upper, filed, _boundary_check(lower, upper, filed)
+
+
+def _amount_boundaries(figure, amount, half_step):
+    """Only flag a changed or unresolved comparison. Include both possible rounding ties."""
+    for row in _forecast_outcomes(figure, amount - half_step, amount + half_step):
+        if row[-1] != "Same outcome":
+            yield row
 
 
 def _check_amounts(st, figure, amounts, selected):
@@ -343,16 +466,111 @@ def _release_numbers(basis, choices):
     return amounts, rates
 
 
+def _sequential_claims(entry, choices):
+    """Keep sequential percentages and predictions out of the annual comparison."""
+    window = QUARTER_OVER_QUARTER
+    amounts, rates, directions = {}, {}, {}
+    for name, direction in zip(("Assumption", "Alternative"), sequential_predictions(entry), strict=True):
+        if direction:
+            directions[name] = direction
+    for code, (_, text, _) in choices.items():
+        if pair := paired_amount_rate(entry.basis, text, window=window):
+            amounts[code], rates[code] = pair
+        elif rate := _reported_rate(entry.basis, text, window=window):
+            rates[code] = rate
+        elif direction := reported_direction(entry.basis, text, window=window):
+            directions[code] = direction
+    return amounts, rates, directions
+
+
 def _rate_base(figure, prior):
     before = prior.figures.get(figure.basis) if prior else None
     return before if before is not None and before > 0 and figure.reported >= 0 else None
 
 
-def _passage_differences(selected, amounts, rates, *, before):
+def _opposing_directions(choices, selected, directions, rates, *, window="YoY"):
+    """Compare explicit claims within one period, independent of the owner's hypotheses."""
+    claims = {code: directions[code] for code in choices if code in directions}
+    claims.update({code: "Up" if rate > 0 else "Down" for code, rate in rates.items()})
+    pairs, outside, contrary = [], {}, {}
+    for left, right in combinations((code for code in choices if code in claims), 2):
+        # Two numeric claims already receive the stricter interval comparison.
+        if claims[left] == claims[right] or (left in rates and right in rates):
+            continue
+        if left in selected and right in selected:
+            pairs.append((left, right))
+        for chosen, other in ((left, right), (right, left)):
+            if chosen in selected:
+                contrary.setdefault(chosen, []).append(other)
+                if other not in selected:
+                    outside.setdefault(other, []).append(f"Opposite {window} direction to {chosen}")
+    return claims, pairs, outside, contrary
+
+
+def _amount_directions(st, choices, selected, amounts, rates, directions, before, omitted, *, window="YoY"):
+    """Compare a dollar interval against a verified base for the stated period."""
+    if before is None:
+        return {}
+    sequential = window == "QoQ"
+    reference = "the previous quarter’s" if sequential else "last year’s"
+    rows, warnings = [], {}
+    for code, (amount, step) in amounts.items():
+        if code in rates:
+            continue  # A paired claim on this window already has a direction check.
+        low, high = amount - step, amount + step
+        if low <= before <= high:
+            continue
+        implied = "Up" if low > before else "Down"
+        for other, stated in directions.items():
+            if (other not in choices or stated == implied or
+                    (other not in selected and code not in selected)):
+                continue
+            detail = f"{code} implies {implied} against {reference} {exact_usd(before)} · {other} states {stated} {window}"
+            if code in selected and other in selected:
+                rows.append((code, f"{exact_usd(low)} to {exact_usd(high)}", exact_usd(before), implied, other, stated))
+            else:
+                omitted.setdefault(other if code in selected else code, []).append(detail)
+            for chosen, counterpart in ((code, other), (other, code)):
+                if chosen in selected:
+                    warnings.setdefault(chosen, []).append((counterpart, detail))
+    if rows:
+        base = "Prior quarter" if sequential else "Year ago"
+        fields = ("Passage", "Quarterly USD", base, "Implied", "Other passage", f"Stated {window}")
+        title = "Sequential direction versus quarterly amount" if sequential else "Stated direction versus quarterly amount"
+        st.html(view._wrap(view._table(title, fields, rows)))
+        st.caption(f"The entire rounding interval is above or below {reference} verified amount. A smaller "
+                   "loss counts as up. Check that the wording and amount cover the same period and definition.")
+    return warnings
+
+
+def _direction_checks(st, figure, choices, selected, amounts, omitted, windows):
+    """Keep the annual and sequential claims separate even when a filing is unavailable."""
+    implied, opposing, contrary = {}, [], {}
+    for window, period, reference, rates, directions in windows:
+        base = reference.figures.get(figure.basis) if reference else None
+        warnings = _amount_directions(st, choices, selected, amounts, rates, directions, base, omitted, window=window)
+        for code, details in warnings.items():
+            implied.setdefault(code, []).extend(details)
+        claims, pairs, outside, conflicts = _opposing_directions(choices, selected, directions, rates, window=window)
+        for code, labels in outside.items():
+            omitted.setdefault(code, []).extend(labels)
+        # Each accepted statement has one explicit comparison period.
+        contrary.update({code: (others, window) for code, others in conflicts.items()})
+        if pairs:
+            opposing.extend((left, right, period) for left, right in pairs)
+            codes = dict.fromkeys(code for pair in pairs for code in pair)
+            moves = " · ".join(f"{code} · {claims[code]}" for code in codes)
+            st.caption(f"{figure.label} · Opposing {period} statements · {moves}. "
+                       "These are the directions stated in the passages. Check both original sources.")
+    return implied, opposing, contrary
+
+
+def _passage_differences(selected, amounts, rates, *, before, quarter_rates=None, previous=None):
     """Compare like claims directly. Touching rounding intervals remain unresolved."""
     rows, omitted = [], {}
     flagged = set()
     percentages = {k: (rate, rate_half_step(rate)) for k, rate in rates.items()}
+    sequential = {k: (rate, rate_half_step(rate)) for k, rate in (quarter_rates or {}).items()}
 
     def percent(value):
         return f"{value:f}%".replace("-", "−")
@@ -370,31 +588,46 @@ def _passage_differences(selected, amounts, rates, *, before):
                          f"{display(b - db)} to {display(b + db)}"))
         else:
             other, chosen = (left, right) if right in selected else (right, left)
-            if label == "USD vs implied USD":
-                label = "Amount implied by the rate" if other == right else "Amount"
+            if label in ("USD vs implied USD", "USD vs QoQ implied USD"):
+                rate = "QoQ rate" if label == "USD vs QoQ implied USD" else "rate"
+                label = f"Amount implied by the {rate}" if other == right else "Amount"
                 if other == left:
-                    chosen = "the amount implied by " + chosen
+                    chosen = ("the amount implied by " if rate == "rate" else "the QoQ amount implied by ") + chosen
+            elif label == "Implied USD · YoY vs QoQ":
+                first, second = ("YoY", "QoQ") if other == left else ("QoQ", "YoY")
+                label, chosen = f"{first} implied USD", f"{second} implied USD in {chosen}"
             omitted.setdefault(other, []).append(f"{label} differs from {chosen} beyond rounding")
 
     with localcontext() as ctx:
         ctx.prec = 60
-        for label, figures, display in (("Quarterly USD", amounts, exact_usd), ("YoY rate", percentages, percent)):
+        for label, figures, display in (("Quarterly USD", amounts, exact_usd), ("YoY rate", percentages, percent),
+                                        ("QoQ rate", sequential, percent)):
             for left, right in combinations(figures, 2):
                 compare(left, right, figures[left], figures[right], label, display)
         # A rounded amount can agree with another note even though its more precise
         # rate cannot. Check across passages once unless a direct conflict already surfaced.
-        if before is not None and before > 0:
-            for code, rate in rates.items():
-                if not (implied := _rate_amount(before, rate)):
-                    continue
+        annual_usd = _implied_amounts(rates, before)
+        sequential_usd = _implied_amounts(quarter_rates, previous)
+        for label, values in (("USD vs implied USD", annual_usd), ("USD vs QoQ implied USD", sequential_usd)):
+            for code, implied in values.items():
                 for source, amount in amounts.items():
                     if source != code and amount[0] >= 0 and frozenset((source, code)) not in flagged:
-                        compare(source, code, amount, implied, "USD vs implied USD", exact_usd)
+                        compare(source, code, amount, implied, label, exact_usd)
+        for left, year in annual_usd.items():
+            for right, quarter in sequential_usd.items():
+                if left != right and frozenset((left, right)) not in flagged:
+                    compare(left, right, year, quarter, "Implied USD · YoY vs QoQ", exact_usd)
     return rows, omitted, flagged
 
 
+def _implied_amounts(rates, base):
+    if base is None or base <= 0:
+        return {}
+    return {code: amount for code, rate in (rates or {}).items() if (amount := _rate_amount(base, rate))}
+
+
 def _rate_amount(before, rate):
-    """Convert the stated annual change and its half-step to USD without rounding to cents."""
+    """Convert a stated change and its half-step to USD without rounding to cents."""
     with localcontext() as ctx:
         ctx.prec = 60
         amount = before * (100 + rate) / 100
@@ -410,61 +643,100 @@ def _guidance_bounds(guide, code, low, high, reported):
         return "Below" if value < Decimal(guide.low) else "Above" if value > Decimal(guide.high) else "Inside"
 
     lower, upper, filed = map(side, (low, high, reported))
-    if lower == upper == filed:
+    check = _boundary_check(lower, upper, filed)
+    if check == "Same outcome":
         return None
-    possible = filed in (lower, upper) or (lower == "Below" and upper == "Above")
-    check = "Rounding unresolved" if possible else "Different outcome"
     return code, f"{exact_usd(low)} · {lower}", f"{exact_usd(high)} · {upper}", filed, check
 
 
-def _check_precision(st, figure, selected, amounts, rates, prior, *, guidance=None):
-    before = _rate_base(figure, prior)
-    boundaries, unresolved, guidance_rows = [], set(), []
+def _revision_bounds(revision, code, low, high, reported):
+    """Absolute errors switch order only at the midpoint, including a possible tie at either bound."""
+    def closer(amount):
+        saved = abs(amount - revision.earlier) - abs(amount - revision.updated)
+        return "Locked" if saved > 0 else "Earlier" if saved < 0 else "Tie"
+
+    lower, upper, filed = map(closer, (low, high, reported))
+    if lower == upper == filed:
+        return None
+    possible = {lower, upper}
+    if lower != upper:
+        possible.add("Tie")
+    check = "Rounding unresolved" if filed in possible else "Different outcome"
+    return code, f"{exact_usd(low)} · {lower}", f"{exact_usd(high)} · {upper}", filed, check
+
+
+def _check_precision(st, figure, selected, amounts, rates, prior, *, guidance=None, quarter_rates=None, previous=None,
+                     revision=None):
+    annual_usd = _implied_amounts(rates, _rate_base(figure, prior))
+    sequential_usd = _implied_amounts(quarter_rates, _rate_base(figure, previous))
+    boundaries, unresolved, guidance_rows, revision_rows = [], set(), [], []
     with localcontext() as ctx:
         ctx.prec = 60
         for code in selected:
             stated = amounts.get(code)
-            implied = _rate_amount(before, rates[code]) if code in rates and before is not None else None
-            paired = code in rates and code in amounts
-            if stated and implied and abs(stated[0] - implied[0]) > stated[1] + implied[1]:
-                st.caption(f"Passage {code} · The stated amount and the amount implied by the growth rate "
-                           "do not overlap even after rounding. Check the year-ago base, period and scope.")
+            sequential = code in (quarter_rates or {})
+            implied = (sequential_usd if sequential else annual_usd).get(code)
+            paired = (sequential or code in rates) and code in amounts
             # Only a single passage can narrow its own interval. Incompatible figures need reconciliation first.
             intervals = [pair for pair in (stated, implied) if pair]
-            if intervals:
-                low = max(amount - step for amount, step in intervals)
-                high = min(amount + step for amount, step in intervals)
-                if (figure.entry.review_when and low <= figure.reported <= high
-                        and figure.entry.test_result(low) != figure.entry.test_result(high)):
-                    unresolved.add(code)
-                if guidance and low <= high:
-                    if row := _guidance_bounds(guidance, code, low, high, figure.reported):
-                        guidance_rows.append(row)
-            for unit, interval in (("USD", stated), ("YoY", implied)):
+            if not intervals:
+                continue
+            low = max(amount - step for amount, step in intervals)
+            high = min(amount + step for amount, step in intervals)
+            if low > high:
+                st.caption(f"Passage {code} · The stated amount and the amount implied by the growth rate "
+                           "do not overlap even after rounding. Check the comparison base, period and scope.")
+            else:
+                if guidance and (row := _guidance_bounds(guidance, code, low, high, figure.reported)):
+                    guidance_rows.append(row)
+                if revision and (row := _revision_bounds(revision, code, low, high, figure.reported)):
+                    revision_rows.append(row)
+            if (figure.entry.review_when and low <= figure.reported <= high
+                    and figure.entry.test_result(low) != figure.entry.test_result(high)):
+                unresolved.add(code)
+            ambiguous = set()
+            for unit, interval in (("USD", stated), ("QoQ" if sequential else "YoY", implied)):
                 if not interval:
                     continue
-                source = f"{code} · {unit}" if paired else code
+                source = f"{code} · {unit}" if paired or unit == "QoQ" else code
                 amount, half_step = interval
                 for label, lower, upper, filed, check in _amount_boundaries(figure, amount, half_step):
+                    if check == "Rounding unresolved":
+                        ambiguous.add(label)
                     boundaries.append((source, label, f"{exact_usd(amount - half_step)} · {lower}",
                                        f"{exact_usd(amount + half_step)} · {upper}", filed, check))
+            if stated and implied and low <= high and ambiguous:
+                for label, lower, upper, filed, check in _forecast_outcomes(figure, low, high):
+                    if label in ambiguous and check != "Rounding unresolved":
+                        boundaries.append((f"{code} · Both", label, f"{exact_usd(low)} · {lower}",
+                                           f"{exact_usd(high)} · {upper}", filed, check))
     if boundaries:
         fields = ("Passage", "Locked comparison", "Lower bound", "Upper bound", "Filed result", "Check")
         st.html(view._wrap(view._table("Release precision and my forecast", fields, boundaries)))
-        st.caption("Bounds include half the last stated unit on each side. For a percentage, the app applies "
-                   "both rates to the verified year-ago amount. Different outcomes at the bounds mean the "
-                   "individual figure alone cannot resolve the test. Only the filed result determines forecast accuracy "
-                   "and review conditions. Your private thresholds stay outside the model request.")
+        st.caption("Bounds include half the last stated unit on each side. Rates use the matching verified "
+                   "year-ago or prior-quarter amount. "
+                   "The point estimate, range and review condition are checked separately. "
+                   "Different outcome means the entire interval rules out the filed result for this test. "
+                   "Only the filing scores the forecast. Your private thresholds stay outside the model request.")
+        if any(row[0].endswith(" · Both") for row in boundaries):
+            st.caption("Rows marked “Both” use the overlap of the amount and rate from one passage "
+                       "when it resolves an otherwise uncertain comparison.")
     if guidance_rows:
         fields = ("Passage", "Lower bound", "Upper bound", "10-Q vs guidance", "Check")
         st.html(view._wrap(view._table("Release precision and guidance at lock", fields, guidance_rows)))
         st.caption(f"Guidance at lock · {guidance.interval} · Published {guidance.published}. Endpoints count "
                    "as inside. Each row uses only that passage’s figures. Different outcome means the entire "
                    "interval excludes the filing’s result against guidance. The saved range stays outside the model request.")
-    return unresolved
+    if revision_rows:
+        fields = ("Passage", "Lower bound", "Upper bound", "Closer on 10-Q", "Check")
+        st.html(view._wrap(view._table("Release precision and my revision", fields, revision_rows)))
+        st.caption(f"Earlier · {exact_usd(revision.earlier)} recalled at lock. Locked · {exact_usd(revision.updated)}. "
+                   f"{revision.test()} Each row uses one passage. Different outcome means no amount in that "
+                   "interval gives the same comparison as the filing. The lesson and amounts stay out of the model request.")
+    return unresolved, {row[0]: row[-1] for row in revision_rows}
 
 
-def _check_directions(st, figure, directions, prior, selected):
+def _check_directions(st, figure, directions, prior, selected, *, sequential=False):
     """Use signed dollars, including losses and zero, without inferring growth percentages."""
     if not directions:
         return {}
@@ -487,19 +759,22 @@ def _check_directions(st, figure, directions, prior, selected):
             name = f"Passage {name}"
         rows.append((name, expected, exact_usd(before), exact_usd(after), actual, result))
     if rows:
-        fields = ("Statement", "Stated YoY", "Year ago", "Filed", "Filed YoY", "Check")
-        st.html(view._wrap(view._table("Year-over-year direction versus filings", fields, rows)))
+        period, window, base = (("Quarter-over-quarter", "QoQ", "Prior quarter") if sequential
+                                else ("Year-over-year", "YoY", "Year ago"))
+        fields = ("Statement", f"Stated {window}", base, "Filed", f"Filed {window}", "Check")
+        st.html(view._wrap(view._table(f"{period} direction versus filings", fields, rows)))
         st.caption(f"{figure.label} · Up means the dollar amount increased, including a smaller loss. "
                    "The filings can verify a change in the measure. Its cause remains open.")
     return conflicts
 
 
-def _check_rates(st, figure, rates, prior, *, selected):
+def _check_rates(st, figure, rates, prior, *, selected, sequential=False):
     if not rates:
         return {}
+    base = "previous quarter" if sequential else "year-ago"
     before = _rate_base(figure, prior)
     if before is None:
-        st.caption("The app cannot verify a percentage comparison. Check the year-ago 10-Q, the exact measure "
+        st.caption(f"The app cannot verify a percentage comparison. Check the {base} 10-Q, the exact measure "
                    "and whether either period contains a loss or the base was zero.")
         return {}
     rows, conflicts = [], {}
@@ -517,17 +792,20 @@ def _check_rates(st, figure, rates, prior, *, selected):
             calculated = f"{actual:+,.{digits}f}%".replace("-", "−")
             rows.append((code, shown, exact_usd(before), exact_usd(figure.reported), calculated, result))
     if rows:
-        fields = ("Passage", "Stated YoY", "Year ago", "Filed", "Calculated YoY", "Check")
-        st.html(view._wrap(view._table("Release percentages versus filings", fields, rows)))
+        title, window = ("Sequential", "QoQ") if sequential else ("Release", "YoY")
+        fields = ("Passage", f"Stated {window}", "Prior quarter" if sequential else "Year ago",
+                  "Filed", f"Calculated {window}", "Check")
+        st.html(view._wrap(view._table(f"{title} percentages versus filings", fields, rows)))
     if rows or conflicts:
-        st.caption(f"{figure.label} · The app compares explicit year-over-year statements with direct 10-Q figures "
+        period = "quarter-over-quarter" if sequential else "year-over-year"
+        st.caption(f"{figure.label} · The app compares explicit {period} statements with direct 10-Q figures "
                    "using the precision of each statement. Check the dates, business scope and accounting definition "
                    "before treating a difference as a conflict. Calculated figures stay outside the model request.")
     return conflicts
 
 
 def render_passage_review(st, figure, notes, key, anchor, *, operating=None, year_ago=None,
-                          prior_end=None, release_basis=None, guidance=None):
+                          prior_end=None, release_basis=None, guidance=None, previous_quarter=None, lesson_source=None):
     """The parent has verified the issuer, locked forecast, current filing and release dates."""
     if not positions_enabled("local"):
         return
@@ -547,6 +825,7 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
             st.session_state.pop(state, None)
             return
         receipt = operating.receipt if operating else None
+        claims = _operating_claims(entry, selected, operating, prior_end, year_ago, previous_quarter)
         amounts, rates = _release_numbers(figure.basis, choices)
         directions = dict(zip(("Assumption", "Alternative"), annual_predictions(entry), strict=True))
         directions.update((k, reported_yoy_direction(figure.basis, note[1])) for k, note in choices.items())
@@ -554,11 +833,25 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
         # Unselected claims can contradict the filing even when the owner only picked narrative text.
         aligned = figure.basis != "Revenues" or release_basis == "Revenue"
         prior = year_ago(entry) if aligned and year_ago and (rates or directions) else None
+        quarter_amounts, quarter_rates, quarter_directions = _sequential_claims(entry, choices)
+        amounts.update(quarter_amounts)
+        sequential = quarter_rates or quarter_directions
+        previous = previous_quarter(entry) if aligned and sequential and previous_quarter else None
+        lesson = revision = None
+        if (aligned and lesson_source and entry.lesson_ref and entry.before_lesson_usd
+                and Decimal(entry.before_lesson_usd) != figure.target
+                and any(k in amounts or k in rates or k in quarter_rates for k in selected)):
+            lesson = lesson_source(entry)
+            if lesson:
+                revision = ForecastRevision(Decimal(entry.before_lesson_usd), figure.target)
+            else:
+                st.caption("The earlier lesson could not be verified. Revision comparison withheld.")
         # Retain the manual selection, but invalidate a model choice if the release comparison changes.
-        scope = key, figure, anchor, choices, selected, receipt, prior, prior_end, release_basis, guidance
+        scope = (key, figure, anchor, choices, selected, receipt, prior, prior_end, release_basis, guidance, previous,
+                 claims, lesson)
         ticket = sha256(repr(scope).encode()).hexdigest()[:24]
-        previous, answer = st.session_state.get(state, (None, None))
-        if previous != ticket:
+        previous_ticket, answer = st.session_state.get(state, (None, None))
+        if previous_ticket != ticket:
             st.session_state.pop(state, None)
             answer = None
         st.caption(f"Locked {figure.locked} · Expected {exact_usd(figure.target)} · "
@@ -571,7 +864,7 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
         different_periods = periods if all(periods) and periods[0] != periods[1] else ()
         wording = _selected_wording(st, entry, selected, periods)
         # Direct passage comparisons can survive even when the filing cannot serve as a reference.
-        if not aligned and (amounts or rates or directions):
+        if not aligned and (amounts or rates or directions or sequential):
             st.caption("The release revenue definition does not match Revenues. Check the wording and sources "
                        "before comparing these claims with the filing.")
         rate_conflicts, direction_conflicts = {}, {}
@@ -585,28 +878,61 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
             if prior and (directions or _rate_base(figure, prior) is not None):
                 st.link_button(f"Prior 10-Q · {prior.period.start} to {prior.period.end}", prior.period.source_url,
                                key=key + "-prior-rate")
+        quarter_conflicts = {}
+        if aligned and sequential:
+            if previous:
+                if (before := previous.figures.get(entry.basis)) is not None:
+                    if check := sequential_reasoning(entry, before, reported=figure.reported):
+                        st.text(check, width="stretch")
+                quarter_conflicts = _check_rates(st, figure, quarter_rates, previous, selected=selected, sequential=True)
+                quarter_conflicts.update(_check_directions(st, figure, quarter_directions, previous, selected,
+                                                            sequential=True))
+                st.link_button(f"Previous quarter · 10-Q · {previous.period.start} to {previous.period.end}",
+                               previous.period.source_url, key=key + "-previous-quarter")
+            else:
+                st.caption("No comparable adjacent 10-Q verified. Check the release history, measure and whether "
+                           "the previous quarter was filed before forecast lock. Sequential claims remain open.")
         amount_conflicts = _check_amounts(st, figure, amounts, selected) if aligned else {}
         conflicts = {code: " · ".join(group[code] for group in (amount_conflicts, rate_conflicts) if code in group)
                      for code in choices if code in amount_conflicts or code in rate_conflicts}
         conflicts.update(direction_conflicts)
-        unresolved = (_check_precision(st, figure, selected, amounts, rates, prior, guidance=guidance)
-                      if aligned else set())
+        for code, issue in quarter_conflicts.items():
+            conflicts[code] = (conflicts[code] + " · " if code in conflicts else "") + "QoQ · " + issue
+        unresolved, revisions = set(), {}
+        if aligned:
+            unresolved, revisions = _check_precision(st, figure, selected, amounts, rates, prior, guidance=guidance,
+                                                     quarter_rates=quarter_rates, previous=previous, revision=revision)
+        if revisions:
+            st.link_button(f"Earlier lesson · 10-Q ended {lesson[0].entry.end}", lesson[2], key=key + "-lesson")
         base = _rate_base(figure, prior)
-        pairs, omitted, flagged = _passage_differences(selected, amounts, rates, before=base)
+        quarter_base = _rate_base(figure, previous)
+        pairs, omitted, flagged = _passage_differences(selected, amounts, rates, before=base,
+                                                      quarter_rates=quarter_rates, previous=quarter_base)
+        windows = (("YoY", "year-over-year", prior, rates, directions),
+                   ("QoQ", "quarter-over-quarter", previous, quarter_rates, quarter_directions))
+        implied, opposing, contrary = _direction_checks(st, figure, choices, selected, amounts, omitted, windows)
         if pairs:
             columns = ("Passages", "Measure", "First interval", "Second interval")
             st.html(view._wrap(view._table("Selected release figures to reconcile", columns, pairs)))
             if any(row[1] == "USD vs implied USD" for row in pairs):
                 st.caption(f"The first passage states a dollar amount. The second implies one by applying its "
                            f"year-over-year rate to the verified year-ago figure of {exact_usd(base)}.")
+            if any(row[1] == "USD vs QoQ implied USD" for row in pairs):
+                st.caption(f"The second passage implies a dollar amount from the previous quarter’s "
+                           f"{exact_usd(quarter_base)} and its stated sequential rate.")
+            if any(row[1] == "Implied USD · YoY vs QoQ" for row in pairs):
+                st.caption(f"Both intervals describe the current quarter. The first uses last year’s "
+                           f"{exact_usd(base)} and the second uses the preceding quarter’s {exact_usd(quarter_base)}.")
             st.caption(f"{figure.label} · These passages differ beyond rounding. "
                        "Check the period, scope and definitions "
                        "before deciding whether they conflict. Only verified filings score the forecast.")
         _operating_contrast(st, entry, selected, operating)
+        private_conflicts = _check_operating_claims(st, operating, claims, key)
         _outside_selection(st, entry, choices, selected, key, ticket, conflicts, omitted)
         question = _manual_challenge(wording, rate_conflicts, amount_conflicts=amount_conflicts, pairs=pairs,
                                      direction_conflicts=direction_conflicts, unresolved=unresolved,
-                                     different_periods=different_periods)
+                                     different_periods=different_periods, opposing=opposing, sequential=quarter_conflicts,
+                                     revisions=revisions)
         st.text("Manual check · " + question, width="stretch")
         held = [code for code, (_, text, _) in selected.items() if _outlook_only(text)]
         if held:
@@ -625,17 +951,28 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
             question, follow_up = _TESTS[test]
             st.markdown(f"**Passage to question · {code}**")
             st.caption(_selection_check(code, wording, different_periods=different_periods))
-            others = [k for k in choices if frozenset((code, k)) in flagged]
-            if others:
-                note = (f"Local check · Passage {code} differs from {', '.join(others)} beyond rounding. "
+            if code in private_conflicts:
+                st.caption(f"Passage {code} differs from the direction in your private readings. "
+                           "Check the operating sources before relying on this passage.")
+            for other, detail in implied.get(code, ()):
+                outside_note = f" Outside your selection · {other}." if other not in selected else ""
+                st.caption(f"Local check · {detail}.{outside_note} Compare both sources before relying on the wording.")
+            numbers = [k for k in choices if frozenset((code, k)) in flagged]
+            opposite, window = contrary.get(code, ((), ""))
+            for others, issue in ((numbers, "differs from {} beyond rounding"),
+                                  (opposite, f"states the opposite {window} direction to {{}}")):
+                if not others:
+                    continue
+                note = (f"Local check · Passage {code} {issue.format(', '.join(others))}. "
                         "Compare the period, scope and units at the original sources.")
-                outside = [k for k in others if k not in selected]
-                if outside:
-                    note += f" Outside your selection · {', '.join(outside)}. Only the local check used these."
+                if unseen := [k for k in others if k not in selected]:
+                    note += f" Outside your selection · {', '.join(unseen)}. Only the local check used these."
                 st.caption(note)
             if code in conflicts:
                 stated = "amount" if code in amount_conflicts else "percentage"
-                if code in direction_conflicts:
+                if code in quarter_conflicts:
+                    stated = ("amount and " if code in amount_conflicts else "") + "quarter-over-quarter claim"
+                elif code in direction_conflicts:
                     stated = "year-over-year direction"
                 elif code in amount_conflicts and code in rate_conflicts:
                     stated = "amount, percentage"
@@ -645,6 +982,12 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
                 outcome = "triggered" if entry.test_result(figure.reported) else "did not trigger"
                 st.caption(f"Local check · Passage {code} allows either outcome after rounding. "
                            f"The 10-Q {outcome} your review condition. The model did not receive that condition.")
+            if revisions.get(code) == "Rounding unresolved":
+                st.caption(f"Local check · Passage {code} cannot settle which estimate was closer. "
+                           "Use the 10-Q comparison above, including any tie.")
+            elif code in revisions:
+                st.caption(f"Local check · Passage {code} gives a different revision outcome from the 10-Q. "
+                           "Reconcile the source before judging the revision.")
             st.text(f"Open question · {question}\nNext test · {follow_up}", width="stretch")
             st.caption("The model picked a passage and a question from a fixed list. "
                        "Whether the passage challenges your assumption remains for you to verify.")

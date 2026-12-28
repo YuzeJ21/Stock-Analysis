@@ -121,22 +121,25 @@ def load_test_reviews(root, *, kpi=False):
         return _read(fd, hypotheses._read(fd)[0], kpi=kpi)
 
 
-def save_kpi_review(root, row, hit, interpretation, *, evidence_sha256, profile_revision, history_revision, revision,
-                    monitor_revision):
+def kpi_evidence_current(root, fd, reading, now, monitor_revision):
+    """Check all local inputs under the writer's lock, including retained conflicting observations."""
     from src.holdings_dashboard import FILING_MAX_AGE
 
+    if (not preferences_current(fd, reading.preference_revision) or monitor_cache_revision(fd, "local") != monitor_revision
+            or not reading.accepted <= reading.checked_at <= now or now - reading.checked_at > FILING_MAX_AGE):
+        return False
+    snapshots = list_research_contexts(profile_key="local", ticker=reading.identity[0], sec_cik=reading.identity[1],
+                                       project_root=root, limit=MAX_SNAPSHOTS_PER_SCOPE)
+    return tuple(s["snapshot_sha256"] for s in snapshots) == (reading.snapshot_digest, *reading.retained_digests)
+
+
+def save_kpi_review(root, row, hit, interpretation, *, evidence_sha256, profile_revision, history_revision, revision,
+                    monitor_revision):
     if kpi_digest(row, hit) != evidence_sha256:
         raise ValueError(_BAD)
 
     def record(fd, now):
-        if (not preferences_current(fd, hit.preference_revision) or monitor_cache_revision(fd, "local") != monitor_revision
-                or not hit.accepted <= hit.checked_at <= now
-                or now - hit.checked_at > FILING_MAX_AGE):
-            raise ValueError(_BAD)
-        # A second tab can add a conflicting observation while the owner is reviewing this one.
-        snapshots = list_research_contexts(profile_key="local", ticker=hit.identity[0], sec_cik=hit.identity[1],
-                                           project_root=root, limit=MAX_SNAPSHOTS_PER_SCOPE)
-        if tuple(s["snapshot_sha256"] for s in snapshots) != (hit.snapshot_digest, *hit.retained_digests):
+        if not kpi_evidence_current(root, fd, hit, now, monitor_revision):
             raise ValueError(_BAD)
         return KpiReview(row.saved_at, *hit.identity, evidence_sha256, interpretation, now.isoformat(),
                          hit.accepted.isoformat(), hit.detail)

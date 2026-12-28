@@ -10,12 +10,16 @@ from src.holdings_events import _MARKET
 from src.holdings_sessions import close_time
 from src.holdings_valuation import EPS_CONFLICT, valuation_row
 from src.holdings_valuation_bridge import (
-    _consistent_references, _dated, _ordinary_share, _retained, annual_pair_conflict, compare_annual_pe, fixed_price_eps,
-    closing_price_conflict, same_eps_split_history,
+    _consistent_references, _dated, _ordinary_share, _retained, annual_pair_conflict, compare_saved_annual_pe,
+    closing_price_conflict, fixed_price_eps, monitor_closes, monitor_price_conflict, monitor_split_conflict,
+    same_eps_split_history, saved_before_acceptance,
 )
 from src.observation_recency import CURRENT_MAX_AGE_DAYS
 from src.online_filing_context import same_filing_metadata, validated_filing_inventory
 from src.verified_workbench_evidence import _private_evidence_available
+
+
+_NEED_PRIOR = "Need an earlier close on the same EPS"
 
 
 def _point(issuer, save, today, inventory=None):
@@ -38,7 +42,7 @@ def _monitor_row(issuer, saves, *, today, inventory):
     return _monitor_data(issuer, saves, today=today, inventory=inventory)[0]
 
 
-def _monitor_data(issuer, saves, *, today, inventory):
+def _monitor_data(issuer, saves, *, today, inventory, check=None, prices=None):
     """Verify each save once, keeping annual changes out of the price-only range."""
     result = {"Company": issuer.ticker, "Latest close": "—", "Annual P/E": "—", "Change vs prior": "—",
               "Earlier P/E": "—", "Earlier closes": "—", "Review": "Save industry comparisons"}
@@ -55,13 +59,16 @@ def _monitor_data(issuer, saves, *, today, inventory):
     day, subject, filing = latest
     if (today - day).days > CURRENT_MAX_AGE_DAYS:
         return dict(result, Review=f"Refresh stale close · {day}"), []
-    if issue := closing_price_conflict(subject, saves[0]["context"]):
+    if issue := (closing_price_conflict(subject, saves[0]["context"]) or monitor_split_conflict(subject, subject, check)
+                 or monitor_price_conflict(subject, prices)):
         return dict(result, Review=issue), []
-    points = [(subject, filing, saves[0]["context"])]
+    points = [(subject, filing, saves[0])]
     multiple = subject["multiple"]
     closes = {day: multiple}
+    quotes = {day: subject["price"]}
     split_gap = False
     quote_conflicts = set()
+    monitor_conflicts = {}
     conflicts = set()
     for save in saves[1:10]:
         candidate, prior_disputes = _point_review(issuer, save, today, None)
@@ -73,19 +80,22 @@ def _monitor_data(issuer, saves, *, today, inventory):
         earlier, other, anchor = candidate
         if earlier > day:
             return dict(result, Review="Latest save has an older close"), []
-        points.append((other, anchor, save["context"]))
+        points.append((other, anchor, save))
         if (not same_filing_metadata(filing, anchor) or subject["eps"] != other["eps"]
                 or subject["period_start"] != other["period_start"]):
             if filing["accession"] == anchor["accession"]:
                 conflicts.add(earlier)
             continue
-        if earlier in closes and closes[earlier] != other["multiple"]:
+        if earlier in closes and (closes[earlier] != other["multiple"] or quotes[earlier] != other["price"]):
             return dict(result, Review=f"Conflicting closes · {earlier}"), []
         if closing_price_conflict(other, save["context"]):
             quote_conflicts.add(earlier)
+        if issue := monitor_price_conflict(other, prices):
+            monitor_conflicts[earlier] = issue
         if not same_eps_split_history(other, subject):
             split_gap = True
         closes[earlier] = other["multiple"]
+        quotes[earlier] = other["price"]
 
     if day in conflicts:
         return dict(result, Review=f"Conflicting annual figures · {day}"), []
@@ -98,10 +108,13 @@ def _monitor_data(issuer, saves, *, today, inventory):
         return dict(result, Review=f"Conflicting annual figures · {max(conflicts)}"), []
     if quote_conflicts:
         return dict(result, Review=f"Conflicting closing prices for {max(quote_conflicts)}"), []
+    if monitor_conflicts:
+        # The range includes this quote. A separately selected filing interval may not.
+        return dict(result, Review=monitor_conflicts[max(monitor_conflicts)]), points
     if split_gap:
         return dict(result, Review="Check split history before comparing saved P/E"), points
     if not closes:
-        return dict(result, Review="Need an earlier close on the same EPS"), points
+        return dict(result, Review=_NEED_PRIOR), points
     previous = max(closes)
     result["Change vs prior"] = f"{multiple - closes[previous]:+.2f}×"
     if len(closes) == 1:
@@ -114,20 +127,31 @@ def _monitor_data(issuer, saves, *, today, inventory):
     return dict(result, Review=f"{position} earlier range"), points
 
 
-def _filing_change(points, inventory, status):
+def _evidence(points):
+    return [(subject, filing, save["context"]) for subject, filing, save in points]
+
+
+def _nearest_close(candidates, accepted):
+    # Resolve duplicate saves only within the nearest date. Keep all copies for conflict checks.
+    return max(candidates, key=lambda p: (p[0]["price_date"], saved_before_acceptance(p[2], accepted)))
+
+
+def _filing_change(points, inventory, status, *, check=None, prices=None):
     if not points:
         return None, ""
-    right, _, after = points[0]
-    earlier = [(subject, anchor, context) for subject, anchor, context in points[1:]
-               if subject["period_end"] < right["period_end"] and subject["price_date"] < right["filed"]]
+    right, annual, after = points[0]
+    earlier = [p for p in points[1:]
+               if p[0]["period_end"] < right["period_end"] and p[0]["price_date"] < right["filed"]]
     if not earlier:
         return None, ""
     if status != "Checked":
         return None, f"{status} · Refresh the SEC check in Overview."
-    left, _, before = max(earlier, key=lambda item: item[0]["price_date"])
-    if conflict := annual_pair_conflict(before, after, points):
+    left, _, before = _nearest_close(earlier, _utc_timestamp(annual["accepted_at"]))
+    if issue := monitor_split_conflict(left, right, check) or monitor_price_conflict(left, prices):
+        return None, issue
+    if conflict := annual_pair_conflict(before["context"], after["context"], _evidence(points)):
         return None, conflict
-    change = compare_annual_pe(before, after, inventory)
+    change = compare_saved_annual_pe(before, after, inventory)
     if change.reason:
         return None, change.reason
     return (left, right, change), ""
@@ -138,6 +162,7 @@ def _quarter_change(points, inventory, status):
     if len(points) < 2 or status != "Checked" or not inventory:
         return None
     right, annual, after = points[0]
+    after = after["context"]
     quarter = inventory["latest"]["quarterly"]
     if (not quarter or quarter["form"] != "10-Q" or quarter["amendment"]
             or quarter["period_end"] <= right["period_end"]):
@@ -148,8 +173,9 @@ def _quarter_change(points, inventory, status):
     candidates = [p for p in points[1:] if close_time(_iso_date(p[0]["price_date"])) <= accepted]
     if not candidates:
         return None
-    left, prior, before = max(candidates, key=lambda p: p[0]["price_date"])
-    if (_utc_timestamp(before["observed_at"]) >= accepted or not same_filing_metadata(prior, annual)
+    left, prior, save = _nearest_close(candidates, accepted)
+    before = save["context"]
+    if (not saved_before_acceptance(save, accepted) or not same_filing_metadata(prior, annual)
             or any(not packet["latest"]["quarterly"]
                    or not same_filing_metadata(packet["latest"]["quarterly"], quarter)
                    or not _retained(packet, quarter, kind="quarterly") or not _retained(packet, annual)
@@ -246,23 +272,60 @@ def _render_levels(st, changes, bands):
                    "The change reflects earnings alone. Check Overview for current alerts.")
 
 
+def _per_share(value, signed=False):
+    if 0 < abs(value) < Decimal("0.005"):
+        direction = ("down " if value < 0 else "up ") if signed else ""
+        return direction + "<$0.005"
+    if abs(value) == Decimal("0.005"):
+        return view.exact_usd(value, signed=signed)
+    return view.money(value, signed=signed)
+
+
 def _price_row(name, left, right):
     """Decompose the observed USD change using the unrounded P/E of the earlier close."""
-    def usd(value, signed=False):
-        if 0 < abs(value) < Decimal("0.005"):
-            direction = ("down " if value < 0 else "up ") if signed else ""
-            return direction + "<$0.005"
-        return view.money(value, signed=signed)
-
     with localcontext() as ctx:
         ctx.prec = 128
         start, end = (Decimal(str(row["price"])) for row in (left, right))
         old_eps, new_eps = (Decimal(str(row["eps"])) for row in (left, right))
         # Multiply first so an unchanged multiple has exactly zero effect.
         at_prior = start * new_eps / old_eps
-        return (name, f"{left['price_date']} · {usd(start)}", usd(at_prior),
-                f"{right['price_date']} · {usd(end)}", usd(at_prior - start, True),
-                usd(end - at_prior, True), usd(end - start, True))
+        return (name, f"{left['price_date']} · {_per_share(start)}", _per_share(at_prior),
+                f"{right['price_date']} · {_per_share(end)}", _per_share(at_prior - start, True),
+                _per_share(end - at_prior, True), _per_share(end - start, True))
+
+
+def _flat_multiple_row(name, left, right):
+    """Solve for the EPS at which the later price would leave the earlier P/E unchanged."""
+    from src.holdings_scenarios import scenario_rate
+
+    with localcontext() as ctx:
+        ctx.prec = 128
+        start, end = (Decimal(str(row["price"])) for row in (left, right))
+        old, new = (Decimal(str(row["eps"])) for row in (left, right))
+        # Compare products before division. Two recurring ratios can be exactly equal.
+        difference = new * start - old * end
+        multiple = "Higher" if difference < 0 else "Lower" if difference > 0 else "Unchanged"
+        return (name, scenario_rate((end - start) * 100 / start), scenario_rate((new - old) * 100 / old),
+                scenario_rate(difference * 100 / (old * start), " pp"), _per_share(old * end / start),
+                _per_share(new), _per_share(difference / start, True), multiple)
+
+
+def render_price_effects(st, changes, *, key, company_label="Holding"):
+    if not st.checkbox("Break down the price change per share and compare EPS growth", key=key):
+        return
+    rows = [_price_row(name, left, right) for (name, _), (left, right, _) in changes.items()]
+    columns = (company_label, "Prior close", "At prior P/E", "Latest close", "EPS effect", "P/E effect", "Change")
+    st.html(view._wrap(view._table("Price changes across annual filings", columns, rows)))
+    st.caption("USD per share. Apply the earlier P/E to the new annual EPS to isolate the earnings change. "
+               "The difference from that calculated price to the latest close is the P/E effect. "
+               "The two effects add to the price change before rounding. This does not establish causation.")
+    rows = [_flat_multiple_row(name, left, right) for (name, _), (left, right, _) in changes.items()]
+    columns = (company_label, "Price change", "EPS growth", "EPS growth − price change", "EPS for flat P/E",
+               "Filed EPS", "Filed − flat", "P/E now")
+    st.html(view._wrap(view._table("EPS at the earlier P/E", columns, rows)))
+    st.caption("Divide the latest saved close by the earlier unrounded P/E. Filed EPS below that amount "
+               "means P/E rose, even if price fell. Price change spans the saved closes. EPS growth spans "
+               "the two fiscal years. These are historical comparisons only.")
 
 
 def _render_changes(st, changes, gaps, bands):
@@ -283,13 +346,7 @@ def _render_changes(st, changes, gaps, bands):
         st.caption("The comparison uses the nearest verified saved close before the filing and the latest saved "
                    "close after it. First apply the later price to the earlier EPS, then update EPS. Other news "
                    "may affect the price over this interval.")
-        if st.checkbox("Break down the price change per share", key="hp-annual-price-change"):
-            rows = [_price_row(name, left, right) for (name, _), (left, right, _) in changes.items()]
-            columns = ("Holding", "Prior close", "At prior P/E", "Latest close", "EPS effect", "P/E effect", "Change")
-            st.html(view._wrap(view._table("Price changes across annual filings", columns, rows)))
-            st.caption("USD per share. Apply the earlier P/E to the new annual EPS to isolate the earnings change. "
-                       "The difference from that calculated price to the latest close is the P/E effect. "
-                       "The two effects add to the price change before rounding. This does not establish causation.")
+        render_price_effects(st, changes, key="hp-annual-price-change")
         for (name, _), (left, right, _) in changes.items():
             with st.container(horizontal=True):
                 for subject in (left, right):
@@ -302,7 +359,8 @@ def _render_changes(st, changes, gaps, bands):
         st.caption(gap)
 
 
-def render_valuation_monitor(st, issuers, history, *, inventories, today, profile_key, coverage=None, bands=None):
+def render_valuation_monitor(st, issuers, history, *, inventories, today, profile_key, coverage=None, bands=None,
+                             checks=None):
     """Local-only comparison. Never substitute an older version for the latest save."""
     if history is None or not issuers or profile_key != "local" or not _private_evidence_available():
         return
@@ -315,21 +373,25 @@ def render_valuation_monitor(st, issuers, history, *, inventories, today, profil
     for issuer in issuers:
         key = issuer.ticker, issuer.sec_cik
         inventory = (inventories or {}).get(key)
-        row, points = _monitor_data(issuer, history.get(key, ()), today=today, inventory=inventory)
+        check = (checks or {}).get(key)
+        prices = monitor_closes(issuer, check, today)
+        row, points = _monitor_data(issuer, history.get(key, ()), today=today, inventory=inventory,
+                                    check=check, prices=prices)
         rows.append(row)
         status = (coverage or {}).get(key, "Check needed")
-        if quarter := _quarter_change(points, inventory, status):
+        quarter = _quarter_change(points, inventory, status)
+        if quarter and not monitor_price_conflict(quarter[0], prices):
             quarters[issuer.ticker] = quarter
-        pair, reason = _filing_change(points, inventory, status)
+        pair, reason = _filing_change(points, inventory, status, check=check, prices=prices)
         if pair:
             changes[key] = pair
-            if row["Change vs prior"] == "—":
+            if row["Review"] == _NEED_PRIOR:
                 row["Review"] = "New annual filing · see effects below"
         elif reason:
             gaps.append(f"{issuer.ticker} · P/E change unavailable. {reason}")
-        elif status == "Checked" and (effect := fixed_price_eps(points, inventory)):
+        elif status == "Checked" and (effect := fixed_price_eps(_evidence(points), inventory)):
             fixed[issuer.ticker] = points[0][0], effect
-            if row["Change vs prior"] == "—":
+            if row["Review"] == _NEED_PRIOR:
                 row["Review"] = "One close · see EPS effect below"
     if any(row["Annual P/E"] != "—" for row in rows):
         st.dataframe(rows, hide_index=True)

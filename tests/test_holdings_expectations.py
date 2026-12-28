@@ -353,6 +353,34 @@ def test_written_forecast_checks_signed_amount_range_and_actual_without_supplyin
     assert not year_ago_reasoning(replace(row, reason="Net income will grow.", alternative="Margins will fall YoY."), prior)
 
 
+def test_opposing_prediction_can_fit_a_range_without_firing_the_review_rule():
+    from src.holdings_forecast_revision import sequential_reasoning, year_ago_reasoning
+
+    base = replace(ENTRY, low_usd="-5", high_usd="15", review_when="Below", review_usd="-3",
+                   reason="Net income will grow YoY.", alternative="Net income will fall YoY.")
+    zero = Decimal("0")
+    note = year_ago_reasoning(base, zero)
+    assert "Alternative without review" in note and "−$3.00 up to but excluding $0.00" in note
+    assert "Filed inside" in year_ago_reasoning(base, zero, reported=Decimal("-3"))
+    for outcome in ("0", "-3.01", "4"):
+        assert "Alternative without review" not in year_ago_reasoning(base, zero, reported=Decimal(outcome))
+    # Equality never triggers a strict review. One endpoint alone can remain eligible.
+    single = replace(base, review_when="Above", review_usd="-5")
+    assert "only −$5.00" in year_ago_reasoning(single, zero)
+    assert "−$5.00 through −$2.00" in year_ago_reasoning(replace(single, review_usd="-2"), zero)
+    for row in (replace(base, review_usd="0"), replace(single, review_usd="-6"),
+                replace(base, review_when="", review_usd=""), replace(base, low_usd="", high_usd=""),
+                replace(base, alternative=base.reason), replace(base, alternative="Net income will fall QoQ."),
+                replace(base, reason="Segment net income will rise YoY.")):
+        assert "Alternative without review" not in year_ago_reasoning(row, zero)
+    rising = replace(base, reason="Net income will fall QoQ.", alternative="Net income will rise sequentially.",
+                     review_when="Above", review_usd="2")
+    assert "above −$4.00 through $2.00" in sequential_reasoning(rising, Decimal("-4"))
+    assert "Filed inside" in sequential_reasoning(rising, Decimal("-4"), reported=Decimal(2))
+    assert "Alternative without review" not in sequential_reasoning(rising, Decimal(2))
+    assert "Alternative without review" not in sequential_reasoning(rising, Decimal(-10), reported=Decimal(-6))
+
+
 def test_forecast_preview_keeps_written_direction_aligned_through_lock(tmp_path, monkeypatch):
     import test_online_research_tools
     import test_reported_earnings
@@ -370,6 +398,10 @@ def test_forecast_preview_keeps_written_direction_aligned_through_lock(tmp_path,
     app.text_input[0].set_value("12")
     app.text_input[1].set_value("Net income will rise YoY.")
     app.text_input[2].set_value("Net income will fall YoY.")
+    next(w for w in app.selectbox if w.label == "Revisit if reported amount is").select("Below")
+    app.text_input[3].set_value("11")
+    app.text_input[-2].set_value("10")
+    app.text_input[-1].set_value("14")
 
     def submit(label):
         next(b for b in app.button if b.label == label).click().run()
@@ -377,11 +409,13 @@ def test_forecast_preview_keeps_written_direction_aligned_through_lock(tmp_path,
 
     submit("Preview before locking")
     assert any("Assumption Up" in t.value and "Estimate Down" in t.value and "disagree" in t.value for t in app.text)
+    assert any("$11.00 up to but excluding $13.00" in t.value for t in app.text)
     app.text_input[1].set_value("Net income will fall YoY.")
     submit("Save my expectation")
     assert not _path(tmp_path).exists() and "Preview before locking" in _text(app)
     submit("Preview before locking")
     assert any("cannot distinguish" in t.value for t in app.text)
+    assert not any("Alternative without review" in t.value for t in app.text)
     app.text_input[2].set_value("Net income will grow YoY.")
     submit("Save my expectation")
     assert not _path(tmp_path).exists()
@@ -390,6 +424,69 @@ def test_forecast_preview_keeps_written_direction_aligned_through_lock(tmp_path,
     submit("Save my expectation")
     locked, = review.expectations(tmp_path)[0]
     assert locked.reason == "Net income will fall YoY." and locked.alternative == "Net income will grow YoY."
+
+
+def test_sequential_draft_checks_an_adjacent_loss_and_rechecks_the_source_and_prediction_at_lock(
+        tmp_path, monkeypatch):
+    import test_online_research_tools
+    import test_reported_earnings
+    from test_holdings_earnings_review import _retained
+    from test_holdings_event_estimates import LOCKED
+
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: LOCKED)
+    monkeypatch.setattr(test_online_research_tools, "NOW", LOCKED)
+    monkeypatch.setattr(test_reported_earnings, "NOW", LOCKED)
+
+    def previous(facts, filings):
+        accession = "0000001234-26-000038"
+        filings.append(_filing("2026-03-31", "2026-05-01", accession, "10-Q"))
+        for concept in ("Revenues", "OperatingIncomeLoss", "NetIncomeLoss"):
+            rows = facts[concept]["units"]["USD"]
+            rows.append(dict(rows[0], start="2026-01-01", end="2026-03-31", filed="2026-05-01",
+                             accn=accession, fy=2026, val=-4 if concept == "NetIncomeLoss" else 100))
+
+    context = _context(previous)
+    saved = _snapshot(context)
+    app = _open(tmp_path, LOCKED.date(), {KEY: saved})
+    app.session_state["inventories"] = {KEY: context["filing_inventory"]}
+    app.date_input[0].set_value(date(2026, 4, 1))
+    app.date_input[1].set_value(date(2026, 6, 30)).run()
+    app.text_input[0].set_value("-6")
+    app.text_input[1].set_value("Net income will rise QoQ.")
+    app.text_input[2].set_value("Net income will fall YoY.")
+    app.text_input[-2].set_value("-8")
+    app.text_input[-1].set_value("-5")
+
+    def submit(label):
+        next(b for b in app.button if b.label == label).click().run()
+        assert not app.exception
+
+    submit("Preview before locking")
+    note, = [t.value for t in app.text if "QoQ from" in t.value]
+    assert "−$4.00" in note and "Estimate Down" in note and "Assumption Up" in note
+    assert "excludes an increase" in note and "Alternative" not in note
+    assert any("YoY from" in t.value and "Alternative Down" in t.value and "Assumption" not in t.value
+               for t in app.text)
+    assert any("2026-03-31" in b.proto.label and "000000123426000038" in b.proto.url
+               for b in app.get("link_button"))
+    app.text_input[1].set_value("Net income will fall sequentially.")
+    submit("Save my expectation")
+    assert not _path(tmp_path).exists()
+    submit("Preview before locking")
+    assert any("QoQ from" in t.value and "Assumption Down" in t.value for t in app.text)
+    changed = _context(previous)
+    changed["business_trend"]["reported_earnings"]["quarterly:2026-03-31"]["fields"]["net_income"]["value"] = -7
+    app.session_state["snapshots"] = {KEY: _retained(saved, changed)}
+    submit("Save my expectation")
+    assert not _path(tmp_path).exists() and app.text_input[0].value == "-6"
+    submit("Preview before locking")
+    assert not any("QoQ from" in t.value for t in app.text)
+    assert any("adjacent" in c.value for c in app.caption)
+    assert any("YoY from" in t.value for t in app.text)
+    submit("Save my expectation")
+    saved_entry, = review.expectations(tmp_path)[0]
+    assert saved_entry.reason == "Net income will fall sequentially."
 
 
 def test_year_ago_amount_in_a_standalone_preview_must_still_match_at_lock(tmp_path, monkeypatch):

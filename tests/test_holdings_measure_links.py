@@ -203,6 +203,47 @@ def test_personal_condition_uses_exact_boundaries_and_never_substitutes_a_later_
     assert historical.receipt != evaluate(entry, (first,), (actual,)).receipt
 
 
+def test_guidance_replay_changes_only_the_bound_used_by_the_owner_and_never_bridges_missing_evidence(linked):
+    from src.holdings_operating_test import _revision_comparison, evaluate
+    from test_holdings_business_store import READING
+
+    _, first, _ = linked
+    entry = replace(TARGET, reason="Funding offsets churn.", measure_ref=guidance.measure_reference(first),
+                    measure_rule="ceiling")
+    revision = replace(first, published="2026-08-10", saved_at="2026-08-15T12:00:00Z", high="0.000001")
+    latest = replace(READING, start=first.start, end=first.end, published="2026-10-01",
+                     saved_at="2026-10-02T12:00:00Z", amount="0.000001")
+    prior = replace(latest, saved_at="2026-10-01T12:00:00Z", amount="-21")
+
+    def replay(*updates, readings=(prior, latest), rule="ceiling"):
+        locked = replace(entry, measure_rule=rule)
+        result = evaluate(locked, (first, *updates), readings)
+        before = result.receipt, result.met
+        rows, _ = _revision_comparison(locked, result)
+        assert (result.receipt, result.met) == before
+        return rows
+
+    changed = ("Latest", "0.000001 million USD", "Missed", "Met")
+    assert replay(revision) == [("Previous", "−21 million USD", "Met", "Met"), changed]
+    assert replay(revision, rule="range") == [("Previous", "−21 million USD", "Missed", "Missed"), changed]
+    assert replay(replace(revision, high="-1"), readings=(replace(latest, amount="0"),)) == [
+        ("Latest", "0 million USD", "Met", "Missed")]
+    assert not replay(revision, rule="floor")
+    assert not replay()
+    assert not replay(revision, readings=())
+    assert not replay(revision, readings=(prior, replace(latest, definition="New basis.")))
+    changed_basis = replace(prior, unit="Percent", saved_at="2026-10-01T13:00:00Z")
+    assert replay(revision, readings=(prior, changed_basis, latest)) == [changed]
+    assert not replay(replace(revision, definition="Different measure."))
+    assert not replay(replace(revision, saved_at="2026-09-30T00:00:00Z"))
+    for published in ("2026-06-14", "2026-06-15"):
+        assert not replay(replace(revision, published=published))
+    withdrawn = replace(first, published="2026-07-01", saved_at="2026-07-02T12:00:00Z",
+                        low="", high="", withdrawn=True)
+    assert not replay(withdrawn)
+    assert not replay(withdrawn, revision)
+
+
 def test_correction_history_respects_issuer_period_and_cutoff_without_changing_current_receipt(linked):
     from datetime import datetime
 
@@ -267,6 +308,97 @@ def test_preview_compares_the_operating_threshold_to_a_private_reading_even_with
     _submit(app)
     assert app.success and forecasts.expectations(tmp_path)[0][0].measure_rule == "floor"
     assert "minus eighteen" not in _path(tmp_path).read_text()
+
+
+def test_preview_repeats_prior_changes_from_the_current_baseline_and_rechecks_older_sources(tmp_path, linked):
+    from src.personal_research_list import load_research_list
+    from test_holdings_business_store import READING
+    from test_holdings_estimate_accuracy import _summary
+
+    clock, target, _ = linked
+    profile = _load(tmp_path, load_research_list("local", project_root=tmp_path))
+
+    def save(year, amount, **updates):
+        row = replace(READING, start=f"{year}-07-01", end=f"{year}-09-30", published=f"{year}-11-01",
+                      amount=amount, source=f"https://example.org/year-{year}", saved_at=clock[0].isoformat(),
+                      excerpt=f"Net deposits of {amount} million.")
+        store.save_reading(tmp_path, replace(row, **updates), profile_revision=profile.revision,
+                           revision=store.load_readings(tmp_path)[1])
+        clock[0] += timedelta(seconds=1)
+
+    save(2023, "-32")
+    save(2024, "-30")
+    save(2025, "-24")
+    app = _draft(tmp_path)
+    app.text_input[1].set_value("Deposits stabilize.")
+    _choices(app).select((guidance.measure_reference(target), "floor"))
+
+    def preview():
+        _submit(app, preview=True)
+        return _summary(app, "Past operating changes against my draft")
+
+    rows = preview()
+    assert rows == [
+        ["Year ago", "2024-09-30", "2025-09-30", "+6 million USD", "−24 million USD", "−18 million USD", "Met"],
+        ["Year ago", "2023-09-30", "2024-09-30", "+2 million USD", "−24 million USD", "−22 million USD", "Missed"]]
+    assert any(b.proto.url == "https://example.org/year-2023" for b in app.get("link_button"))
+    save(2023, "-32", source="https://example.org/rechecked")
+    _submit(app)
+    assert "Guidance changed" in _text(app) and not _path(tmp_path).exists()
+    assert preview() == rows and any(b.proto.url == "https://example.org/rechecked" for b in app.get("link_button"))
+    save(2024, "-30", definition="Includes transfers between accounts.")
+    _submit(app)
+    assert not _path(tmp_path).exists() and not preview()
+    assert _summary(app, "Operating change implied by my test")[1][-1] == "Must rise"
+    _submit(app)
+    assert app.success and forecasts.expectations(tmp_path)[0][0].usd == TARGET.usd
+    assert "example.org" not in _path(tmp_path).read_text()
+
+
+def test_repeated_changes_preserve_percentage_points_and_reject_impossible_counts():
+    from src.holdings_operating_test import _change_rows, _preview_baselines
+    from test_holdings_business_store import READING
+
+    target = replace(_outlook(), low="9", high="10", unit="Percent")
+    base = replace(READING, unit="Percent", amount="11")
+    before = replace(base, start="2025-10-01", end="2025-12-31", amount="12")
+    tied = replace(before, amount="13", saved_at=LOCKED.isoformat())
+
+    def rows(rule, current=target, observations=(before, base, tied)):
+        _, cases = _preview_baselines(current, observations, LOCKED)
+        return _change_rows(current, rule, cases)
+
+    assert rows("range") == [["Prior quarter", before.end, base.end, "−1 pp", "11%", "10%", "Met"]]
+    assert rows("ceiling")[0][-1] == "Met"
+    assert rows("ceiling", observations=(replace(before, amount="11.999999"), base))[0][-2:] == ["10.000001%", "Missed"]
+    assert not rows("floor", observations=(replace(before, sec_cik="0000005678"), base))
+    count = replace(target, unit="Count")
+    assert rows("ceiling", count, (replace(before, unit="Count", amount="23"), replace(base, unit="Count")))[0][-2:] == [
+        "Below zero", "—"]
+
+
+def test_preview_stops_at_four_quarterly_changes_and_keeps_annual_changes_independent():
+    from src.holdings_operating_test import _change_rows, _preview_baselines
+    from test_holdings_business_store import READING
+
+    def quarter(year, number, amount):
+        start = f"{year}-{3 * number - 2:02d}-01"
+        end = f"{year}-" + ("03-31", "06-30", "09-30", "12-31")[number - 1]
+        return replace(READING, start=start, end=end, published=end, amount=str(amount))
+
+    target = _outlook()
+    earlier = [quarter(2024, 2, -18), quarter(2024, 4, -40), quarter(2025, 1, -39), quarter(2025, 2, -23),
+               quarter(2025, 3, -21), quarter(2025, 4, -25), quarter(2026, 1, -22)]
+
+    def replay(items):
+        _, changes = _preview_baselines(target, items, LOCKED)
+        return _change_rows(target, "floor", changes)
+
+    rows = replay(earlier)
+    assert [row[3] for row in rows] == ["+3 million USD", "−4 million USD", "+2 million USD",
+                                        "+16 million USD", "−5 million USD"]
+    assert rows[-1][4:] == ["−23 million USD", "−28 million USD", "Missed"]
+    assert replay(earlier[:4] + earlier[5:]) == [rows[0], rows[-1]]
 
 
 def test_operating_changes_use_exact_boundaries_and_only_readings_known_before_lock():
@@ -350,6 +482,9 @@ def test_preview_recalls_comparable_operating_assumptions_and_rechecks_sources_a
     rows = preview()
     assert len(rows) == 1 and all(s in rows[0] for s in (prior.end, "at least −20 million USD", "4 million USD",
                                                        "Condition met", "$10.00", "$13.00", "USD 2 above my range"))
+    assert "Would miss" in rows[0]
+    assert "Draft condition · at least 10 million USD" in _text(app)
+    assert "Met then, would miss now · 1" in _text(app)
     assert "operating condition held" in _text(app)
     assert any(w.proto.url == first.source and "Earlier target" in w.label for w in app.get("link_button"))
     corrected = replace(actual, source="https://example.org/corrected", saved_at=NOW.isoformat())

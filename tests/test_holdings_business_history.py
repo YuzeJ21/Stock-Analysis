@@ -467,6 +467,26 @@ def test_unit_effects_match_the_two_quarters_and_keep_dollar_totals_exact():
     assert not _unit_bridge((flows[0], replace(flows[1], amount="-1"), *flows[2:]), annual=True)
 
 
+def test_volume_to_match_earlier_dollars_uses_unrounded_averages_and_positive_flows():
+    from src.holdings_business_history import _flat_dollars, _unit_bridge
+
+    sales, jobs, prior, old = _flows()
+
+    def compare(current, earlier="100", count="1200000"):
+        pair = (replace(sales, amount=current), replace(jobs, amount=count), replace(prior, amount=earlier), old)
+        return _flat_dollars(_unit_bridge(pair, annual=False))
+
+    assert compare("108") == ("1,111,111.11", "+11.11%", "+20.00%", "+8.89 pp")
+    assert compare("96") == ("1,250,000.00", "+25.00%", "+20.00%", "−5.00 pp")
+    assert compare("100") == ("1,200,000.00", "+20.00%", "+20.00%", "0.00 pp")
+    assert compare("120", count="900000") == ("750,000.00", "−25.00%", "−10.00%", "+15.00 pp")
+    assert compare("99.999999")[-1] == "down <0.005 pp"
+    assert compare("100.000001")[-1] == "up <0.005 pp"
+    assert compare("10000000000", "0.000001", "1")[0] == "<0.01"
+    for amount in ("-10", "0"):
+        assert compare(amount) is None and compare("100", amount) is None
+
+
 def test_unit_replay_requires_a_complete_baseline_strictly_before_each_forecast():
     from decimal import Decimal
 
@@ -614,10 +634,14 @@ def test_unit_review_uses_the_selected_sources_and_clears_on_correction(tmp_path
         assert not app.exception
         return "".join(h.proto.body for h in app.get("html") if "Volume and dollars per unit" in h.proto.body)
 
+    def threshold():
+        return "".join(h.proto.body for h in app.get("html") if "Activity needed to match earlier dollars" in h.proto.body)
+
     label = "Compare these measures as dollars per unit"
-    assert not bridge()
+    assert not bridge() and not threshold()
     _control(app.checkbox, label).check().run()
     assert all(s in bridge() for s in ("1,200,000", "$100.00", "$90.00", "Service revenue", "Jobs"))
+    assert all(s in threshold() for s in ("1,111,111.11", "+11.11%", "+20.00%", "+8.89 pp"))
     assert any(all(s in t.value for s in ("+$20,000,000.00", "−$12,000,000.00", "+$8,000,000.00"))
                for t in app.text)
     assert all(any(r.excerpt in t.value for t in app.text) for r in original[0])
@@ -629,11 +653,12 @@ def test_unit_review_uses_the_selected_sources_and_clears_on_correction(tmp_path
     save(replace(sales, amount="120", excerpt="Corrected revenue was USD 120 million."))
     app.session_state.now = clock[0]
     app.run()
-    assert not bridge()
+    assert not bridge() and not threshold()
     _control(app.selectbox, "Compare with another measure").select("Jobs").run()
     assert not _control(app.checkbox, label).value
     _control(app.checkbox, label).check().run()
     assert "$90.00" not in bridge() and "$120,000,000.00" in bridge()
+    assert "1,000,000.00" in threshold() and "0.00%" in threshold() and "+11.11%" not in threshold()
 
 
 def test_pair_review_shows_each_source_and_correction_but_cannot_change_positions(tmp_path, owner):

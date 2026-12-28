@@ -234,9 +234,58 @@ def crossed_boundary(row, earlier, updated):
     return (old, "inside") if new is None else (new, "outside")
 
 
+@dataclass(frozen=True)
+class _GuidanceReversal:
+    earlier: Decimal
+    updated: Decimal
+    low: Decimal
+    high: Decimal
+
+    @property
+    def direction(self):
+        return "below to above" if self.updated > self.high else "above to below"
+
+    @property
+    def edge(self):
+        return ("upper", self.high) if self.updated > self.high else ("lower", self.low)
+
+    def preview(self):
+        # To beat all references, the strictest midpoint is with the last bound crossed.
+        name, edge = self.edge
+        side = "above" if self.updated > edge else "below"
+        threshold = view.exact_usd((self.updated + edge) / 2)
+        return (f"Moved from {self.direction} guidance. The draft beats your recalled amount and both "
+                f"bounds only {side} {threshold} of revenue. At that amount it ties the {name} bound.")
+
+    def result(self, reported):
+        recall, low, high, lock = (abs(reported - amount) for amount in
+                                   (self.earlier, self.low, self.high, self.updated))
+        name, edge = self.edge
+        closer = lock < min(recall, low, high)
+        if closer:
+            verdict = "Closer than all three"
+        elif lock == abs(reported - edge):
+            verdict = f"Tied the {name} bound"
+        else:
+            verdict = f"The {name} bound was closer than the locked estimate"
+        return closer, (f"Absolute errors · Recalled {view.exact_usd(recall)} · Lower bound {view.exact_usd(low)} · "
+                        f"Upper bound {view.exact_usd(high)} · Locked {view.exact_usd(lock)} · {verdict}")
+
+
+def guidance_reversal(row, earlier, updated):
+    if row and not row.withdrawn:
+        low, high = Decimal(row.low), Decimal(row.high)
+        if min(earlier, updated) < low < high < max(earlier, updated):
+            return _GuidanceReversal(earlier, updated, low, high)
+    return None
+
+
 def _draft_boundary(draft, guide, target):
     if draft.before_lesson_usd:
-        crossing = crossed_boundary(guide, Decimal(draft.before_lesson_usd), target)
+        earlier = Decimal(draft.before_lesson_usd)
+        if reversal := guidance_reversal(guide, earlier, target):
+            return reversal.preview()
+        crossing = crossed_boundary(guide, earlier, target)
         if crossing:
             bound, side = crossing
             intro = f"Moved {side} guidance at {view.exact_usd(bound)}. "
@@ -366,12 +415,63 @@ def _error_comparison(actual, target, boundary):
     return difference, result
 
 
-def _draft_examples(st, draft, latest, rows, history):
-    boundary = _outside_boundary(latest, Decimal(draft.usd))
-    if boundary is None and not draft.low_usd:
+def inside_midpoint(row, target):
+    """The range midpoint is a calculated reference, including when the estimate is at a bound."""
+    if row and not row.withdrawn and Decimal(row.low) <= target <= Decimal(row.high):
+        return (Decimal(row.low) + Decimal(row.high)) / 2
+
+
+def _inside_test(row, target, actual=None):
+    midpoint = inside_midpoint(row, target)
+    if midpoint is None:
+        return ""
+    if target == midpoint:
+        return f"My estimate is the same as the calculated midpoint of guidance ({view.exact_usd(midpoint)})."
+    side = "above" if target > midpoint else "below"
+    tie = view.exact_usd((target + midpoint) / 2)
+    message = (f"Calculated guidance midpoint · {view.exact_usd(midpoint)}. "
+               f"My estimate is closer only for revenue {side} {tie}. At that amount the errors tie.")
+    if actual is not None:
+        message += f"\nAgainst reported revenue · {_error_comparison(actual, target, midpoint)[1]}"
+    return message
+
+
+def render_inside_guidance(st, cases, title, *, portfolio=False):
+    rows, groups = [], {}
+    for entry, prior, actual in cases:
+        target = Decimal(entry.usd)
+        midpoint = inside_midpoint(prior, target)
+        if midpoint is None:
+            continue
+        timing = "Before" if _utc_timestamp(entry.saved_at).date() < _iso_date(entry.start) else "During"
+        side = "Above" if target > midpoint else "Below" if target < midpoint else "At"
+        difference, result = _error_comparison(actual, target, midpoint)
+        if target != midpoint:
+            groups.setdefault((timing, side), []).append(difference)
+        issuer = (entry.ticker,) if portfolio else ()
+        rows.append((*issuer, entry.end, timing, side, view.exact_usd(target), view.exact_usd(midpoint),
+                     view.exact_usd(actual), result))
+    if not rows:
         return
-    above = boundary is not None and Decimal(draft.usd) > boundary
-    table, ranges, sources = [], [], []
+    columns = (("Holding",) if portfolio else ()) + (
+        "Quarter end", "Locked", "vs midpoint", "My estimate", "Midpoint", "Reported", "Absolute error vs midpoint")
+    st.html(view._wrap(view._table(title, columns, rows)))
+    st.caption("Inside includes both endpoints. The midpoint is calculated from the range on file at lock. "
+               "Management may have had a different expectation. Identical estimates stay out of the counts.")
+    for (timing, side), results in groups.items():
+        st.caption(f"{timing} the quarter · {side} midpoint · {sum(d > 0 for d in results)} closer · "
+                   f"{sum(d < 0 for d in results)} farther · {results.count(0)} tied")
+
+
+def _draft_examples(st, draft, latest, rows, history):
+    amount = Decimal(draft.usd)
+    boundary = _outside_boundary(latest, amount)
+    midpoint = inside_midpoint(latest, amount)
+    compare_inside = midpoint is not None and amount != midpoint
+    if boundary is None and not draft.low_usd and not compare_inside:
+        return
+    above = boundary is not None and amount > boundary
+    table, ranges, inside, sources = [], [], [], []
     for entry, report in history:
         versions = [r for r in rows if r.identity == (draft.ticker, draft.sec_cik)
                     and r.basis == draft.basis and r.end == entry.end]
@@ -384,8 +484,13 @@ def _draft_examples(st, draft, latest, rows, history):
         same_side = boundary is not None and bound is not None and (target > bound) == above
         actual = report.figures[entry.basis]
         coverage = range_coverage(entry, prior, actual) if draft.low_usd else None
-        if not same_side and not coverage:
+        middle = inside_midpoint(prior, target)
+        similar = (compare_inside and middle is not None and target != middle
+                   and (target > middle) == (amount > midpoint))
+        if not same_side and not coverage and not similar:
             continue
+        if similar:
+            inside.append((entry, prior, actual))
         if same_side:
             _, result = _error_comparison(actual, target, bound)
             table.append((entry.end, view.exact_usd(target), view.exact_usd(bound), view.exact_usd(actual),
@@ -400,6 +505,7 @@ def _draft_examples(st, draft, latest, rows, history):
     side = "above" if above else "below"
     timing = "before" if _utc_timestamp(draft.saved_at).date() < _iso_date(draft.start) else "during"
     title = ("How did my earlier revenue ranges compare with guidance?" if ranges
+             else "When I also estimated inside guidance on this side of the midpoint" if inside
              else f"When I also estimated {side} guidance · {len(table)} matched")
     with st.expander(title):
         st.caption(f"From your last four estimates made {timing} the quarter for this revenue definition. "
@@ -414,6 +520,7 @@ def _draft_examples(st, draft, latest, rows, history):
             st.caption(f"Earlier point estimates {side} guidance compared with the nearest boundary.")
             columns = ("Quarter end", "Estimate", "Nearest bound", "Reported", "Result vs range at lock", "Absolute error")
             st.html(view._wrap(view._table("Similar estimates outside guidance", columns, table)))
+        render_inside_guidance(st, inside, "Similar estimates inside guidance")
         _departure_sources(st, sources, "hp-draft-compare")
 
 
@@ -437,7 +544,7 @@ def render_draft_guidance(st, root, draft, *, history=()):
     if not latest.withdrawn:
         target = Decimal(draft.usd)
         lines += [f"My draft · {_result(latest, target)}", _overlap(draft, latest),
-                  _draft_boundary(draft, latest, target)]
+                  _draft_boundary(draft, latest, target), _inside_test(latest, target)]
         if draft.low_usd:
             mine = Decimal(draft.high_usd) - Decimal(draft.low_usd)
             guidance = Decimal(latest.high) - Decimal(latest.low)
@@ -457,13 +564,13 @@ def preview_guidance(st, entries, guidance):
         return
     entry = revenue[0]
     prior = _at_lock(guidance, entry)
-    detail = _boundary_test(prior, Decimal(entry.usd))
+    detail = _boundary_test(prior, Decimal(entry.usd)) or _inside_test(prior, Decimal(entry.usd))
     overlap = _overlap(entry, prior) if prior else ""
     if detail or overlap:
         st.text("\n".join(filter(None, (detail, overlap))), width="stretch")
         st.link_button(f"{entry.ticker} · Guidance at lock · {prior.published}", prior.source,
                        key="hp-guidance-at-lock-" + entry.sec_cik)
-        st.caption("Uses the owner-transcribed range on file at lock. The boundary is a comparison point only.")
+        st.caption("Uses the owner-transcribed range on file at lock. The boundary and midpoint are comparison points.")
 
 
 def _interruption_sources(versions):
@@ -522,7 +629,8 @@ def render_guidance_review(st, issuer, period, comparison, snapshot, inventory, 
                    "does not show when you saw the guidance. These entries cannot change the original comparison.")
     if revision := _revision_detail(versions, reported):
         st.text(revision, width="stretch")
-    if estimate and (detail := _boundary_test(prior, estimate.target, reported)):
+    if estimate and (detail := (_boundary_test(prior, estimate.target, reported)
+                                or _inside_test(prior, estimate.target, reported))):
         st.text(detail, width="stretch")
     if estimate and (outcome := _range_outcome(estimate.entry, prior, reported)):
         st.text(outcome, width="stretch")
@@ -542,9 +650,10 @@ def render_guidance_review(st, issuer, period, comparison, snapshot, inventory, 
                     f"Upper bound {view.exact_usd(high, signed=True)}")
     st.caption("Owner transcriptions. Only the last version saved strictly before your estimate can be used "
                "to compare your forecast. Later entries can still be compared with the filing.")
+    show_path = returned_range(versions, reported)
     with st.container(horizontal=True):
         for index, row in enumerate(versions, 1):
-            if row is prior or row is latest or row in interruptions or (revision and index == 1):
+            if show_path or row is prior or row is latest or row in interruptions or (revision and index == 1):
                 st.link_button(f"Guidance {index} · {row.published}", row.source,
                                key=f"hp-post-guide-{issuer.sec_cik}-{index}")
     if prior and not prior.withdrawn:
@@ -615,6 +724,25 @@ def _same_bounds(first, last):
     return (Decimal(first.low), Decimal(first.high)) == (Decimal(last.low), Decimal(last.high))
 
 
+def returned_range(versions, value):
+    """Hold the result fixed across changes in one validated, uninterrupted guidance history."""
+    if (value is None or len(versions) < 3 or any(v.withdrawn for v in versions)
+            or _utc_timestamp(versions[-1].saved_at).date() >= _iso_date(versions[-1].end)
+            or not _same_bounds(versions[0], versions[-1])):
+        return ""
+    changed = [versions[0]]
+    for version in versions[1:]:
+        if not _same_bounds(changed[-1], version):
+            changed.append(version)
+    if len(changed) == 1:
+        return ""
+
+    def side(row):
+        return "Below" if value < Decimal(row.low) else "Above" if value > Decimal(row.high) else "Inside"
+
+    return "Returned to original range · " + " → ".join(map(side, changed))
+
+
 def _revision_detail(versions, value):
     """Compare only prospective, uninterrupted versions of one checked quarter."""
     if (value is None or len(versions) < 2 or any(r.withdrawn for r in versions)
@@ -622,7 +750,9 @@ def _revision_detail(versions, value):
         return ""
     first, last = versions[0], versions[-1]
     if _same_bounds(first, last):
-        return "Same bounds in the first and last ranges. This quarter stays out of the revision count."
+        path = returned_range(versions, value)
+        return ((path + ". Each step compares the same result with a different range.\n" if path else "")
+                + "Same bounds in the first and last ranges. This quarter stays out of the revision count.")
     gap, final_gap = _distance(first, value), _distance(last, value)
     error, final_error = _midpoint_error(first, value), _midpoint_error(last, value)
     result = (f"First to last guidance · Range gap {view.exact_usd(gap)} to {view.exact_usd(final_gap)} · "
@@ -645,7 +775,7 @@ def _departures(st, comparable, root, now):
         st.caption("Personal forecasts unavailable. Check saved expectations before comparing to guidance.")
         return
     table, groups, sources = [], {}, []
-    missing, unavailable, inside = [], [], []
+    missing, unavailable, inside, inside_sources = [], [], [], []
     for versions, report in comparable:
         first = versions[0]
         matches = [e for e in entries if e.basis == first.basis and _utc_timestamp(e.saved_at) <= now
@@ -662,6 +792,7 @@ def _departures(st, comparable, root, now):
         boundary = _outside_boundary(prior, target)
         if boundary is None:
             inside.append(entry.end)
+            inside_sources.append((entry, prior, report))
             continue
         actual = report.figures[entry.basis]
         saved = _utc_timestamp(entry.saved_at).date()
@@ -679,6 +810,11 @@ def _departures(st, comparable, root, now):
                         ("Inside guidance", inside)):
         if ends:
             st.caption(f"{label} · {', '.join(ends)}")
+    if inside_sources:
+        with st.expander("Did my estimates inside guidance beat the midpoint?"):
+            cases = [(entry, prior, report.figures[entry.basis]) for entry, prior, report in inside_sources]
+            render_inside_guidance(st, cases, "Inside guidance at lock")
+            _departure_sources(st, [(e, r, q.period) for e, r, q in inside_sources], "hp-inside-compare")
     if not table:
         return
     st.markdown("**Did my estimates outside guidance come closer?**")
@@ -704,7 +840,8 @@ def _departure_sources(st, sources, prefix):
         st.text("\n".join(lines), width="stretch")
         with st.container(horizontal=True):
             key = f"{prefix}-{prior.sec_cik}-{period.end}"
-            st.link_button(f"Boundary source · {prior.published}", prior.source, key=key + "-prior")
+            label = "Boundary" if _outside_boundary(prior, Decimal(entry.usd)) is not None else "Guidance"
+            st.link_button(f"{label} source · {prior.published}", prior.source, key=key + "-prior")
             st.link_button(f"Reported quarter · {period.end}", period.source_url, key=key + "-actual")
 
 
@@ -738,7 +875,7 @@ def _track_record(st, issuer, rows, selected, selected_report, snapshot, invento
                 width = midpoint = "—"
                 change = "Single range"
                 if len(versions) > 1 and _same_bounds(first, last):
-                    change = "Same bounds"
+                    change = returned_range(versions, value) or "Same bounds"
                 elif len(versions) > 1:
                     updated += 1
                     closer += finish < start

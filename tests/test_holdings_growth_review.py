@@ -1078,6 +1078,128 @@ def test_operating_plan_comparison_honors_linked_scope_and_near_target_boundary(
     assert any("Below one EPS target · AAA · 15.00%" in c.value for c in app.caption)
 
 
+def test_growth_challenges_use_one_weight_per_holding_and_exclude_late_notes(tmp_path, plans, monkeypatch):
+    from src import holdings_valuation_memory as memory
+    from src.company_research_notes import CompanyNotesScope, notes_paths
+    from src.research_thesis_journal import append_journal_entry
+    from test_holdings_valuation_memory import _note, _thesis
+    from test_holdings_risk_mix import _weight_rows
+
+    data, records = plans
+    journals, loaded = {}, []
+    read = memory.load_company_notes
+
+    def load(scope, **kwargs):
+        loaded.append((scope.ticker, scope.sec_cik))
+        return read(scope, **kwargs)
+
+    monkeypatch.setattr(memory, "load_company_notes", load)
+    for i, record in enumerate(records):
+        records[i] = replace(record, saved_at=f"2026-10-30T00:0{i}:00Z", rate=-3. if i == 2 else 0.)
+        path = notes_paths(CompanyNotesScope("local", *record.identity), project_root=tmp_path).journal
+        thesis = _thesis(record.ticker)
+        append_journal_entry(path, thesis)
+        for n in (1, 2):
+            stamp = f"2026-10-30T{'20' if i == 1 else '14'}:0{n}:00Z"
+            append_journal_entry(path, _note(thesis, f"note-{n}", stamp, "Private evidence text"))
+        journals[record.ticker] = path, thesis, path.read_bytes()
+    app = _open(tmp_path, data)
+
+    def rows():
+        assert not app.exception
+        title = "Open thesis challenges and valuation changes"
+        return _weight_rows(_table(app, title), title)
+
+    def summaries():
+        return [w.value for w in app.caption if w.value.startswith(("Open challenge and", "Still higher"))]
+
+    assert not loaded and not rows()
+    next(w for w in app.checkbox if w.label == "Compare open thesis challenges").check().run()
+    assert loaded == [r.identity for r in records]
+    assert [r[0] for r in rows()] == ["AAA", "BBB", "CCC"]
+    assert "At or after close" in rows()[1] and "2026-10-30 14:02" in " ".join(rows()[2])
+    assert "AAA, CCC · 30.00% of all stock value" in summaries()[0]
+    assert "CCC · 15.00% of all stock value" in summaries()[1]
+    assert not any("Private evidence text" in t.value for t in app.text)
+    assert all(path.read_bytes() == raw for path, _, raw in journals.values())
+    # Unpriced holdings never shrink the denominator.
+    data = app.session_state.data
+    data["checks"][data["profile"].positions[-1].identity]["price_status"] = "stale"
+    app.run()
+    assert rows() and "AAA, CCC" in summaries()[0] and "%" not in summaries()[0]
+    path, thesis, _ = journals["AAA"]
+    append_journal_entry(path, replace(thesis, entry_id="new", supersedes_entry_id=thesis.entry_id,
+                                       recorded_at="2026-10-30T15:00:00Z"))
+    journals["CCC"][0].write_text("unverified journal")
+    app.run()
+    assert "Thesis revised" in rows()[0] and "Check journal" in rows()[2]
+    assert not summaries()
+
+
+def _valuation_panel():
+    from functools import partial
+    import streamlit as st
+    from src.holdings_earnings_hurdle import render_hurdle
+    from src.holdings_growth_review import render_growth_review
+    from src.holdings_valuation import render_holdings_valuation
+
+    data = st.session_state.data
+    st.session_state["hp-growth-review"] = True
+    selection = render_growth_review(st, **data)
+    snapshots = {key: items[0] for key, items in data["history"].items()}
+    options = {k: data[k] for k in ("history", "inventories", "checks", "coverage", "now", "profile", "project_root")}
+    hurdle = partial(render_hurdle, st, **options, selection=selection)
+    render_holdings_valuation(st, data["issuers"], snapshots, today=data["now"].date(),
+                              inventories=data["inventories"], hurdle_for=hurdle)
+
+
+def test_open_challenge_rechecks_the_journal_and_selects_the_exact_latest_version(tmp_path, plans, monkeypatch):
+    from src import holdings_earnings_hurdle
+    from src.company_research_notes import CompanyNotesScope, notes_paths
+    from src.research_thesis_journal import append_journal_entry
+    from test_holdings_valuation_memory import _note, _thesis
+
+    data, records = plans
+    plan = replace(records[-1], saved_at="2026-10-30T00:03:00Z", rate=-3.)
+    records[-1:] = [replace(plan, saved_at="2026-10-30T00:02:00Z", rate=4.), plan]
+    monkeypatch.setattr(holdings_earnings_hurdle, "saved_hurdles", growth.saved_hurdles)
+    path = notes_paths(CompanyNotesScope("local", *plan.identity), project_root=tmp_path).journal
+    thesis = _thesis(plan.ticker)
+    append_journal_entry(path, thesis)
+    append_journal_entry(path, _note(thesis, "late", "2026-10-30T14:00:00Z", "Order delays."))
+    app = AppTest.from_function(_valuation_panel, default_timeout=15)
+    app.session_state.data = dict(data, project_root=tmp_path)
+    app.run()
+    assert not app.exception
+    next(w for w in app.checkbox if w.label == "Compare open thesis challenges").check().run()
+
+    def company():
+        assert not app.exception
+        return app.selectbox(key="holdings-valuation:local:company")
+
+    def open_challenge():
+        next(b for b in app.button if b.label == "Inspect CCC challenge").click().run()
+
+    assert company().value == "AAA"
+    append_journal_entry(path, _note(thesis, "new", "2026-10-30T14:30:00Z", "Different terms."))
+    original = path.read_bytes()
+    open_challenge()
+    assert company().value == "AAA" and not any("Different terms." in t.value for t in app.text)
+    open_challenge()
+    assert company().value == "CCC"
+    assert next(w for w in app.selectbox if w.label == "My saved assumptions").value == 0
+    assert any("Different terms." in t.value for t in app.text)
+    assert "Only at latest price" not in _table(app, "Thesis challenges and required growth")
+    assert "At both prices" in _table(app, "Thesis challenges and required growth")
+    app.session_state["hp-earnings-hurdle"] = True
+    next(w for w in app.selectbox if w.label == "My saved assumptions").select(1).run()
+    assert not any("Different terms." in t.value for t in app.text)
+    open_challenge()
+    assert next(w for w in app.selectbox if w.label == "My saved assumptions").value == 0
+    assert any("Different terms." in t.value for t in app.text)
+    assert path.read_bytes() == original
+
+
 def test_price_test_recomputes_at_latest_time_and_eps_with_fixed_exit_and_separates_scenarios(tmp_path, plans):
     data, records = plans
     # A negative assumed price change means less time for the decline. The lower observed close can offset it.
@@ -1309,6 +1431,91 @@ def _portfolio_series(tmp_path, multi_year, plans):
     return data, series, original, key
 
 
+@pytest.mark.parametrize("multi_year", [(172.8, 10., 8.)], indirect=True)
+def test_portfolio_share_count_sensitivity_counts_two_crossings_once_and_preserves_plan_gaps(
+        tmp_path, multi_year, plans):
+    from src.holdings_drivers import _inspection_key
+    from test_holdings_earnings_hurdle import _annual_share_inspection
+    from test_holdings_risk_mix import _weight_rows
+
+    data, series, original, key = _portfolio_series(tmp_path, multi_year, plans)
+    issuer = data["issuers"][0]
+    subject = series["saves"][0]["context"]["peer_read_through"]["subject"]
+    name, scope = _inspection_key(issuer, "annual", data["inventories"][key]["packet_digest"],
+                                  data["profile"].revision)
+    _, inspect = _annual_share_inspection(issuer, subject)
+    drivers = inspect(shares="18000")
+    app = _open(tmp_path, data)
+    title = "Operating plans at inspected diluted share counts"
+    requirements = "Exit requirements at the filed share count"
+    app.session_state[name] = (scope, drivers)
+    app.run()
+    assert not _table(app, title) and not _table(app, requirements)
+    app.checkbox(key="hp-growth-operating").check().run()
+    assert not app.exception
+    original_comparison = _table(app, "Operating plans against saved and current EPS targets")
+    table = _table(app, title)
+    assert all(v in table for v in ("FICT", "15.00×", "30.00×", "$2.16", "$0.96", "−$1.04", "−$0.04"))
+    assert "BBB" not in table
+    thresholds = _weight_rows(_table(app, requirements), requirements)
+    assert len(thresholds) == 2 and all(r[0] == "FICT" for r in thresholds)
+    assert [row[-2:] for row in thresholds] == [["$360.000", "20.834%"], ["$180.000", "10.417%"]]
+
+    def crossings():
+        return [c.value for c in app.caption if "New shortfall at the filed share count" in c.value]
+
+    assert len(crossings()) == 1 and "15.00%" in crossings()[0] and crossings()[0].count("FICT") == 1
+    assert any(w.proto.url == subject["filing_ref"] + "#diluted" for w in app.get("link_button"))
+    app.session_state[name] = ("stale", drivers)
+    app.run()
+    assert not _table(app, title) and not _table(app, requirements) and not crossings()
+    assert _table(app, "Operating plans against saved and current EPS targets") == original_comparison
+    app.session_state[name] = (scope, drivers)
+    data["checks"][data["profile"].positions[-1].identity]["price_status"] = "stale"
+    app.run()
+    assert _table(app, title) and crossings() and "15.00%" not in crossings()[0]
+    series["saves"].pop(1)
+    app.run()
+    assert not app.exception and not _table(app, title) and saved_hurdles(tmp_path) == original
+
+
+@pytest.mark.parametrize("multi_year", [(190., 10., 8.)], indirect=True)
+def test_same_sales_growth_can_hide_a_count_assumption_that_reverses_a_margin_shortfall(
+        tmp_path, multi_year, plans):
+    from src.holdings_drivers import _inspection_key
+    from test_holdings_earnings_hurdle import _annual_share_inspection
+    from test_holdings_risk_mix import _weight_rows
+
+    data, series, original, key = _portfolio_series(tmp_path, multi_year, plans)
+    issuer = data["issuers"][0]
+    subject = series["saves"][0]["context"]["peer_read_through"]["subject"]
+    name, scope = _inspection_key(issuer, "annual", data["inventories"][key]["packet_digest"], data["profile"].revision)
+    _, inspect = _annual_share_inspection(issuer, subject)
+    drivers = inspect(shares="18000")
+    app = _open(tmp_path, data)
+    title = "EPS gaps at the same sales and different share counts"
+
+    def compare(side):
+        app.radio(key="hp-growth-path").set_value(side + " exit P/E").run()
+        assert not app.exception
+        return _weight_rows(_table(app, title), title)
+
+    assert not compare("Higher")
+    app.session_state[name] = (scope, drivers)
+    # Repeated growth yields 172.8 million in sales, independent of the 190 million plan.
+    assert compare("Higher") == [["FICT", "30.00×", "$172.80", "$1.00", "+$0.20", "−$0.04", "+$1.16",
+                                  "Margin creates a shortfall · Count clears it"]]
+    assert any(w.proto.url == subject["filing_ref"] + "#diluted" for w in app.get("link_button"))
+    assert compare("Lower")[0][3:] == ["$2.00", "−$0.80", "−$1.04", "+$0.16", "Count clears a shortfall"]
+    app.session_state[name] = (scope, inspect(shares="17280"))
+    assert compare("Higher")[0][-1] == "Near target"
+    app.session_state[name] = ("stale", drivers)
+    assert not compare("Higher") and _table(app, "Two EPS scenarios at the same sales pace")
+    app.session_state[name] = (scope, drivers)
+    series["saves"].pop(1)
+    assert not compare("Higher") and saved_hurdles(tmp_path) == original
+
+
 @pytest.mark.parametrize("multi_year", [(172.8, 10., 18.)], indirect=True)
 def test_portfolio_replays_sales_growth_from_each_eps_base_without_requiring_an_operating_plan(
         tmp_path, multi_year, plans):
@@ -1333,6 +1540,9 @@ def test_portfolio_replays_sales_growth_from_each_eps_base_without_requiring_an_
     low = rows()
     assert all(v in low for v in ("FICT", "15.00×", "+20.00%", "$0.72", "+$0.28", "$1.20", "+$0.20", "−$0.80"))
     assert "BBB" not in low and not _table(app, "Sales growth behind the EPS targets")
+    bridge = "Filed EPS versus sales and operating income"
+    assert all(v in _table(app, bridge) for v in ("FICT", "$0.72", "$1.44", "+$0.72", "−$0.44"))
+    assert "BBB" not in _table(app, bridge)
     assert not _table(app, "Two EPS scenarios at the same sales pace")
     assert any("FICT" in c and "15.00%" in c for c in crossings())
     middle = series["saves"][1]["context"]["peer_read_through"]["subject"]
@@ -1347,6 +1557,33 @@ def test_portfolio_replays_sales_growth_from_each_eps_base_without_requiring_an_
     assert rows() == low and _table(app, "Sales growth behind the EPS targets")
     series["saves"].pop(1)
     assert not rows() and not crossings() and saved_hurdles(tmp_path) == original
+    assert not _table(app, bridge)
+
+
+@pytest.mark.parametrize("multi_year", [(172.8, 10., 18.)], indirect=True)
+def test_sales_scenario_separates_a_shorter_horizon_from_repricing_in_both_directions(
+        tmp_path, multi_year, plans):
+    data, series, original, _ = _portfolio_series(tmp_path, multi_year, plans)
+    app = _open(tmp_path, data)
+    title = "Time and price changes to the sales scenario gap"
+
+    def moves(choice):
+        app.radio(key="hp-growth-path").set_value(choice).run()
+        assert not app.exception
+        return _table(app, title)
+
+    assert "Price created a shortfall" in moves("Lower exit P/E")
+    assert not moves("Higher exit P/E")
+    # The old and new closes are $15 and $30. A shorter price horizon lowers both targets.
+    # At 20x the price move reverses that crossing. At 40x the lower hurdle survives.
+    plans[1][0] = replace(plans[1][0], rate=60., low=20., high=40.)
+    low = moves("Lower exit P/E")
+    assert "Time cleared, price restored the shortfall" in low and "20.00×" in low
+    high = moves("Higher exit P/E")
+    assert "Time cleared the shortfall" in high and "40.00×" in high
+    assert any("FICT" in c.value and "15.00%" in c.value and "now clears" in c.value for c in app.caption)
+    series["saves"].pop(1)
+    assert not moves("Higher exit P/E") and saved_hurdles(tmp_path) == original
 
 
 @pytest.mark.parametrize("multi_year", [(172.8, 10., 18.)], indirect=True)
@@ -1451,7 +1688,9 @@ def test_sales_behind_the_earnings_path_needs_a_verified_chain_and_the_selected_
 def test_quarterly_revenue_can_beat_while_both_annual_sales_hurdles_require_a_faster_pace(
         tmp_path, multi_year, plans):
     from datetime import datetime
+    from src.holdings_drivers import _inspection_key
     from src.holdings_expectations import ExpectationReview, MatchedEstimate
+    from test_holdings_earnings_hurdle import _annual_share_inspection
     from test_holdings_expectations import ENTRY
 
     data, series, original, key = _portfolio_series(tmp_path, multi_year, plans)
@@ -1479,7 +1718,19 @@ def test_quarterly_revenue_can_beat_while_both_annual_sales_hurdles_require_a_fa
         return [c.value for c in app.caption if "faster annual sales growth at both" in c.value]
 
     assert not table()
+    issuer = data["issuers"][0]
+    subject = series["saves"][0]["context"]["peer_read_through"]["subject"]
+    name, scope = _inspection_key(issuer, "annual", data["inventories"][key]["packet_digest"],
+                                  data["profile"].revision)
+    _, inspect = _annual_share_inspection(issuer, subject)
+    app.session_state[name] = (scope, inspect(shares="8000"))
     app.checkbox(key="hp-forecast-operating").check().run()
+    sensitivity = _table(app, "Operating plans at inspected diluted share counts")
+    assert all(s in sensitivity for s in ("2026-08-31", "$0.96", "$2.16", "+$0.16", "+$1.16"))
+    assert any("Shortfall cleared at the filed share count · FICT · 15.00%" in c.value for c in app.caption)
+    app.session_state[name] = ("stale", inspect(shares="8000"))
+    app.run()
+    assert not _table(app, "Operating plans at inspected diluted share counts")
     assert "Mixed" in _table(app, "Quarterly results and annual growth requirements")
     assert all(s in table() for s in ("FICT", quarter.end, "+$1.00", "2026-08-31", "+20.00%", "15.00×",
                                       "+150.00%", "30.00×", "+25.00%"))

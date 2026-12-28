@@ -45,6 +45,37 @@ def test_review_basis_follows_reported_inputs_and_rule_independently_of_fresh_ch
     assert changed.detail == original.detail and changed.basis_digest != original.basis_digest
 
 
+def test_draft_kpi_needs_a_held_issuer_and_original_period_before_the_forecast(monkeypatch):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+    from test_holdings_intelligence import THESIS
+    from test_holdings_review_ui import _NOW
+    from test_holdings_watchlist_fit import _research
+
+    snapshot, inventory = _research(KEY, _context(), _NOW.isoformat())
+    profile = SimpleNamespace(confirmed=True, unmatched=False, positions=[SimpleNamespace(identity=KEY)], revision=(1,))
+    check = {"filing_status": "checked", "filing_success_at": _NOW.isoformat()}
+    monkeypatch.setattr(watch, "preferences", lambda *_: (
+        {KEY: "revenue"}, {KEY: ("Quarter above", "150")}, (1, 2, 3, 4)))
+    shown = []
+    st = SimpleNamespace(checkbox=lambda *a, **kw: shown.append(a[0]) or False)
+
+    def render(start=date(2027, 1, 1), now=_NOW):
+        shown.clear()
+        watch.render_draft_kpi(st, None, profile, FICT, snapshot, inventory, check, "Checked", now,
+                               start, date(2027, 3, 31), "Revenue", THESIS)
+        return bool(shown)
+
+    assert render()
+    assert not render(date.fromisoformat(inventory["latest"]["quarterly"]["period_end"]))
+    assert not render(now=_NOW + timedelta(days=2))
+    check["filing_comparison_incomplete"] = True
+    assert not render()
+    check.pop("filing_comparison_incomplete")
+    profile.positions.clear()
+    assert not render()
+
+
 def test_retained_annual_disputes_withhold_only_the_conflicting_kpi_and_its_dependents():
     from src.holdings_fundamentals import financial_periods
     from test_holdings_earnings_review import _retained
@@ -106,6 +137,15 @@ def test_prompt_distance_uses_the_same_precision_as_the_rule_and_never_infers_go
     assert "0.01 USD per share above threshold" in _read("diluted_eps", "Year above", "0.65")[1]
     hit, text, _ = _read("operating_income_ratio", "Year below", "13.333333")
     assert not hit and "At threshold" in text and "Gap" not in text
+
+
+def test_nearing_or_moving_away_from_a_threshold_without_triggering_it():
+    for operator, amount, phrase in (("Quarter above", "140", "Gap narrowed from 20 USD"),
+                                     ("Quarter below", "110", "Gap widened from 10 USD")):
+        hit, text, _ = _read("revenue", operator, amount)
+        assert hit is False and "Neither period met" in text and phrase in text
+    for operator, amount in (("Quarter above", "130"), ("Quarter below", "120"), ("Quarter above", "125")):
+        assert "Gap" not in _read("revenue", operator, amount)[1]
 
 
 def test_missing_quarter_or_superseded_annual_never_replaces_a_requested_period():

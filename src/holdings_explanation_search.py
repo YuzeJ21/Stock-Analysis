@@ -7,7 +7,9 @@ from math import fsum, log, sqrt
 import re
 
 from src.company_sec_online_preview import _utc_timestamp
-from src.holdings_release_claims import QUARTER_OVER_QUARTER, RATE_SUBJECTS, YEAR_OVER_YEAR, paired_amount_rate
+from src.holdings_release_claims import (
+    QUARTER_OVER_QUARTER, RATE_SUBJECTS, YEAR_OVER_YEAR, margin_change, paired_amount_rate,
+)
 
 
 _IGNORE = frozenset("""
@@ -163,8 +165,12 @@ def _prediction(query, *, thesis_test=False):
 
 def forecast_yoy_direction(basis, query):
     """Only a forecast of the entire filed measure against the same quarter last year."""
+    return forecast_direction(basis, query, window=YEAR_OVER_YEAR)
+
+
+def forecast_direction(basis, query, *, window):
     prediction = _prediction(query)
-    if prediction and prediction[0] == RATE_SUBJECTS.get(basis) and prediction[2] == YEAR_OVER_YEAR:
+    if prediction and prediction[0] == RATE_SUBJECTS.get(basis) and prediction[2] == window:
         return "Up" if prediction[1] in _RISING else "Down"
     return None
 
@@ -172,6 +178,11 @@ def forecast_yoy_direction(basis, query):
 def annual_predictions(entry):
     return (forecast_yoy_direction(entry.basis, entry.reason),
             forecast_yoy_direction(entry.basis, entry.alternative))
+
+
+def sequential_predictions(entry):
+    return tuple(forecast_direction(entry.basis, query, window=QUARTER_OVER_QUARTER)
+                 for query in (entry.reason, entry.alternative))
 
 
 def dollar_direction(before, after):
@@ -211,8 +222,11 @@ def _directions(query, notes, *, measure=None, basis=None, thesis_test=False):
     directions = {}
     predicted = expected in _RISING, False
     for note, _ in _rank(subject, notes):
-        if (window != QUARTER_OVER_QUARTER and subject == RATE_SUBJECTS.get(basis)
-                and (claim := paired_amount_rate(basis, note[1]))):
+        if thesis_test and subject == "operating margin" and (points := margin_change(note[1], window)):
+            directions[note] = "Same" if (points > 0) == predicted[0] else "Contrary"
+            continue
+        if (subject == RATE_SUBJECTS.get(basis)
+                and (claim := paired_amount_rate(basis, note[1], window=window or YEAR_OVER_YEAR))):
             directions[note] = "Same" if (claim[1] > 0) == predicted[0] else "Contrary"
             continue
         text = " ".join(note[1].casefold().split())
@@ -276,8 +290,26 @@ def later_test_matches(row, summaries, today):
     return matches
 
 
+def _linked_test_labels(st, link, ranked, released, saved):
+    """Compare wording only for an explicit time window and a later release."""
+    prediction = _prediction(link.test, thesis_test=True)
+    if not prediction or not prediction[2]:
+        return {}
+    directions = _test_directions(link.test, [note for note, _ in ranked])
+    if not directions:
+        return {}
+    if released <= saved:
+        st.caption(f"{link.ticker} · The release predates or shares the day you saved this test. "
+                   "A later note date cannot establish a new result.")
+        return {}
+    if len(set(directions.values())) > 1:
+        st.caption(f"{link.ticker} · Passages disagree on the test direction. Check the original figures and scope.")
+    return {note: " · Same direction as test" if value == "Same" else " · Contrasts with test"
+            for note, value in directions.items()}
+
+
 def render_hypothesis_search(st, row, summaries, now):
-    """Find possible tests in local notes without classifying the direction of evidence."""
+    """Compare the words of each disproof test with its own company's later notes."""
     saved = _utc_timestamp(row.saved_at).date()
     today = now.date()
     if saved >= today:
@@ -294,6 +326,7 @@ def render_hypothesis_search(st, row, summaries, now):
                "The closest wording may be guidance or say the opposite. Check direction, period and figures "
                "in the source before judging the link.")
     displayed = {}
+    labeled = False
     for link, summary in selected:
         name = link.ticker
         if summary.get("eps_conflict"):
@@ -310,16 +343,20 @@ def render_hypothesis_search(st, row, summaries, now):
             ranked = _rank(" ".join(sorted(shared)), notes)
             label = "Shared wording only"
         if ranked:
+            shared_only = label == "Shared wording only"
+            cues = {} if shared_only else _linked_test_labels(st, link, ranked, summary["released"], saved)
+            labeled |= bool(cues)
             (day, text, url), words = ranked[0]
-            st.text(f"{name} · {label} · {', '.join(words)}\n{link.test}\n{day} · {text}", width="stretch")
+            st.text(f"{name} · {label}{cues.get(ranked[0][0], '')} · {', '.join(words)}\n"
+                    f"{link.test}\n{day} · {text}", width="stretch")
             st.caption(f"{name} · {summary['status']}")
             st.link_button(f"{name} · Test source · {day}", url, key=key + "-" + link.sec_cik)
-            shared_only = label == "Shared wording only"
             contrasts = _opposing_notes(ranked)
             prefix = "Shared wording only · " if shared_only else ""
-            for n, ((date, excerpt, source), overlap) in enumerate(contrasts):
-                st.text(f"{name} · {prefix}Contrasting wording to check · {', '.join(overlap)}\n{date} · {excerpt}",
-                        width="stretch")
+            for n, (note, overlap) in enumerate(contrasts):
+                date, excerpt, source = note
+                st.text(f"{name} · {prefix}Contrasting wording to check{cues.get(note, '')} · "
+                        f"{', '.join(overlap)}\n{date} · {excerpt}", width="stretch")
                 st.link_button(f"{name} · Test source · {date}", source, key=f"{key}-contrast-{link.sec_cik}-{n}")
             if shared_only:
                 _shared_question(st, name, contrasts)
@@ -330,8 +367,11 @@ def render_hypothesis_search(st, row, summaries, now):
                 if note in shown:
                     continue
                 date, excerpt, source = note
-                st.text(f"{name} · Additional match · {date}\n{excerpt}", width="stretch")
+                st.text(f"{name} · Additional match{cues.get(note, '')} · {date}\n{excerpt}", width="stretch")
                 st.link_button(f"{name} · Test source · {date}", source, key=f"{key}-{link.sec_cik}-{n}")
+    if labeled:
+        st.caption("Each direction compares a passage with that company’s test for what would disprove the link. "
+                   "Check the fiscal dates and definition before deciding whether the test was met.")
     return displayed
 
 
@@ -439,7 +479,7 @@ def render_thesis_search(st, issuer, search, summary, *, comparison=None):
 
 
 def render_explanation_search(st, figure, summary, anchor, now, evidence, *, operating=None, year_ago=None,
-                              guidance_review=None):
+                              guidance_review=None, previous_quarter=None, lesson_source=None):
     """Only invoked next to an estimate matched to the current holding and checked original 10-Q."""
     entry = figure.entry
     if (not summary or not entry.reason or not entry.alternative or summary.get("eps_conflict")
@@ -505,4 +545,5 @@ def render_explanation_search(st, figure, summary, anchor, now, evidence, *, ope
     from src.holdings_passage_review import render_passage_review
     render_passage_review(st, figure, notes, key, anchor, operating=operating, year_ago=year_ago,
                           prior_end=summary.get("prior_end"), release_basis=summary.get("basis"),
+                          previous_quarter=previous_quarter, lesson_source=lesson_source,
                           guidance=guidance_review[1] if guidance_review and guidance_review[0] == figure else None)

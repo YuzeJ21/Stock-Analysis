@@ -382,6 +382,74 @@ def test_record_a_kpi_interpretation_for_one_link_with_a_fresh_click_and_reopen_
     assert load_position_profile("local", tracked, project_root=tmp_path) == profile
 
 
+def test_estimate_draft_compares_one_company_kpi_with_its_thesis_and_rechecks_at_save(
+        tmp_path, sheet, portfolio, monkeypatch):
+    from datetime import date
+    from src import holdings_expectations as forecasts
+    from test_holdings_review_ui import _section
+
+    profile, inventory, _, rule, journal = _shared_kpi(tmp_path, sheet, portfolio, monkeypatch)
+    original = journal.read_bytes()
+    monkeypatch.setattr(forecasts, "_now", lambda: _NOW)
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: ({}, []))
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def run():
+        app.session_state["hp-expectations"] = True
+        app.run()
+        assert not app.exception
+
+    def control(group, label):
+        return next(w for w in group if w.label == label)
+
+    run()
+    control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31))
+    run()
+    label = "Compare the latest FICT KPI with my thesis"
+    assert not control(app.checkbox, label).value
+    control(app.checkbox, label).check()
+    run()
+    assert any("Threshold met" in w.value and "Gap narrowed" in w.value and "Operating margin" in w.value
+               for w in app.text)
+    assert any(b.proto.url == inventory["latest"]["annual"]["source_url"] and "KPI filing" in b.label
+               for b in app.get("link_button"))
+    assert any("same filing reports both periods" in c.value for c in app.caption)
+    assert not control(app.text_input, "What has to be true for this estimate? (optional)").value
+
+    def save():
+        control(app.button, "Save my expectation").click()
+        run()
+        return forecasts.expectations(tmp_path)[0]
+
+    control(app.text_input, "My expectation in full USD").set_value("22")
+    rule("13")
+    assert not save() and any("KPI review changed" in w.value for w in app.warning)
+    assert not control(app.checkbox, label).value
+    assert control(app.text_input, "My expectation in full USD").value == "22"
+    control(app.checkbox, label).check()
+    run()
+    assert any("Threshold not met" in w.value and "Operating margin" in w.value for w in app.text)
+    # A second tab changes the rule between rendering and acquiring the write lock.
+    write = forecasts._save
+
+    def change_before_write(*args, **kwargs):
+        rule("12")
+        return write(*args, **kwargs)
+
+    with monkeypatch.context() as racing:
+        racing.setattr(forecasts, "_save", change_before_write)
+        assert not save() and any("KPI review changed" in w.value for w in app.warning)
+    run()
+    control(app.checkbox, label).check()
+    run()
+    locked, = save()
+    assert locked.usd == "22" and not locked.reason and not locked.thesis_ref and not locked.measure_ref
+    assert journal.read_bytes() == original and load_position_profile(
+        "local", portfolio[0], project_root=tmp_path) == profile
+
+
 def test_estimate_draft_rechecks_the_shared_kpi_review_and_never_copies_the_interpretation(
         tmp_path, sheet, portfolio, monkeypatch):
     from datetime import date
@@ -420,6 +488,7 @@ def test_estimate_draft_rechecks_the_shared_kpi_review_and_never_copies_the_inte
     control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31))
     run()
     label = "Revisit my FICT KPI review before forecasting"
+    assert not any("Compare the latest FICT KPI" in w.label for w in app.checkbox)
     assert not any(note in w.value for w in app.text)
     control(app.checkbox, label).check()
     run()

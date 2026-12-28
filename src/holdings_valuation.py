@@ -232,7 +232,7 @@ def _cases(st, key, context):
 
 
 def render_holdings_valuation(st, issuers, snapshots, *, today, profile_key="local", inventories=None, history=None,
-                              alert_for=None, hurdle_for=None):
+                              alert_for=None, hurdle_for=None, checks=None):
     """Render the private holdings valuation panel. No live source requests or snapshot writes."""
     if not issuers or profile_key != "local" or not _private_evidence_available():
         return
@@ -284,6 +284,7 @@ def render_holdings_valuation(st, issuers, snapshots, *, today, profile_key="loc
         from src.holdings_valuation_history import render_valuation_history
         identity = issuer.ticker, issuer.sec_cik
         render_valuation_history(st, issuer, history.get(identity, ()),
-                                 inventory=(inventories or {}).get(identity), today=today)
+                                 inventory=(inventories or {}).get(identity), today=today,
+                                 check=(checks or {}).get(identity))
     scope = snapshot["snapshot_id"] if row["observed"] else "manual"
     _cases(st, f"{key}:{selected}:{issuer.sec_cik}:{scope}", snapshot["context"] if annual else None)

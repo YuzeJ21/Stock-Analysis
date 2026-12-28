@@ -435,6 +435,48 @@ def _show_unit_bridge(st, sources, scope, annual, previous, *, replays=()):
         _unit_tables(st, result, prior, replays)
 
 
+def _flat_dollars(bridge):
+    """Hold the later dollars per unit fixed and solve for the earlier dollar total."""
+    before, after = bridge.periods
+    if min(before.dollars, after.dollars) <= 0:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 80
+        numerator = before.dollars * after.quantity
+        denominator = after.dollars * before.quantity
+        required = numerator / after.dollars
+        growth = 100 * (numerator - denominator) / denominator
+        actual = 100 * (after.quantity - before.quantity) / before.quantity
+        # Preserve the sign even when the two growth rates round to the same number.
+        gap = 100 * after.quantity * (after.dollars - before.dollars) / denominator
+        units = "<0.01" if required < Decimal("0.01") else f"{required:,.2f}"
+        return units, scenario_rate(growth), scenario_rate(actual), scenario_rate(gap, " pp")
+
+
+def _activity_comparisons(st, result, prior, replays):
+    if not (current := _flat_dollars(result)):
+        return
+    rows = []
+
+    def add(label, bridge, figures):
+        start, end = bridge.periods
+        rows.append((label, f"{start.end} → {end.end}", *figures))
+
+    if prior and (previous := _flat_dollars(prior)):
+        add("Earlier comparison", prior, previous)
+    for figure, _, bridge in replays:
+        if historical := _flat_dollars(bridge):
+            add(f"Before {figure.label} lock · {figure.entry.saved_at}", bridge, historical)
+    add("Latest readings", result, current)
+    fields = ("Basis", "Quarter ends", "Units for flat dollars", "Required change", "Actual change", "Gap")
+    st.html(view._wrap("<details><summary>How much activity would have kept total dollars flat?</summary>"
+                       + view._table("Activity needed to match earlier dollars", fields, rows)
+                       + "<small>Divide earlier dollars by the later average dollars per unit. Both changes use "
+                       "the earlier activity count. The gap is actual minus required, before rounding. "
+                       "Only positive dollar totals qualify. Fractional units illustrate the historical comparison. "
+                       "The calculation assumes the same mix and makes no forecast.</small></details>"))
+
+
 def _unit_tables(st, result, prior, replays):
     money, units, rows, volume, rate, change = result
     rates = {p.per_unit for bridge in (result, prior) if bridge for p in bridge.periods}
@@ -461,6 +503,7 @@ def _unit_tables(st, result, prior, replays):
     st.caption("First change volume at the earlier dollars per unit. The remainder reflects the change in "
                "dollars per unit at current volume, including rounding. Mix and scope can affect this average. "
                "It cannot establish a change in selling prices.")
+    _activity_comparisons(st, result, prior, replays)
     if replays:
         _show_unit_replays(st, result, replays, price)
     if not prior:
@@ -805,7 +848,7 @@ def render_quarter_measures(st, root, key, period, accepted, now, comparison=Non
             # A closed target straddling this quarter end makes its dates ambiguous.
             if target.start <= period.end and target.end < now.date().isoformat():
                 closed.setdefault(target.metric, []).append(review)
-        render_comparisons(st, reviews, screen="results", figures=comparison.figures if comparison else ())
+        render_comparisons(st, reviews, screen="results", figures=comparison.figures if comparison else (), closed=closed)
         for review in reviews:
             window = closed.get(review.versions[0].metric, ())
             if window and window[0] is review:
@@ -1036,7 +1079,8 @@ def render_business_history(st, issuers, profile, root, now):
     versions = [g for g in guides if g.metric == metric]
     if versions:
         reviews = comparisons(versions, active, key, now)
-        render_comparisons(st, reviews, screen="financials")
+        closed = [r for r in reviews if r.versions[0].end < now.date().isoformat()]
+        render_comparisons(st, reviews, screen="financials", closed={metric: closed})
         render_track_record(st, reviews, now)
     template = max(reversed([*versions, *active]), key=lambda r: r.end, default=None)
     guiding = guidance is not None and st.checkbox("Record management guidance for this measure",

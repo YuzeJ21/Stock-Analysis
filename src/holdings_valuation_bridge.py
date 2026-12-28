@@ -1,6 +1,6 @@
 """Attribute a change in annual P/E only when both saved share bases can be reconciled."""
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from math import isclose
 
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
@@ -8,6 +8,7 @@ from src.holdings_fundamentals import filing_versions_retained
 from src.online_company_prices import price_source_url
 from src.online_filing_context import same_filing_metadata
 from src.online_peer_valuation import _positive
+from src.online_research_context_store import _timestamp
 from src.verified_workbench_evidence import accession_counts
 
 
@@ -68,6 +69,35 @@ def _comparative_conflict(subject, other):
     first, second = (s.get("earnings_context") for s in (subject, other))
     return (all(isinstance(proof, dict) and proof.get("status") == "supported" for proof in (first, second))
             and any(first.get(k) != second.get(k) for k in ("prior_period_start", "prior_period_end", "prior_eps")))
+
+
+def monitor_closes(issuer, check, today):
+    """Use the original prices only to challenge saves, never to supply an observation."""
+    from src.holdings_analytics import checked_session_prices
+
+    if not check:
+        return {}
+    now = min(datetime.combine(today, time.max, tzinfo=timezone.utc), datetime.now(timezone.utc))
+    day = check.get("close_date")
+    historical = _iso_date(day) if check.get("price_status") == "stale" else None
+    _, issue = checked_session_prices(issuer, check, day, now, historical_day=historical)
+    # The analytics series can round near-cent noise. The saved valuation uses the original quote.
+    return {} if issue else dict(check["closes"])
+
+
+def monitor_price_conflict(subject, prices):
+    date = subject["price_date"]
+    if prices and date in prices and prices[date] != subject["price"]:
+        return f"Monitor and the saved close disagree on {date}. Verify both prices."
+    return ""
+
+
+def monitor_split_conflict(left, right, check):
+    """A split can predate the newer quote window. Ignore events after both historical closes."""
+    split = _iso_date((check or {}).get("last_split"))
+    if split and _iso_date(left["period_end"]) < split <= _iso_date(right["price_date"]):
+        return f"Monitor records a split on {split} after the earlier EPS. Check the per-share basis."
+    return ""
 
 
 def closing_price_conflict(subject, context):
@@ -189,6 +219,24 @@ def fixed_price_eps(points, inventory):
         return FixedPriceEPS(prior["period_end"], prior["eps"], growth, prior_pe, current_pe)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
         return None
+
+
+def saved_before_acceptance(snapshot, accepted):
+    """A later save of an earlier observation cannot establish pre-filing research."""
+    try:
+        return _timestamp(snapshot["context"]["observed_at"]) <= _timestamp(snapshot["saved_at"]) < accepted
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def compare_saved_annual_pe(before, after, inventory):
+    change = compare_annual_pe(before["context"], after["context"], inventory)
+    if change.reason:
+        return change
+    annual = after["context"]["filing_inventory"]["latest"]["annual"]
+    if not saved_before_acceptance(before, _utc_timestamp(annual["accepted_at"])):
+        return AnnualChange("The earlier research must be saved before SEC acceptance of the new 10-K.")
+    return change
 
 
 def compare_annual_pe(before, after, inventory):

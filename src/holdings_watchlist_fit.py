@@ -9,13 +9,14 @@ from src import holdings_review as view
 from src.company_sec_online_preview import REVENUE_LABELS, _utc_timestamp
 from src.holding_disclosures import original_period_filing
 from src.holdings_analytics import _pairs, _window, checked_session_prices
-from src.holdings_cash_quality import cash_changes, render_cash_bridge
+from src.holdings_cash_quality import _divergence, cash_changes, render_cash_bridge
 from src.holdings_explanation_search import _terms
 from src.holdings_fundamentals import _amount, reconcile_period
-from src.holdings_intelligence import _recorded, render_thesis_context
+from src.holdings_intelligence import _recorded, render_thesis_context, review_signals
 from src.holdings_post_earnings import _checked_inventory, _filing, _operating_changes
 from src.holdings_scenarios import scenario_rate
-from src.holdings_watchlist_scenario import MixExposure, render_candidate_mix
+from src.holdings_thesis_filings import FiledTest, render_filed_test
+from src.holdings_watchlist_scenario import TEST_MISSES, MixExposure, render_candidate_mix, render_shortlist_mixes
 from src.monitor_brief import note_query
 from src.verified_workbench_evidence import _private_evidence_available
 
@@ -56,6 +57,7 @@ class WatchlistResearch:
     issue: str
     saves: tuple = ()
     inventory: dict | None = None
+    thesis_test: FiledTest | None = None
 
 
 def _comparison_changes(period):
@@ -63,9 +65,19 @@ def _comparison_changes(period):
     return (*_operating_changes(period), cash.remaining if cash else None)
 
 
-def _business_spread(candidate, holding):
-    """Subtract displayed percentage changes only across two matching fiscal intervals."""
+def _spread_issue(candidate, holding):
     if not candidate.comparison_window or candidate.comparison_window != holding.comparison_window:
+        return "Fiscal dates or forms differ."
+    if not candidate.revenue_label or candidate.revenue_label != holding.revenue_label:
+        return "Revenue definitions differ or are unavailable."
+    if not candidate.currency or candidate.currency != holding.currency:
+        return "Reporting currencies differ or are unavailable."
+    return ""
+
+
+def _business_spread(candidate, holding):
+    """Compare growth and sales-based ratios only on the same basis and fiscal intervals."""
+    if _spread_issue(candidate, holding):
         return None
 
     def difference(left, right):
@@ -77,35 +89,34 @@ def _business_spread(candidate, holding):
                                                   strict=True))
 
 
-def _business_changes(st, watchlist, key, candidate, links, thesis, follow, now):
-    company = watchlist[key][0]
+def _business_changes(st, company, candidate, linked, thesis, follow, now):
+    key = company.ticker, company.sec_cik
     if not candidate.statement:
         st.caption(f"{company.ticker} · {candidate.issue}")
         return
     current, accepted = candidate.statement
     rows, sources, gaps, spreads = [], [], [], []
-    for identity in (key, *(link.identity for link in links)):
+    for identity, research in ((key, candidate), *linked.items()):
         ticker = identity[0]
-        research = candidate if identity == key else watchlist[identity][2]()
         if not research.statement:
-            rows.append((ticker, "Check needed", *("—",) * 5))
+            rows.append((ticker, "Check needed", *("—",) * 6))
             gaps.append(f"{ticker} · {research.issue}")
             continue
         period, _ = research.statement
         growth, change, remaining = _comparison_changes(period)
-        rows.append((ticker, f"{period.form} · {period.end}", _amount(period.revenue),
+        rows.append((ticker, f"{period.form} · {period.end}", period.revenue_label or "—", _amount(period.revenue),
                      view.pct(growth), view.pct(period.operating_margin_pct, signed=False),
                      view.pct(change, unit=" pp"), view.pct(remaining, unit=" pp")))
         if identity != key:
             if spread := _business_spread(current, period):
                 spreads.append((ticker, *spread))
             elif current.comparison_window and period.comparison_window:
-                gaps.append(f"{ticker} · Fiscal dates or forms differ. Compare each company separately.")
+                gaps.append(f"{ticker} · {_spread_issue(current, period)} Compare each company separately.")
         sources.append((ticker, period))
         if period.prior_issue:
             gaps.append(f"{ticker} · {period.prior_issue}")
-    columns = ("Company", "Period end", "Revenue ($)", "Year over year", "Operating margin", "Margin change",
-               "Cash after PP&E change")
+    columns = ("Company", "Period end", "Revenue basis", "Revenue ($)", "Year over year", "Operating margin",
+               "Margin change", "Cash after PP&E change")
     st.html(view._wrap(view._table("Watchlist business changes", columns, rows)))
     st.caption("Each row compares its own latest periodic filing with the same period a year earlier. "
                "Cash after PP&E is operating cash less spending on property, plant and equipment, as a share of sales. "
@@ -115,7 +126,7 @@ def _business_changes(st, watchlist, key, candidate, links, thesis, follow, now)
         st.html(view._wrap(view._table(f"{company.ticker} minus linked holdings", columns, spreads)))
         st.caption(f"{current.start} to {current.end} versus {current.prior_start} to {current.prior_end}. "
                    "Each gap subtracts the holding’s displayed change from the watchlist company’s change, "
-                   "in percentage points. Only matching forms and dates qualify.")
+                   "in percentage points. The forms, dates, currency and revenue definition must match.")
     for gap in gaps:
         st.caption(gap)
     if thesis:
@@ -551,7 +562,265 @@ def render_watchlist_overlap(st, comparison, memberships):
                    "A positive contribution offset losses. The sample cannot explain why prices moved.")
 
 
-def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, limits=None):
+def _shortlist_row(company, follow, research, now):
+    if not research.statement:
+        return (company.ticker, "Check needed", *("—",) * 6, research.issue)
+    period, accepted = research.statement
+    signals = review_signals(company, follow, research.inventory, now=now)
+    timing = "No thesis" if signals.first_review else "Check notes"
+    if signals.baseline:
+        timing = "After review" if accepted > signals.baseline else "On or before review"
+    growth, margin, cash = _comparison_changes(period)
+    leads = []
+    if signals.challenge:
+        leads.append("New conflicting evidence")
+    if test := research.thesis_test:
+        direction = {"Same direction": "Same direction as revisit condition",
+                     "Opposite direction": "Opposite direction to revisit condition",
+                     "No change": "No change against revisit condition"}[test.direction]
+        leads.append(f"{test.subject.capitalize()} {test.period} · {direction}")
+    if split := _divergence(period):
+        direction, repeated = split
+        change = "Margin up, cash share down" if direction > 0 else "Margin down, cash share up"
+        leads.append(change + (" twice" if repeated else ""))
+    if period.prior_issue:
+        leads.append(period.prior_issue)
+    return (company.ticker, f"{period.form} · {period.end}", f"{accepted:%Y-%m-%d %H:%M}", timing, period.revenue_label,
+            view.pct(growth), view.pct(margin, unit=" pp"), view.pct(cash, unit=" pp"), " · ".join(leads) or "—")
+
+
+def _shortlist_declines(dates, values, series):
+    """Set the common interval from all held stocks, and a separate one for each candidate."""
+    from src.holdings_watchlist_scenario import _drawdown
+
+    rows = []
+    with localcontext() as ctx:
+        ctx.prec = 128
+        interval, loss = _drawdown(dates, values)
+        if interval:
+            start, end = map(dates.index, interval)
+            detail = f"Largest stock portfolio decline · {interval[0]} to {interval[1]} · {loss}."
+        else:
+            detail = "No portfolio decline in these 21 sessions."
+        for ticker, prices in series.items():
+            common = ("—",) * 5
+            if interval:
+                days = _portfolio_declines(dates, prices, values)
+                count = len(days)
+                low = min(prices[start:end + 1])
+                common = (f"{sum(d.candidate < 0 for d in days)} of {count}",
+                          f"{sum(d.candidate < d.change for d in days)} of {count}",
+                          scenario_rate(sum(d.candidate for d in days) / count),
+                          scenario_rate((prices[end] - prices[start]) * 100 / prices[start]),
+                          scenario_rate((low - prices[start]) * 100 / prices[start]))
+            own, drop = _drawdown(dates, [{ticker: price} for price in prices])
+            held = "—"
+            if own:
+                left, right = map(dates.index, own)
+                opening = sum(values[left].values())
+                held = scenario_rate((sum(values[right].values()) - opening) * 100 / opening)
+            rows.append((ticker, *common, drop, held))
+    return rows, detail
+
+
+def _shortlist_prices(st, companies, profile, checks, now, prefix):
+    if not profile.confirmed or profile.unmatched or not profile.positions:
+        return
+    if not st.checkbox("Compare shortlist on portfolio down days", key=prefix + "-shortlist-down"):
+        return
+    series, missing, dates = {}, [], ()
+    for company in companies:
+        ticker = company.ticker
+        # Once the held basket is verified, align each additional candidate with that calendar.
+        paths = _paths(company, () if series else profile.positions, checks, profile.as_of, now)
+        if not paths or (dates and tuple(paths[ticker].index) != dates):
+            missing.append(ticker)
+            continue
+        if not series:
+            dates = tuple(paths[ticker].index)
+            series[ticker], values = _portfolio_paths(paths, ticker, profile.positions)
+        else:
+            series[ticker] = [Decimal(str(p)) for p in paths[ticker]]
+    if missing:
+        st.caption(f"Withheld · {', '.join(missing)}. Check Monitor for 22 matching closes and split checks "
+                   "for each company and every holding.")
+    if not series:
+        return
+    rows, detail = _shortlist_declines(dates, values, series)
+    st.caption(f"{dates[0]} to {dates[-1]} · {detail} Quantities confirmed for {profile.as_of} stay fixed. "
+               "Price changes exclude cash, trades and dividends. Unheld companies stay outside the portfolio.")
+    columns = ("Company", "Also fell", "Fell more", "Mean on down days", "Over portfolio decline",
+               "Low vs start", "Own worst decline", "Portfolio then")
+    st.html(view._wrap(view._table("Watchlist on the same portfolio declines", columns, rows)))
+    st.caption("Counts and daily averages cover all portfolio down days. Compare each company’s change and "
+               "lowest close relative to the start of the largest portfolio decline. The last two columns use "
+               "each company’s own worst peak and trough. These 21 sessions cannot establish a shared cause.")
+    return render_shortlist_mixes(st, dates, values, series, prefix, tuple((c.ticker, c.sec_cik) for c in companies))
+
+
+def _test_groups(keys, selected):
+    """Assign each linked holding once, prioritizing a verified miss over incomplete tests."""
+    by_holding = {key: set() for key in keys}
+    for key, figure, result in selected:
+        if key not in by_holding:
+            continue
+        if not result or result.met is None:
+            label = "Unresolved"
+        elif result.met:
+            label = "Tests met"
+        else:
+            inside = figure.entry.low_usd and not figure.entry.range_distance(figure.reported)
+            label = TEST_MISSES[0] if inside else TEST_MISSES[1]
+        by_holding[key].add(label)
+    order = (*TEST_MISSES, "Unresolved", "Tests met", "No qualifying test")
+    groups = {label: [] for label in order}
+    for key, results in by_holding.items():
+        first = next((label for label in order if label in results), "No qualifying test")
+        groups[first].append(key)
+    return {label: members for label, members in groups.items() if members}
+
+
+def _dependency_test(st, paths, group, summaries, key, *, operating_review=None):
+    from src.holdings_drivers import show_linked_excerpts
+    from src.holdings_hypothesis_ui import _show_links
+    from src.holdings_watchlist_scenario import _single_dependency, render_test_weights
+
+    keys = {link.identity for link in group.links}
+    if not summaries or not keys <= summaries.keys():
+        return
+    token = sha256(repr((group, paths)).encode()).hexdigest()[:24]
+    with st.expander("What if the new company shares this business dependency?"):
+        _show_links(st, group)
+        show_linked_excerpts(st, (group,), summaries)
+        st.caption("Test each company separately with and without the link. The excerpts cover existing holdings. "
+                   "The link to a new company is hypothetical and stays in this session.")
+        if not st.checkbox("I reviewed these links and excerpts for this test", key=f"{key}-{token}"):
+            return
+        rows = _single_dependency(paths, keys)
+        fields = ("Company", "Stocks linked", "Mix without link", "Mix with link", "Change vs stocks",
+                  "Largest weight", "Lower largest, more linked")
+        st.html(view._wrap(view._table("Watchlist exposure to one assumption", fields, rows)))
+        st.caption("Weights compare stocks alone with each mix at the final close. The last column counts closes "
+                   "when the largest weight fell and the linked weight rose together, comparing both to stocks "
+                   "alone at two decimals. A business link gives no direction or size for a price move.")
+        if operating_review and len(paths) == 1 and rows:
+            ticker, path = next(iter(paths.items()))
+            render_test_weights(st, ticker, path, *operating_review)
+
+
+def _shortlist(st, candidates, prefix, now, profile, checks, choices, summaries):
+    """Read only explicitly selected companies, once per render. Preserve the owner's order."""
+    if len(candidates) < 2:
+        return {}
+    with st.expander("What changed across my watchlist?"):
+        selected = st.multiselect("Unheld companies to review together", tuple(candidates),
+                                  format_func=lambda k: k[0], placeholder="Choose at least two companies",
+                                  key=prefix + "-shortlist")
+        if len(selected) < 2 or any(key not in candidates for key in selected):
+            return {}
+        loaded = {key: candidates[key][2]() for key in selected}
+        rows = [_shortlist_row(*candidates[key][:2], research, now) for key, research in loaded.items()]
+        columns = ("Company", "Period end", "Accepted UTC", "Filing timing", "Revenue basis", "Sales YoY", "Margin change",
+                   "Cash share change", "Check next")
+        st.html(view._wrap(view._table("Watchlist review shortlist", columns, rows)))
+        st.caption("Filing timing compares SEC acceptance with your current thesis or later review. "
+                   "Sales, operating margin and cash share use each company’s own year-ago period. Cash share "
+                   "is operating cash less PP&E spending, divided by sales. A dash means no verified figure "
+                   "or flag. Inspect a company below for the periods, sources and possible portfolio links.")
+        paths = _shortlist_prices(st, [candidates[key][0] for key in selected], profile, checks, now, prefix)
+        if paths and choices and summaries:
+            from src.holdings_hypothesis_ui import _description
+            index = st.selectbox("Shared assumption for the shortlist", range(len(choices)), index=None,
+                                 format_func=lambda i: f"#{i + 1} · {choices[i].event} · {_description(choices[i])}",
+                                 key=prefix + "-dependency")
+            if index is not None:
+                _dependency_test(st, paths, choices[index], summaries, prefix + "-shortlist-test")
+        with st.container(horizontal=True):
+            for key in selected:
+                st.button(f"Inspect {key[0]}", key=f"{prefix}-inspect-{key[0]}-{key[1]}",
+                          on_click=st.session_state.__setitem__, args=(prefix, key))
+        return loaded
+
+
+def _candidate_operating_tests(st, key, group, linked, summaries, linked_forecasts, prefix):
+    """Test the proposed link against the owner's history, without attributing any test to the candidate."""
+    from src.holdings_drivers import show_linked_excerpts
+    from src.holdings_estimate_exposure import _gaps, _shared_operating_misses
+    from src.holdings_measure_guidance import measure_amount, test_wording
+    from src.holdings_operating_test import revised_test
+
+    if not summaries or not linked.keys() <= summaries.keys():
+        return
+    token = sha256(repr((key, group)).encode()).hexdigest()[:24]
+    if not st.checkbox("Check operating tests behind this assumption", key=f"{prefix}-operating-{token}"):
+        return
+    reviews, tests = linked_forecasts(linked)
+    linked_at = _utc_timestamp(group.saved_at)
+    selected = [(identity, figure, tests.get(figure.entry)) for identity, review in reviews.items()
+                for figure in review.figures if figure.entry.measure_ref
+                and linked_at < _utc_timestamp(figure.entry.saved_at)]
+    if not selected:
+        st.caption("No verified operating tests for these links. Each holding needs a current direct 10-Q "
+                   "and a linked forecast locked after the assumption was saved.")
+        return
+    with st.expander("Check the disclosures for the linked holdings"):
+        show_linked_excerpts(st, (group,), summaries)
+    scope = token, reviews, tuple(test.receipt if test else None for _, _, test in selected)
+    receipt = sha256(repr(scope).encode()).hexdigest()[:24]
+    if not st.checkbox(f"I reviewed the existing holdings and disclosures before comparing {key[0]}",
+                       key=f"{prefix}-review-{receipt}"):
+        return
+    rows, verified, miss_times = [], set(), []
+    overview = st.container()
+    for index, (identity, figure, result) in enumerate(selected):
+        entry = figure.entry
+        ticker = identity[0]
+        if not result or result.problem:
+            st.caption(f"{ticker} · {figure.label} · {result.problem if result else 'Operating test unavailable'}")
+            continue
+        verified.add(identity)
+        target, reading = result.target, result.comparison.reading
+        if not result.met:
+            miss_times.append((identity, figure.label, reviews[identity].accepted_at, _utc_timestamp(reading.saved_at)))
+        revised, _ = revised_test(entry, result)
+        financial = "No range"
+        if entry.low_usd:
+            gap = entry.range_distance(figure.reported)
+            financial = "Below" if gap < 0 else "Above" if gap > 0 else "Within"
+        rows.append((ticker, entry.end, figure.label, target.metric, test_wording(target, result.rule),
+                     measure_amount(reading.amount, reading.unit), "Met" if result.met else "Missed", financial,
+                     ("Met" if revised.met else "Missed") if revised else "—"))
+        with st.expander(f"{ticker} · {figure.label} · {entry.end} · Check evidence"):
+            st.text(f"Assumption at lock · {entry.reason}\n{entry.range_label}\n"
+                    f"Filed · {view.exact_usd(figure.reported)}", width="stretch")
+            sources = [("10-Q", reviews[identity].source_url), ("Target", target.source), ("Reading", reading.source)]
+            if revised:
+                st.text(f"Revised · {test_wording(revised.target, result.rule)}")
+                sources.append(("Revision", revised.target.source))
+            for name, url in sources:
+                st.link_button(f"{ticker} · {name}", url, key=f"{prefix}-{receipt}-{index}-{name}")
+    overview.caption(f"{len(verified)} of {len(linked)} linked holdings have checked tests. Only conditions locked "
+                     f"after the link count. The possible link to {key[0]} is hypothetical.")
+    if not rows:
+        return
+    fields = ("Holding", "Quarter end", "Figure", "Measure", "Locked test", "My reading", "Test", "Financial range",
+              "At revision (hypothetical)")
+    overview.html(view._wrap(view._table("Operating tests behind the candidate comparison", fields, rows)))
+    comparisons = {k: _gaps(review.figures, False) for k, review in reviews.items()}
+    for _, (_, end, label, timing), misses, _, _ in _shared_operating_misses((group,), comparisons, tests):
+        names = ", ".join(link.ticker for link in misses)
+        overview.caption(f"{names} missed the tests attached to their {label.lower()} forecasts for {end}, "
+                         f"locked {timing.lower()} the quarter. What evidence would show that {key[0]} faces "
+                         "a different risk? A shared cause is unverified.")
+    groups = _test_groups(linked, selected)
+    if inside := groups.get(TEST_MISSES[0]):
+        names = ", ".join(k[0] for k in inside)
+        overview.caption(f"{names} · A financial result landed inside your range despite a missed test.")
+    return groups, miss_times
+
+
+def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, limits=None, summaries=None,
+                     linked_forecasts=None):
     held = {p.identity: p for p in profile.positions}
     held_issuers = {p.sec_cik for p in profile.positions}
     held_symbols = {p.ticker.replace(".", "-") for p in profile.positions}
@@ -562,6 +831,7 @@ def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, 
         return
     scope = profile.revision, revision, tuple(candidates), tuple(r.saved_at for r in choices)
     prefix = "hp-watchlist-fit-" + sha256(repr(scope).encode()).hexdigest()[:24]
+    shortlist = _shortlist(st, candidates, prefix, now, profile, checks, choices, summaries)
     key = st.selectbox("Unheld company to compare", tuple(candidates), index=None, format_func=lambda k: k[0],
                        placeholder="Review a watchlist company without adding a position", key=prefix)
     if not key:
@@ -593,8 +863,15 @@ def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, 
         shared = sorted(terms & _terms(thesis.summary))
         if shared:
             st.text("Shared wording to check · " + ", ".join(shared), width="stretch")
-    research = load()
-    _business_changes(st, watchlist, key, research, row.links if row else (), thesis, follow, now)
+    research = shortlist[key] if key in shortlist else load()
+    linked = {link.identity: watchlist[link.identity][2]() for link in row.links} if row else {}
+    _business_changes(st, company, research, linked, thesis, follow, now)
+    if thesis and research.thesis_test:
+        st.markdown("**Did the quarter move in the direction I flagged for revisiting my thesis?**")
+        render_filed_test(st, company, research.thesis_test)
+    operating_review = None
+    if row and linked_forecasts:
+        operating_review = _candidate_operating_tests(st, key, row, linked, summaries, linked_forecasts, prefix)
     if research.saves and st.checkbox(f"Explain annual P/E · {company.ticker}", key=prefix + "-pe-" + key[1]):
         from src.holdings_watchlist_valuation import render_candidate_valuation
         render_candidate_valuation(st, company, research, checks.get(key, {}), now)
@@ -609,6 +886,9 @@ def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, 
     if row:
         _co_movement(st, company, [held[link.identity] for link in row.links], checks, profile, now)
     comparison = _portfolio_comparison(st, company, profile, checks, now, prefix, limits)
+    if comparison and comparison.mix and row:
+        _dependency_test(st, {company.ticker: comparison.mix.path}, row, summaries, prefix + "-one-" + key[1],
+                         operating_review=operating_review)
     if comparison and (comparison.declines or comparison.candidate_drawdown) and len(choices) > 1:
         st.caption("To isolate overlapping holdings, compare and review two or more saved assumptions below.")
     return comparison

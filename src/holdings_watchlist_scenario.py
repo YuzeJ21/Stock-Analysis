@@ -1,12 +1,14 @@
 """Session-only comparison of historical price paths at a user-specified starting weight."""
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, localcontext
 from hashlib import sha256
 
 from src import holdings_review as view
 from src.holdings_concentration import leading_weight, stock_exposure
-from src.holdings_risk import _worst_losses, assumption_groups, drawdown_timing
+from src.holdings_risk import _below_high, _worst_losses, assumption_groups, drawdown_timing
 from src.holdings_scenarios import scenario_rate, scenario_weight
+from src.holdings_sessions import close_time
 
 
 @dataclass(frozen=True)
@@ -22,25 +24,37 @@ class MixExposure:
     revision: str
     closing_weight: Decimal
     path: tuple[_MixClose, ...]
-    crossings: dict[tuple[int, int], str]
+    intervals: dict[tuple[int, int], str]
 
 
 @dataclass(frozen=True)
 class _MixReplay:
     windows: list
     events: list
-    recovery: list
+    recoveries: dict[str, list]
     closing_weight: Decimal
     concentration: list
     limits: list
     path: tuple[_MixClose, ...]
     duration: str
-    crossings: dict[tuple[int, int], str]
+    intervals: dict[tuple[int, int], str]
+
+
+@dataclass(frozen=True)
+class _ShortlistReplay:
+    rows: list
+    longer: list[str]
+    paths: dict[str, tuple[_MixClose, ...]]
+    declines: dict[tuple[str, str], list[str]]
+
+
+def _return_rate(path, start, end):
+    opening = sum(path[start].values())
+    return (sum(path[end].values()) - opening) * 100 / opening
 
 
 def _change(path, start, end):
-    opening = sum(path[start].values())
-    return scenario_rate((sum(path[end].values()) - opening) * 100 / opening)
+    return scenario_rate(_return_rate(path, start, end))
 
 
 def _drawdown(dates, path):
@@ -96,15 +110,18 @@ def _mix_concentration(ticker, dates, baskets, weights):
     return rows
 
 
-def _interval_returns(values, mix, left, right):
+def _contributions(mix, left, right):
     base = sum(mix[left].values())
-    parts = [scenario_rate((mix[right][k] - mix[left][k]) * 100 / base, " pp")
-             for k in ("stocks", "candidate")]
-    return _change(values, left, right), _change(mix, left, right), *parts
+    return tuple(scenario_rate((mix[right][k] - mix[left][k]) * 100 / base, " pp")
+                 for k in ("stocks", "candidate"))
+
+
+def _interval_returns(values, mix, left, right):
+    return _change(values, left, right), _change(mix, left, right), *_contributions(mix, left, right)
 
 
 def _mix_recovery(dates, values, mix, left, trough):
-    """Compare each basket with its own value on the stock peak date, including ties."""
+    """Compare each basket with its own value on the selected peak date, including ties."""
     if trough == len(dates) - 1:
         return []
     events = {}
@@ -122,14 +139,13 @@ def _mix_recovery(dates, values, mix, left, trough):
     return [(dates[i], " / ".join(events[i]), *_interval_returns(values, mix, left, i)) for i in sorted(events)]
 
 
-def _mix_windows(dates, prices, values, percent, *, ticker, limits=None):
+def _mix_path(dates, prices, values, percent):
     """Start once at equal total capital. Only the candidate's relative weight is hypothetical."""
     if type(percent) not in (int, float) or not 0 < percent < 100:
         raise ValueError("Enter a starting weight greater than 0% and less than 100%.")
     if len(dates) != 22 or len(prices) != len(dates) or len(values) != len(dates):
         raise ValueError("This test needs 22 matching closes.")
     weight = Decimal(str(percent))
-    rows, events = [], {}
     with localcontext() as ctx:
         ctx.prec = 128
         opening = sum(values[0].values())
@@ -140,12 +156,22 @@ def _mix_windows(dates, prices, values, percent, *, ticker, limits=None):
                     candidate=weight * opening * price)
                for held, price in zip(values, prices, strict=True)]
         weights = [row["candidate"] * 100 / sum(row.values()) for row in mix]
-        baskets, path = [], []
+        path = []
         for day, positions, row in zip(dates, values, mix, strict=True):
             scaled = {key: amount * stock_scale for key, amount in positions.items()}
             path.append(_MixClose(day, scaled, row["candidate"], sum(row.values())))
-            held = {name: amount for (name, _), amount in scaled.items()}
-            baskets.append((held, {**held, ticker: row["candidate"]}))
+    return tuple(path), mix, weights
+
+
+def _mix_windows(dates, prices, values, percent, *, ticker, limits=None):
+    path, mix, weights = _mix_path(dates, prices, values, percent)
+    rows, events = [], {}
+    with localcontext() as ctx:
+        ctx.prec = 128
+        baskets = []
+        for close in path:
+            held = {name: amount for (name, _), amount in close.stocks.items()}
+            baskets.append((held, {**held, ticker: close.candidate}))
         concentration = _mix_concentration(ticker, dates, baskets, weights)
         history = _limit_history(dates, baskets, limits)
         for label, start, end in (("Full 21", 0, 21), ("Earlier 10", 1, 11), ("Latest 10", 11, 21)):
@@ -159,15 +185,100 @@ def _mix_windows(dates, prices, values, percent, *, ticker, limits=None):
                     events[stock_pair] = "Stocks"
                 if mix_pair:
                     events[mix_pair] = "Both" if mix_pair == stock_pair else "Mix"
-        comparisons, recovery = [], []
+        comparisons, recoveries, intervals = [], {}, {}
         for (peak, trough), name in events.items():
             left, right = dates.index(peak), dates.index(trough)
             comparisons.append((name, peak, trough, *_interval_returns(values, mix, left, right)))
-            if name in ("Stocks", "Both"):
-                recovery = _mix_recovery(dates, values, mix, left, right)
+            intervals[left, right] = f"Worst · {name}"
+            if recovery := _mix_recovery(dates, values, mix, left, right):
+                recoveries[name] = recovery
     duration, crossings = drawdown_timing(dates, (values, mix), ("Stocks", "Mix"),
                                           drawdown_limit=(limits or {}).get("drawdown"))
-    return _MixReplay(rows, comparisons, recovery, weights[-1], concentration, history, tuple(path), duration, crossings)
+    for pair, name in crossings.items():
+        reason = f"First crossing · {name}"
+        intervals[pair] = f"{intervals[pair]} / {reason}" if pair in intervals else reason
+    return _MixReplay(rows, comparisons, recoveries, weights[-1], concentration, history, path, duration, intervals)
+
+
+def _shortlist_mixes(dates, values, series, weight):
+    """Compare the same capital and dates with only one unheld company in each test."""
+    rows, longer, paths, declines = [], [], {}, {}
+
+    def measure(name, path, weights):
+        pair, loss = _drawdown(dates, path)
+        if pair:
+            declines.setdefault(pair, []).append(name)
+        history = _below_high(dates, path)
+        exposure = (scenario_weight(max(weights)), scenario_weight(weights[-1])) if weights else ("—", "—")
+        rows.append((name, *exposure, _change(path, 0, -1), loss, *(pair or ("—", "—")),
+                     history.longest, history.active))
+        return history, loss
+
+    with localcontext() as ctx:
+        ctx.prec = 128
+        baseline, stock_loss = measure("Stocks alone", values, None)
+        for ticker, prices in series.items():
+            paths[ticker], path, weights = _mix_path(dates, prices, values, weight)
+            history, loss = measure(ticker, path, weights)
+            if (loss != stock_loss and history.longest > baseline.longest
+                    and max(history.declines) < max(baseline.declines)):
+                longer.append(ticker)
+    return _ShortlistReplay(rows, longer, paths, declines)
+
+
+def _shortlist_interval(values, paths, left, right):
+    """Use each basket's actual capital at the chosen peak, including weight drift."""
+    with localcontext() as ctx:
+        ctx.prec = 128
+        stocks = _return_rate(values, left, right)
+        rows = [("Stocks alone", "—", scenario_rate(stocks, " pp"), "—", scenario_rate(stocks), "—")]
+        for ticker, path in paths.items():
+            pair = [dict(stocks=sum(p.stocks.values()), candidate=p.candidate) for p in (path[left], path[right])]
+            weight = path[left].candidate * 100 / path[left].total
+            result = _return_rate(pair, 0, 1)
+            rows.append((ticker, scenario_weight(weight), *_contributions(pair, 0, 1),
+                         scenario_rate(result), scenario_rate(result - stocks, " pp")))
+    return rows
+
+
+def render_shortlist_mixes(st, dates, values, series, key, selection):
+    token = sha256(repr((selection, dates, values, series)).encode()).hexdigest()[:24]
+    weight = st.number_input("Opening weight for each separate test (%)", value=None, min_value=0., max_value=100.,
+                             step=0.5, key=f"{key}-shortlist-mix-{token}",
+                             help="Try each company separately. Reduce all held stocks proportionally on the first "
+                                  "date, then let weights drift. This changes no positions or saved limits.")
+    if weight is None:
+        return
+    try:
+        replay = _shortlist_mixes(dates, values, series, weight)
+    except ValueError as exc:
+        st.caption(str(exc))
+        return
+    columns = ("Test", "Peak weight", "End weight", "Return", "Worst decline", "Peak", "Trough",
+               "Longest below high", "Still below")
+    st.html(view._wrap(view._table("One watchlist company at a time", columns, replay.rows)))
+    if replay.longer:
+        st.caption(f"{', '.join(replay.longer)} · A smaller worst decline came with a longer stretch below a high.")
+    st.caption(f"Each test starts with {scenario_weight(Decimal(str(weight)))} in one company, reducing current "
+               "stocks proportionally. Weights drift without rebalancing. Peak and end weights describe that company. "
+               "Each basket sets its own worst decline dates. The last two columns count consecutive closes below "
+               "a running high, including stretches outside that decline. A tie ends a stretch. "
+               "These historical tests leave holdings unchanged.")
+    if replay.declines:
+        def label(pair):
+            return f"{pair[0]} to {pair[1]} · Worst for {', '.join(replay.declines[pair])}"
+
+        pair = st.selectbox("Compare mixes over the same decline", tuple(replay.declines), index=None,
+                            format_func=label, placeholder="Choose a basket’s peak and trough",
+                            key=f"{key}-decline-{token}-{weight}")
+        if pair:
+            rows = _shortlist_interval(values, replay.paths, dates.index(pair[0]), dates.index(pair[1]))
+            columns = ("Test", "Candidate at start", "From stocks", "From candidate", "Return", "Change vs stocks")
+            st.html(view._wrap(view._table("Mix returns on the same dates", columns, rows)))
+            st.caption("Use each basket’s value at the selected peak. Weights keep drifting from the first close. "
+                       "Contributions are percentage points of that basket’s return, rounded separately. "
+                       "Other baskets can gain over these dates. Change compares each return with stocks alone.")
+    return replay.paths
 
 
 def render_candidate_mix(st, ticker, dates, prices, values, key, *, limits=None):
@@ -197,16 +308,19 @@ def render_candidate_mix(st, ticker, dates, prices, values, key, *, limits=None)
             st.html(view._wrap(view._table("Compare drawdowns on the same dates", columns, replay.events)))
             st.caption("The last two columns split the mix return using weights at each peak. "
                        "These full-window declines can overlap. Read each row separately.")
-            if replay.recovery:
+            for name, peak, trough, *_ in replay.events:
+                basket = {"Stocks": "the stock portfolio’s", "Both": "both baskets’", "Mix": "the mix’s"}[name]
+                if name not in replay.recoveries:
+                    st.caption(f"The trough of {basket} largest decline is the latest close. No later close is available.")
+                    continue
                 fields = ("Close", "Starting value", "Stock return", "Mix return", "Stocks in mix", f"{ticker} in mix")
-                title = "Recovery from the stock portfolio’s largest decline"
-                peak, trough = next(row[1:3] for row in replay.events if row[0] in ("Stocks", "Both"))
-                st.html(view._wrap(f"<details><summary>Did including {view._e(ticker)} change recovery?</summary>"
-                                   f"<small>Stock peak {peak} · Trough {trough}. Compare each basket with its own "
-                                   "value on the stock peak date. Rows show the first close at or above that value "
+                title = f"Recovery from {basket} largest decline"
+                st.html(view._wrap(f"<details><summary>{title}</summary>"
+                                   f"<small>Peak {peak} · Trough {trough}. Compare each basket with its own "
+                                   "value on this peak date. Rows show the first close at or above that value "
                                    "from the trough onward, or the latest close if still below. Contributions use "
-                                   "weights on the stock peak date.</small>" + view._table(title, fields, replay.recovery)
-                                   + "</details>"))
+                                   "weights on the peak date.</small>"
+                                   + view._table(title, fields, replay.recoveries[name]) + "</details>"))
             st.html(view._wrap(replay.duration))
         columns = ("Point", "Close", f"{ticker} weight", f"{ticker} rank", "Largest stock", "Largest in mix",
                    "Top two stocks", "Top two in mix")
@@ -220,7 +334,7 @@ def render_candidate_mix(st, ticker, dates, prices, values, key, *, limits=None)
             st.caption("Counts cover all 22 closes. Only weights strictly above today's limit at two decimals count. "
                        "The final columns count dates above the limit in just one basket and show the first such date. "
                        "A top-two comparison needs two current holdings. This replay creates no alerts.")
-        return MixExposure(f"{key}-{token}-{weight}", replay.closing_weight, replay.path, replay.crossings)
+        return MixExposure(f"{key}-{token}-{weight}", replay.closing_weight, replay.path, replay.intervals)
 
 
 def _link_groups(path, memberships, proposed):
@@ -234,6 +348,98 @@ def _link_groups(path, memberships, proposed):
     groups.append(("Any selected", memberships.keys(), True))
     groups.append(("Two or more", {k for k, links in memberships.items() if len(links) >= 2}, len(proposed) >= 2))
     return groups
+
+
+def _link_exposure(close, keys, included):
+    """Compare current stocks with an identical mix under both possible link decisions."""
+    held, current = stock_exposure(close.stocks, keys)
+    without = held * 100 / close.total
+    closing = (held + (close.candidate if included else 0)) * 100 / close.total
+    return current, without, closing
+
+
+def _exposure_cells(current, without, closing):
+    return (scenario_weight(current), scenario_weight(without), scenario_weight(closing),
+            scenario_rate(closing - current, " pp"))
+
+
+def _single_dependency(paths, keys):
+    """Count only simultaneous changes that are visible at the displayed precision."""
+    rows = []
+    with localcontext() as ctx:
+        ctx.prec = 128
+        for ticker, path in paths.items():
+            matches = 0
+            for close in path:
+                held = {name: amount for (name, _), amount in close.stocks.items()}
+                if not keys <= close.stocks.keys() or ticker in held or len(held) != len(close.stocks):
+                    break
+                start = leading_weight(held, 1)[1]
+                end = leading_weight(held | {ticker: close.candidate}, 1)[1]
+                current, without, closing = _link_exposure(close, keys, True)
+                if end < start and round(closing, 2) > round(current, 2):
+                    matches += 1
+            else:
+                if path:
+                    rows.append((ticker, *_exposure_cells(current, without, closing),
+                                 f"{start:.2f}% → {end:.2f}%", f"{matches} of {len(path)}"))
+    return rows
+
+
+TEST_MISSES = ("Miss inside financial range", "Other miss")
+
+
+def _miss_timing(start, end, inputs):
+    """Both the filed result and the exact current transcription must predate a close."""
+    first, final = close_time(date.fromisoformat(start)), close_time(date.fromisoformat(end))
+    rows, by_close = [], set()
+    for key, figure, accepted, recorded in inputs:
+        available = max(accepted, recorded)
+        if available < final:
+            by_close.add(key)
+        state = ("Before first close" if available < first else
+                 "During window" if available < final else "At or after final close")
+        rows.append((key[0], figure, f"{accepted:%Y-%m-%d %H:%M:%S}", f"{recorded:%Y-%m-%d %H:%M:%S}", state))
+    return rows, by_close
+
+
+def render_test_weights(st, ticker, path, groups, miss_times):
+    """Today's checked outcomes at the two closing allocations, with the candidate kept separate."""
+    close = path[-1]
+    rows, misses = [], set()
+    with localcontext() as ctx:
+        ctx.prec = 128
+        for label, keys in groups.items():
+            if label in TEST_MISSES:
+                misses.update(keys)
+            current, mixed, _ = _link_exposure(close, keys, False)
+            rows.append((label, ", ".join(key[0] for key in keys), scenario_weight(current),
+                         scenario_weight(mixed), scenario_rate(mixed - current, " pp")))
+        weight = close.candidate * 100 / close.total
+        rows.append(("Possible new link", ticker, "—", scenario_weight(weight), scenario_rate(weight, " pp")))
+        if misses:
+            current, mixed, _ = _link_exposure(close, misses, False)
+            st.caption(f"Holdings that missed at least one test account for {scenario_weight(current)} of all stocks "
+                       f"and {scenario_weight(mixed)} of the mix at the {close.date} close.")
+    fields = ("Operating tests", "Company", "Stocks alone", "In mix", "Change")
+    st.html(view._wrap(view._table("Operating tests at the final mix weights", fields, rows)))
+    st.caption("Each linked holding counts once. A miss inside a financial range takes priority, followed by "
+               f"other misses and unresolved tests. No test outcome is assigned to {ticker}.")
+    if not miss_times:
+        return
+    timing, by_close = _miss_timing(path[0].date, close.date, miss_times)
+    if by_close != misses:
+        with localcontext() as ctx:
+            ctx.prec = 128
+            current, mixed, _ = _link_exposure(close, by_close, False)
+        st.caption("Counting only holdings with evidence for a current miss before the final close gives "
+                   f"{scenario_weight(current)} of stocks and {scenario_weight(mixed)} of the mix.")
+    with st.expander("When did the evidence for each miss arrive?"):
+        fields = ("Holding", "Figure", "10-Q accepted UTC", "Reading saved UTC", "Later input")
+        st.html(view._wrap(view._table("When the current operating miss evidence arrived", fields, timing)))
+        st.caption(f"The window runs from the {path[0].date} close to the {close.date} close. A holding counts "
+                   "once if both inputs for any current miss predate the final close. A correction uses its "
+                   "own save time. Earlier versions could have led to different conclusions.")
 
 
 def _link_weights(path, memberships, proposed):
@@ -251,12 +457,7 @@ def _link_weights(path, memberships, proposed):
                     peak = linked
                     contribution = view.pct(extra * 100 / close.total, unit=" pp", signed=False)
                     details = (scenario_weight(peak), close.date, contribution)
-            latest = path[-1]
-            held, current = stock_exposure(latest.stocks, keys)
-            without = held * 100 / latest.total
-            closing = (held + (latest.candidate if included else 0)) * 100 / latest.total
-            rows.append((name, scenario_weight(current), scenario_weight(without), scenario_weight(closing),
-                         scenario_rate(closing - current, " pp"), *details))
+            rows.append((name, *_exposure_cells(*_link_exposure(path[-1], keys, included)), *details))
     return rows
 
 
@@ -287,8 +488,7 @@ def _shared_tradeoffs(path, memberships, proposed, ticker):
             for measure, points in lower.items():
                 matches = []
                 for close, change in points:
-                    amount, current = stock_exposure(close.stocks, keys)
-                    combined = (amount + close.candidate) * 100 / close.total
+                    current, _, combined = _link_exposure(close, keys, True)
                     if round(combined, 2) > round(current, 2):
                         matches.append((combined - current, close.date, change, f"{current:.2f}% → {combined:.2f}%"))
                 if matches:
@@ -298,9 +498,9 @@ def _shared_tradeoffs(path, memberships, proposed, ticker):
     return rows
 
 
-def _crossing_rows(path, crossings, memberships, proposed, ticker):
+def _decline_rows(path, intervals, memberships, proposed, ticker):
     """Price both baskets over each distinct interval, using one group per held issuer."""
-    if not crossings or not _link_groups(path, memberships, proposed):
+    if not intervals or not _link_groups(path, memberships, proposed):
         return []
     identities = path[0].stocks.keys()
     if any(close.stocks.keys() != identities for close in path) or any(k[0] == ticker for k in identities):
@@ -310,8 +510,8 @@ def _crossing_rows(path, crossings, memberships, proposed, ticker):
     rows = []
     with localcontext() as ctx:
         ctx.prec = 128
-        for (peak, first), label in crossings.items():
-            start, end = path[peak], path[first]
+        for (peak, last), label in intervals.items():
+            start, end = path[peak], path[last]
             dates = label, start.date, end.date
             base = sum(start.stocks.values())
             for name, keys in groups.items():
@@ -348,14 +548,15 @@ def render_candidate_links(st, comparison, memberships, assumptions, consent):
     st.caption("Each holding counts once per row. Rows can overlap. The change compares the linked mix "
                "with current stocks. A link is a hypothesis about exposure. It gives no direction or size "
                "for a price move. No business links are saved.")
-    if moves := _crossing_rows(exposure.path, exposure.crossings, memberships, set(proposed), ticker):
-        with st.expander("Which holdings contributed when a decline first crossed the limit?"):
-            fields = ("Dates set by", "Prior high", "First crossing", "Links and holdings", "Stocks", "Mix")
-            title = "Contributions at the first drawdown limit crossing"
+    if moves := _decline_rows(exposure.path, exposure.intervals, memberships, set(proposed), ticker):
+        with st.expander("Which linked holdings contributed to each basket’s decline?"):
+            fields = ("Dates set by", "Prior high", "End", "Links and holdings", "Stocks", "Mix")
+            title = "Business links during stock and mix declines"
             st.html(view._wrap(view._table(title, fields, moves)))
-            st.caption(f"Each basket sets its own dates. Compare both over each interval using their respective "
-                       f"starting values. Each stock counts once under its selected links. {ticker} appears "
-                       "separately with its proposed links. Today’s links cannot establish why prices moved.")
+            st.caption("Worst ends at each basket’s deepest drawdown. First crossing ends when a decline first "
+                       "exceeded your saved limit, if applicable. Compare both baskets from the same prior high "
+                       f"date using their own starting values. Count each stock once per interval. {ticker} appears "
+                       "separately with its proposed links. Intervals can overlap. Links cannot explain causation.")
     if conflicts := _shared_tradeoffs(exposure.path, memberships, set(proposed), ticker):
         with st.expander("Did lower concentration hide more shared exposure?"):
             fields = ("Assumption", "Lower weight", "Closes", "Date", "Stock weight", "Linked weight", "Linked change")

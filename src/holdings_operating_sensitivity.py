@@ -1,10 +1,10 @@
 """Session-only comparisons of operating changes against two fixed exit EPS targets."""
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
+from decimal import ROUND_FLOOR, Decimal, localcontext
 from hashlib import sha256
 
 from src import holdings_review as view
 from src.holdings_concentration import stock_exposure
-from src.holdings_earnings_hurdle import _sales_and_margin_targets, _share_limit, eps_gap_display
+from src.holdings_earnings_hurdle import _sales_and_margin_targets, _share_limit, eps_gap_display, operating_bound
 from src.holdings_portfolio_valuation import _multiple, _numbers
 from src.holdings_scenarios import scenario_dollars, scenario_rate, scenario_weight
 
@@ -43,19 +43,6 @@ def _sensitivity_row(change, case, amounts):
         drivers = ", ".join(alone) or ("Near alone" if "Near" in levels[1:4] else "Only together")
     return (change.plan.ticker, _multiple(multiple), scenario_dollars(required), *gaps,
             f"{levels[0]} → {levels[-1]}", drivers), origin, levels[-1] == "Below"
-
-
-def operating_bound(value, prefix="", suffix="", rounding=ROUND_CEILING):
-    """Show a minimum (or maximum) operating input without rounding past the requirement."""
-    with localcontext() as ctx:
-        ctx.prec = 60
-        if value is None:
-            return "—"
-        if value > Decimal("1e20"):
-            return "Outside range"
-        step = Decimal(1).scaleb(min(-3, value.adjusted() - 2))
-        shown = value.quantize(step, rounding=rounding)
-        return f"{prefix}{shown:,f}{suffix}" if step >= Decimal("1e-9") else f"{prefix}{shown:E}{suffix}"
 
 
 def _recovery_cells(sales, margin, shares, required):

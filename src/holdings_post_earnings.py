@@ -1,6 +1,6 @@
 """Read-only comparison of held issuers at their own verified periodic filing times."""
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
 import functools
 from hashlib import sha256
@@ -16,6 +16,7 @@ from src.holdings_event_moves import event_moves, filing_window, render_contribu
 from src.holdings_events_ui import _last_report
 from src.holdings_expectations import (
     _BASES, _direct_quarter, _income_effects, expectation_review, prior_year_estimate_basis, render_estimate_context,
+    prior_quarter_estimate_basis, render_income_cases,
 )
 from src.holdings_fundamentals import (
     _amount, _inventory, _review, _source_retained, latest_snapshot, quarter_sources, reconcile_period,
@@ -44,6 +45,18 @@ def _filing(issuer, snapshot, inventory, kind, now):
             or not _source_retained(period, snapshot["context"]["filing_inventory"], checked)):
         return None, None, "Verify filing dates and versions in Financials."
     return period, anchor, ""
+
+
+def _previous_release_quarter(issuer, entry, period, snapshot, checked, summary, now):
+    """Require the adjacent original 10-Q on the same basis, known before the forecast lock."""
+    end = (date.fromisoformat(period.start) - timedelta(days=1)).isoformat()
+    history = summary.get("history") or ()
+    if (not history or str(history[-1]["end"]) != period.end
+            or (len(history) > 1 and str(history[-2]["end"]) != end)):
+        return None
+    if (entry.start, entry.end) != (period.start, period.end):
+        return None
+    return prior_quarter_estimate_basis(issuer, entry, snapshot, checked, now)
 
 
 def _quarterly_review(st, issuer, signal, snapshot, inventory, latest, now):
@@ -436,14 +449,15 @@ def _estimate_table(st, companies, available, estimates, matched, entries, root,
                       f"Margin effect {view.exact_usd(bridge.margin_effect, signed=True)} · "
                       f"Implied margin {view.pct(bridge.estimated_margin, signed=False)} → "
                       f"reported {view.pct(bridge.reported_margin, signed=False)}")
-            if bridge.revenue_difference > 0 > income.difference:
+            if bridge.sales.difference > 0 > income.difference:
                 detail += "\nRevenue exceeded your estimate. Which costs or other items explain the income shortfall?"
-            elif bridge.revenue_difference < 0 < income.difference:
+            elif bridge.sales.difference < 0 < income.difference:
                 detail += "\nRevenue fell short of your estimate. What helped income exceed it?"
             st.text(detail, width="stretch")
         st.caption("Margin is the listed income figure divided by revenue. The revenue effect holds the margin "
                    "implied by your two estimates fixed. The margin effect includes rounding. "
                    "Check the filing for the underlying causes.")
+        render_income_cases(st, (bridge for _, _, bridge in bridges))
     return assessments
 
 
@@ -643,6 +657,19 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
             return prior_year_estimate_basis(companies[identity], [entry], sources.get(identity),
                                              inventories.get(identity), now)
 
+        @functools.cache
+        def lesson_source(entry):
+            from src.holdings_expectations import _lesson_at_lock
+            identity = entry.ticker, entry.sec_cik
+            return _lesson_at_lock(entry, companies[identity], entries, sources.get(identity),
+                                   inventories.get(identity), now, project_root)
+
+        @functools.cache
+        def previous_quarter(entry):
+            identity = entry.ticker, entry.sec_cik
+            return _previous_release_quarter(companies[identity], entry, available[identity][0], sources[identity],
+                                             inventories[identity], summaries[identity], now)
+
         rows, available, gaps, newer = [], {}, {}, []
         margins, results = {}, {}
         for key, issuer in companies.items():
@@ -836,7 +863,9 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                         evidence = snapshots[key]["snapshot_id"], inventories[key]["packet_digest"]
                         render_explanation_search(st, figure, (summaries or {}).get(key), anchor, now,
                                                   (*evidence, profile.revision), operating=operating.get(figure.entry),
-                                                  year_ago=year_ago, guidance_review=guidance_review)
+                                                  year_ago=year_ago, guidance_review=guidance_review,
+                                                  lesson_source=lesson_source if profile.confirmed else None,
+                                                  previous_quarter=previous_quarter)
                     if thesis and key in matched:
                         from src.holdings_estimate_outcomes import render_estimate_outcome
                         render_estimate_outcome(st, figure, thesis, anchor, profile=profile, evidence=evidence,
@@ -849,18 +878,12 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
         if compare_quarters:
             with estimate_panel:
                 from src.holdings_estimate_exposure import render_estimate_exposure
-                from src.holdings_expectations import _lesson_at_lock
                 from src.holdings_growth_review import compare_saved_growth
                 assessments = _estimate_table(st, companies, available, estimates, matched, entries, project_root,
                                               now, operating, assessment_cache)
                 valuation = functools.partial(compare_saved_growth, companies.values(), profile, checks, versions,
                                               inventories=inventories, coverage=coverage, now=now,
                                               project_root=project_root, state=st.session_state)
-
-                def lesson_source(entry):
-                    identity = entry.ticker, entry.sec_cik
-                    return _lesson_at_lock(entry, companies[identity], entries, sources.get(identity),
-                                           inventories.get(identity), now, project_root)
 
                 eligible = matched | declines.keys() | peers.keys()
                 rising = render_estimate_exposure(

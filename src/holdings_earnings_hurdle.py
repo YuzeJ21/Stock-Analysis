@@ -1,5 +1,6 @@
 """Reverse owner assumptions into required diluted earnings and revisit a confirmed scenario."""
-from decimal import Decimal, localcontext
+from dataclasses import dataclass
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
 from hashlib import sha256
 
 from src import holdings_review as view
@@ -14,7 +15,7 @@ from src.holdings_scenarios import scenario_dollars, scenario_rate
 from src.holdings_valuation import EPS_CONFLICT
 from src.holdings_valuation_bridge import (
     _consistent_references, _dated, _ordinary_share, _retained, annual_pair_conflict, compare_annual_pe,
-    same_eps_split_history,
+    monitor_price_conflict, monitor_split_conflict, same_eps_split_history,
 )
 from src.holdings_valuation_monitor import _filing_change, _monitor_data, _point
 from src.online_filing_context import same_filing_metadata
@@ -83,24 +84,31 @@ def _annual_comparison(st, issuer, saves, inventory, now, status, end, years, as
         if problem and show_change:
             st.caption("Earlier earnings requirements unavailable. " + problem)
         return
-    old, new, _ = pair
     if operating:
-        before = next(context for row, _, context in points if row is old)
-        progress = sales_progress(before, points[0][2], inventory, saves=saves, now=now, inspected=inspected)
+        progress = checked_sales_change(st, points, pair, saves, inventory, now, inspected=inspected)
         if progress:
-            _show_repeated_sales(st, progress, old, new, end, years, cases, operating)
-        else:
-            st.caption("Sales comparison withheld. Check that the later 10-K repeats the prior sales figure "
-                       "and that the saved revenue definitions and amounts agree.")
-    if not show_change:
+            _show_repeated_sales(st, progress, pair[0], pair[1], end, years, cases, operating)
+    if show_change:
+        show_annual_change(st, pair, end, years, assumptions, cases, check)
+
+
+def checked_sales_change(st, points, pair, saves, inventory, now, *, inspected=None):
+    before = next(save["context"] for row, _, save in points if row is pair[0])
+    progress = sales_progress(before, points[0][2]["context"], inventory, saves=saves, now=now, inspected=inspected)
+    if not progress:
+        st.caption("Sales comparison withheld. Check that the later 10-K repeats the prior sales figure "
+                   "and that the saved revenue definitions and amounts agree.")
+    return progress
+
+
+def show_annual_change(st, pair, end, years, assumptions, cases, check):
+    """Apply one set of assumptions to both sides of a verified annual filing change."""
+    old, new, _ = pair
+    if issue := monitor_split_conflict(old, new, check):
+        st.caption(issue)
         return
-    split = _iso_date(check.get("last_split"))
-    if split and split > _iso_date(old["period_end"]):
-        st.caption(f"Monitor records a split on {split} after the earlier EPS. Check the per-share basis.")
-        return
-    closes = dict(check["closes"])
-    if old["price_date"] in closes and closes[old["price_date"]] != old["price"]:
-        st.caption(f"Monitor and the saved close disagree on {old['price_date']}. Verify both prices.")
+    if issue := monitor_price_conflict(old, dict(check["closes"])):
+        st.caption(issue)
         return
     rate, low, high = assumptions
     earlier, latest = _iso_date(old["price_date"]), _iso_date(new["price_date"])
@@ -135,8 +143,40 @@ def _annual_comparison(st, issuer, saves, inventory, now, status, end, years, as
 
 def _sales_and_margin_targets(needed, revenue, margin):
     """Solve one input at a time for positive earnings, keeping the other input fixed."""
-    return (needed * 100 / margin if margin > 0 else None,
-            needed * 100 / revenue if revenue > 0 else None)
+    sales = needed * 100 / margin if margin > 0 else None
+    rate = needed * 100 / revenue if revenue > 0 else None
+    # Leave guard digits from the 60-digit EPS division before rounding minimums up for display.
+    # Otherwise, for example, reversing $10 / 6 at 30M shares can put an exact tie above $50M.
+    with localcontext() as ctx:
+        ctx.prec = 40
+        return (ctx.plus(sales) if sales is not None else None,
+                ctx.plus(rate) if rate is not None else None)
+
+
+def operating_bound(value, prefix="", suffix="", rounding=ROUND_CEILING):
+    """Show a minimum (or maximum) operating input without rounding past the requirement."""
+    with localcontext() as ctx:
+        ctx.prec = 60
+        if value is None:
+            return "—"
+        if value > Decimal("1e20"):
+            return "Outside range"
+        step = Decimal(1).scaleb(min(-3, value.adjusted() - 2)) if value else Decimal(".001")
+        shown = value.quantize(step, rounding=rounding)
+        return f"{prefix}{shown:,f}{suffix}" if step >= Decimal("1e-9") else f"{prefix}{shown:E}{suffix}"
+
+
+def _plan_bound(value, prefix="", suffix="", *, rounding=ROUND_CEILING):
+    """Preserve exact two-place inputs. Round fractional requirements toward feasibility."""
+    if value is None:
+        return "—"
+    with localcontext() as ctx:
+        # As in _sales_and_margin_targets, discard residual digits from reversing a repeating EPS.
+        ctx.prec = 40
+        value = ctx.plus(value)
+        if value == value.quantize(Decimal(".01")):
+            return f"{prefix}{value:,.2f}{suffix}"
+        return operating_bound(value, prefix, suffix, rounding=rounding)
 
 
 def _operating_requirements(cases, revenue, margin, shares):
@@ -181,7 +221,8 @@ def _dilution_test(st, rows, earnings, shares, saved):
     table = []
     for multiple, required, *_ in rows:
         terms = _share_limit(earnings, required, shares)
-        limit, change = (count(terms[0]), scenario_rate(terms[1])) if terms else ("Outside supported range", "—")
+        limit, change = ((_plan_bound(terms[0], rounding=ROUND_FLOOR), scenario_rate(terms[1]))
+                         if terms else ("Outside supported range", "—"))
         table.append((_multiple(multiple), scenario_dollars(required), planned, limit, change))
     title = "Dilution at saved earnings" if saved else "Dilution at planned earnings"
     with st.expander(title):
@@ -189,7 +230,7 @@ def _dilution_test(st, rows, earnings, shares, saved):
         st.html(view._wrap(view._table(title, fields, table)))
         st.caption("Maximum shares equals your assumed earnings divided by required EPS. "
                    "A negative difference means the EPS target requires fewer shares at that level of earnings. "
-                   "Counts are rounded company-wide weighted average diluted shares in millions. "
+                   "Maximum weighted average diluted shares round down in millions. "
                    "The percentage uses unrounded counts.")
 
 
@@ -247,11 +288,11 @@ def _show_repeated_sales(st, progress, old, new, end, years, cases, operating):
         headers = ("Exit P/E", "Growth needed − last year", "Margin needed", "Needed − my margin",
                    "Scenario EPS − required")
         table = [(_multiple(m), scenario_rate(extra, " pp") if extra is not None else "—",
-                  "<0.005%" if rate < Decimal(".005") else view.pct(rate, signed=False),
+                  _plan_bound(rate, suffix="%"),
                   scenario_rate(gap, " pp"), scenario_dollars(difference, signed=True))
                  for m, extra, rate, gap, difference in rows]
         st.html(view._wrap(view._table("Repeating the last annual sales change", headers, table)))
-        st.caption("Growth needed holds your margin fixed. Margin needed holds the repeated sales pace fixed. "
+        st.caption("Growth needed holds your margin fixed. The minimum margin rounds up at the repeated sales pace. "
                    "Growth and margin differences are in percentage points. The EPS difference is in USD per share.")
         st.link_button(f"Earlier 10-K · {old['period_end']}", old["filing_ref"], key="hp-repeat-sales-prior")
         st.link_button(f"Latest 10-K · {new['period_end']}", new["filing_ref"], key="hp-repeat-sales-latest")
@@ -340,8 +381,7 @@ def _operating_output(st, cases, operating, context, years, *, base, saved=False
     table = []
     for multiple, required, gap, needed, sales, rate in rows:
         table.append((_multiple(multiple), scenario_dollars(required), scenario_dollars(gap, signed=True),
-                      scenario_dollars(needed), scenario_dollars(sales) if sales is not None else "—",
-                      "<0.005%" if rate < Decimal(".005") else view.pct(rate, signed=False)))
+                      _plan_bound(needed, "$"), _plan_bound(sales, "$"), _plan_bound(rate, suffix="%")))
         if base is not None:
             table[-1] += (_sales_growth(sales, base, years),)
     columns = ("Exit P/E", "Required EPS", "My EPS − required", "Earnings needed ($M)",
@@ -351,7 +391,8 @@ def _operating_output(st, cases, operating, context, years, *, base, saved=False
     title = "Saved operating assumptions" if saved else "Operating requirements at exit"
     st.html(view._wrap(view._table(title, columns, table)))
     st.caption("Each row holds the diluted share count fixed. Required sales and required margin are separate ways to "
-               "reach the required EPS. A positive gap means your assumed EPS exceeds that requirement.")
+               "reach the required EPS. Earnings, sales and margin minimums round up. "
+               "A positive gap means your assumed EPS exceeds the unrounded requirement.")
     if margin <= 0:
         st.caption("No positive sales amount can deliver positive earnings at a zero or negative margin. "
                    "Changing the share count alone cannot deliver positive EPS.")
@@ -380,7 +421,7 @@ def _original(record, issuer, saves, now):
     return record, before, old, end, cases
 
 
-def _history(st, issuer, saves, root, now):
+def _history(st, issuer, saves, root, now, *, selection=None):
     key = issuer.ticker, issuer.sec_cik
     try:
         rows, revision = saved_hurdles(root)
@@ -388,11 +429,17 @@ def _history(st, issuer, saves, root, now):
         st.warning("Cannot verify saved valuation assumptions. New calculations remain available without saving.")
         return None, None
     choices = [r for r in reversed(rows) if r.identity == key and _utc_timestamp(r.saved_at) <= now]
+    if selection and (not choices or choices[0] != selection[0]):
+        st.warning("The selected valuation changed. Reopen the challenge from the portfolio.")
+        return None, None
     if not choices:
         return None, (choices, revision)
+    selector = f"hp-saved-hurdle-{key[0]}-{key[1]}-{choices[0].snapshot_id}-{len(choices)}"
+    if selection:
+        st.session_state[selector] = 0
     option = st.selectbox("My saved assumptions", range(len(choices)),
                           format_func=lambda i: f"Version {len(choices) - i} · {choices[i].saved_at[:19]} UTC",
-                          key=f"hp-saved-hurdle-{key[0]}-{key[1]}-{choices[0].snapshot_id}-{len(choices)}")
+                          key=selector)
     record = choices[option]
     st.text(f"{record.years} annual periods · Price change {record.rate:+}% per year · "
             f"Exit P/E {record.low}× and {record.high}×")
@@ -560,7 +607,132 @@ def _sales_pace_eps(progress, base_eps, filed_eps, remaining):
         return matched, actual - matched, projected
 
 
-def _show_sales_pace_eps(st, original, subject, progress, latest_cases):
+def _operating_eps_row(ticker, progress, at_sales_pace, filed_eps):
+    """Scale the sales comparison by the change in verified operating margin."""
+    def display(value):
+        return "<0.005%" if value < Decimal("0.005") else view.pct(value, signed=False)
+
+    prior, latest = progress.prior_margin_pct, progress.current_margin_pct
+    if prior is None or latest is None or min(prior, latest) <= 0:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 60
+        at_income_pace = at_sales_pace * latest / prior
+        if at_income_pace > Decimal("1e20"):
+            return None
+        margin = at_income_pace - at_sales_pace
+        residual = Decimal(str(filed_eps)) - at_income_pace
+        return (ticker, display(prior), display(latest),
+                scenario_dollars(at_sales_pace), scenario_dollars(at_income_pace),
+                eps_gap_display(margin, path=False)[1], scenario_dollars(filed_eps),
+                eps_gap_display(residual, path=False)[1])
+
+
+def _show_operating_eps(st, rows, *, company_label="Holding"):
+    if not rows:
+        return
+    columns = (company_label, "Earlier margin", "Latest margin", "EPS at sales pace", "EPS at operating income pace",
+               "Margin step", "Filed EPS", "Remaining gap")
+    st.markdown("**How did operating margins affect the EPS comparison?**")
+    st.html(view._wrap(view._table("Filed EPS versus sales and operating income", columns, rows)))
+    st.caption("Starting with EPS at the sales pace, multiply by the latest operating margin divided by "
+               "the earlier margin. This models EPS moving in proportion to operating income. Both margins "
+               "must be positive. The remaining gap to filed diluted EPS can reflect taxes, interest, "
+               "share count or other factors. This comparison cannot separate them.")
+
+
+def show_sales_pace_basis(st, ticker, old, subject, progress, matched, difference, end, *, company_label="Holding"):
+    st.caption(f"Filed sales · {view.exact_usd(progress.prior_usd)} for {old['period_end']} to "
+               f"{view.exact_usd(progress.current_usd)} for {subject['period_end']}. "
+               f"Compound annual growth · {scenario_rate(progress.annual_growth_pct)}.")
+    st.caption(f"If diluted EPS had moved in proportion to sales, it would have gone from "
+               f"{scenario_dollars(old['eps'])} to {scenario_dollars(matched)}. "
+               f"Filed EPS was {scenario_dollars(subject['eps'])}. "
+               f"Difference · {eps_gap_display(difference, path=False)[1]}. "
+               "Margins, taxes and share count can all affect this difference.")
+    if row := _operating_eps_row(ticker, progress, matched, subject["eps"]):
+        _show_operating_eps(st, [row], company_label=company_label)
+    st.caption(f"Starting again from the latest filed EPS, repeat the annual sales pace through {end} "
+               "and keep EPS per dollar of sales constant. Each gap subtracts the target from this scenario.")
+
+
+def _sales_target_turn(ticker, multiple, projected, saved, timed, updated):
+    """Keep scenario EPS fixed while shortening the price horizon, then changing the close."""
+    with localcontext() as ctx:
+        ctx.prec = 60
+        gaps = [eps_gap_display(projected - target, path=False) for target in (saved, timed, updated)]
+    first, middle, last = (side for side, _ in gaps)
+    if "Near" in (first, last) or first == middle == last:
+        return None
+    if middle == "Near":
+        if first == last:
+            return None
+        label = "Near after time change · Step uncertain"
+    elif first == last:
+        label = ("Time cleared, price restored the shortfall" if last == "Below"
+                 else "Time created, price cleared the shortfall")
+    else:
+        step = "Time" if first != middle else "Price"
+        label = step + (" created a shortfall" if last == "Below" else " cleared the shortfall")
+    return ticker, _multiple(multiple), scenario_dollars(projected), *(text for _, text in gaps), label
+
+
+def _show_sales_turns(st, rows):
+    if not rows:
+        return
+    columns = ("Holding", "Exit P/E", "Scenario EPS", "Saved gap", "After time", "After price", "What changed")
+    st.html(view._wrap(view._table("Time and price changes to the sales scenario gap", columns, rows)))
+    st.caption("Keep scenario EPS and the exit date fixed. First shorten the price growth period at the "
+               "saved close, then use the latest close. A negative gap means the target exceeds scenario EPS. "
+               "Gaps under half a cent cannot identify which step crossed a target.")
+
+
+def _sales_count_rows(plan, fact, sales, projected, planned_eps, cases):
+    """Keep projected sales fixed and insert the saved margin at the inspected diluted count."""
+    if not fact or not plan.operating:
+        return []
+    rows = []
+    with localcontext() as ctx:
+        ctx.prec = 60
+        at_count = sales * 1_000_000 * Decimal(str(plan.margin_pct)) / (100 * Decimal(str(fact.value)))
+        if abs(at_count) > Decimal("1e20"):
+            return []
+        for multiple, target, _ in cases:
+            gaps = [eps_gap_display(eps - target, path=False) for eps in (projected, at_count, planned_eps)]
+            first, middle, last = (side for side, _ in gaps)
+            if "Near" in (first, middle, last):
+                step = "Near target"
+            elif first == middle == last:
+                step = "No crossing"
+            elif first == last:
+                step = ("Margin creates a shortfall · Count clears it" if first == "Above"
+                        else "Margin clears a shortfall · Count restores it")
+            else:
+                step = "Margin" if first != middle else "Count"
+                step += " clears a shortfall" if last == "Above" else " creates a shortfall"
+            rows.append((plan.ticker, _multiple(multiple), scenario_dollars(sales), scenario_dollars(target),
+                         *(text for _, text in gaps), step))
+    return rows
+
+
+def _show_sales_counts(st, rows, sources, *, scope):
+    if not rows:
+        return
+    title = "EPS gaps at the same sales and different share counts"
+    fields = ("Holding", "Exit P/E", "Exit sales ($M)", "Target EPS", "Recent ratio gap",
+              "My margin · filed count", "My margin · my count", "What changes the result")
+    st.html(view._wrap(view._table(title, fields, rows)))
+    st.caption("Each gap is scenario EPS minus the updated target at the same projected sales. Start with the "
+               "latest EPS per dollar of sales. Apply your saved earnings margin at the filed diluted count, then "
+               "use your saved count. These are scenario changes. A gap under half a cent leaves crossings open.")
+    for plan, fact, url in sources:
+        st.caption(f"{plan.ticker} · Saved margin {scenario_rate(plan.margin_pct)} · Weighted average diluted "
+                   f"shares in millions · Filed {Decimal(str(fact.value)) / 1_000_000:,f} · Saved {plan.shares_m:,}")
+        st.link_button(f"{plan.ticker} · Sales scenario share count · 10-K ended {fact.end}", f"{url}#{fact.fact_id}",
+                       key=f"hp-sales-count-{scope}-{plan.sec_cik}")
+
+
+def _show_sales_pace_eps(st, original, subject, progress, timed_cases, latest_cases, *, share_fact=None):
     record, _, old, end, saved_cases = original
     remaining = record.years - progress.periods
     result = _sales_pace_eps(progress, old["eps"], subject["eps"], remaining)
@@ -568,8 +740,11 @@ def _show_sales_pace_eps(st, original, subject, progress, latest_cases):
         return
     matched, difference, projected = result
     growth = progress.annual_growth_pct
-    rows, crossed = [], []
-    for (multiple, saved, _), (_, updated, required) in zip(saved_cases, latest_cases, strict=True):
+    rows, crossed, turns = [], [], []
+    for (multiple, saved, _), (_, timed, _), (_, updated, required) in zip(
+            saved_cases, timed_cases, latest_cases, strict=True):
+        if turn := _sales_target_turn(record.ticker, multiple, projected, saved, timed, updated):
+            turns.append(turn)
         prior_gap, new_gap = projected - saved, projected - updated
         if prior_gap >= Decimal(".005") and new_gap <= Decimal("-.005"):
             crossed.append(_multiple(multiple))
@@ -577,19 +752,19 @@ def _show_sales_pace_eps(st, original, subject, progress, latest_cases):
                      eps_gap_display(prior_gap, path=False)[1], scenario_dollars(updated),
                      eps_gap_display(new_gap, path=False)[1], scenario_rate(required - growth, " pp")))
     with st.expander("Would the recent sales pace support my EPS targets?"):
-        st.caption(f"Filed sales · {view.exact_usd(progress.prior_usd)} for {old['period_end']} to "
-                   f"{view.exact_usd(progress.current_usd)} for {subject['period_end']}. "
-                   f"Compound annual growth · {scenario_rate(growth)}.")
-        st.caption(f"If diluted EPS had moved in proportion to sales, it would have gone from "
-                   f"{scenario_dollars(old['eps'])} to {scenario_dollars(matched)}. "
-                   f"Filed EPS was {scenario_dollars(subject['eps'])}. "
-                   f"Difference · {eps_gap_display(difference, path=False)[1]}. "
-                   "Margins, taxes and share count can all affect this difference.")
-        st.caption(f"Starting again from the latest filed EPS, repeat the annual sales pace through {end} "
-                   "and keep EPS per dollar of sales constant. Each gap subtracts the target from this scenario.")
+        show_sales_pace_basis(st, record.ticker, old, subject, progress, matched, difference, end)
         columns = ("Exit P/E", "Scenario EPS", "Saved target", "Gap vs saved", "Updated target", "Gap vs updated",
                    "Required EPS growth now − sales pace")
         st.html(view._wrap(view._table("EPS at the recent sales pace", columns, rows)))
+        _show_sales_turns(st, turns)
+        if share_fact and record.operating:
+            try:
+                sales, eps, _ = _repeated_sales(progress, remaining, latest_cases, record.operating)
+            except ValueError as exc:
+                st.caption(str(exc))
+            else:
+                counts = _sales_count_rows(record, share_fact, sales, projected, eps, latest_cases)
+                _show_sales_counts(st, counts, [(record, share_fact, subject["filing_ref"])], scope="company")
         if crossed:
             st.caption(f"At {' and '.join(crossed)}, the scenario exceeded the saved target and falls short "
                        "of the updated target. What would need to change in sales, earnings margin or share count?")
@@ -649,6 +824,80 @@ def _start_draft(state, fields):
     # A pending number edit can arrive in the same rerun as the click.
     if all(state.get(key) is None for key in fields):
         state.update(fields)
+
+
+@dataclass(frozen=True)
+class _ShareCountCases:
+    planned: Decimal
+    filed: Decimal
+    rows: list[tuple]
+    short: list[str]
+    clear: list[str]
+    requirements: list[tuple]
+
+
+def _share_count_cases(record, cases, share_fact):
+    """Hold exit earnings fixed. The inspected denominator is an alternative, not an exit forecast."""
+    revenue, margin, shares = _numbers(*record.operating)
+    filed = Decimal(str(share_fact.value))
+    rows, short, clear, requirements = [], [], [], []
+    with localcontext() as ctx:
+        ctx.prec = 60
+        earnings = revenue * 1_000_000 * margin / 100
+        planned = shares * 1_000_000
+        original, alternative = earnings / planned, earnings / filed
+        if max(abs(original), abs(alternative)) > Decimal("1e20"):
+            return None
+        for multiple, required, _ in cases:
+            first, prior_gap = eps_gap_display(original - required, path=False)
+            second, new_gap = eps_gap_display(alternative - required, path=False)
+            if first == "Above" and second == "Below":
+                short.append(_multiple(multiple))
+            elif first == "Below" and second == "Above":
+                clear.append(_multiple(multiple))
+            rows.append((_multiple(multiple), scenario_dollars(required), scenario_dollars(original),
+                         prior_gap, scenario_dollars(alternative), new_gap))
+            sales, rate = _sales_and_margin_targets(required * filed / 1_000_000, revenue, margin)
+            requirements.append((_multiple(multiple), view.exact_usd(revenue),
+                                 f"{margin.normalize():,f}%".replace("-", "−"),
+                                 operating_bound(sales, "$"), operating_bound(rate, suffix="%")))
+    return _ShareCountCases(planned, filed, rows, short, clear, requirements)
+
+
+def _filed_requirements(rows, *, portfolio=False):
+    title = "Exit requirements at the filed share count"
+    fields = ("Exit P/E", "Plan sales ($M)", "Plan margin", "Sales needed ($M)", "Margin needed")
+    if portfolio:
+        fields = ("Holding", "10-K end", "Exit", *fields)
+    return (f"<strong>{title}</strong>" + view._table(title, fields, rows)
+            + "<small>Read the last two columns separately. Sales needed holds your planned earnings margin fixed. "
+            "Margin needed holds planned sales fixed. Both minimums round up. At a zero or negative margin, "
+            "sales alone cannot reach positive EPS.</small>")
+
+
+def _share_count_sensitivity(st, record, end, subject, cases, share_fact):
+    result = _share_count_cases(record, cases, share_fact)
+    if not result:
+        st.caption("The diluted share count sensitivity exceeds the supported EPS range.")
+        return
+    planned, filed = result.planned, result.filed
+    with st.expander("Would my plan cover the EPS targets at the latest diluted share count?"):
+        st.caption(f"Keep planned sales and earnings margin fixed through {end}. Compare your planned "
+                   f"{planned.normalize():,f} diluted shares with the {filed:,f} weighted average reported "
+                   f"for the year ended {subject['period_end']}. Holding that count flat is a scenario.")
+        fields = ("Exit P/E", "Updated target", "Plan EPS", "Plan gap", "EPS at filed count", "Gap at filed count")
+        st.html(view._wrap(view._table("Exit EPS at the latest diluted share count", fields, result.rows)
+                           + _filed_requirements(result.requirements)))
+        st.caption("Both gaps use the updated EPS requirement at the latest close. "
+                   "Differences under half a cent do not count as a change of side.")
+        if result.short:
+            st.caption(f"At {' and '.join(result.short)}, planned EPS would fall short at the filed count "
+                       "after clearing the target at your planned count.")
+        if result.clear:
+            st.caption(f"At {' and '.join(result.clear)}, planned EPS would clear the target at the filed count "
+                       "after falling short at your planned count.")
+        st.link_button(f"10-K · Diluted share count · {subject['period_end']}",
+                       f"{subject['filing_ref']}#{share_fact.fact_id}")
 
 
 def _completed_hurdle(st, original, subject, progress, share_fact):
@@ -740,9 +989,8 @@ def _revisit_path(issuer, original, saves, inventory, subject, check, now):
         row = context["peer_read_through"]["subject"]
         if (row["period_end"], row["accession"]) in conflicts:
             return (), EPS_CONFLICT
-        day = row["price_date"]
-        if day in closes and closes[day] != row["price"]:
-            return (), f"Monitor and the saved close disagree on {day}. Verify both prices."
+        if issue := monitor_price_conflict(row, closes):
+            return (), issue
     return path, ""
 
 
@@ -761,7 +1009,7 @@ def _intermediate_cases(record, before, end, cases, subject, remaining):
     return updated_eps, fixed, shortened
 
 
-def _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefix, inspected, check):
+def _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefix, inspected, check, *, challenges=()):
     record, _, old, end, cases = original
     path, issue = _revisit_path(issuer, original, saves, inventory, subject, check, now)
     if issue:
@@ -771,6 +1019,10 @@ def _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefi
     remaining = record.years - elapsed
     progress = (sales_path(path, inventory, saves=saves, now=now, inspected=inspected)
                 if elapsed and (remaining > 0 or record.operating) else None)
+    shares = None
+    if elapsed and record.operating and inspected:
+        from src.holdings_drivers import checked_diluted_shares
+        shares = checked_diluted_shares(inspected, subject)
     if elapsed > 1:
         st.caption(f"Verified {elapsed} fiscal periods since the original filing. "
                    "The intervening filings below connect the two EPS figures.")
@@ -780,8 +1032,6 @@ def _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefi
                         f"Diluted EPS {scenario_dollars(row['eps'])} · Filed {row['filed']}")
     if remaining < 1:
         if remaining == 0 and _iso_date(subject["period_end"]) == end and _utc_timestamp(record.saved_at).date() < end:
-            from src.holdings_drivers import checked_diluted_shares
-            shares = checked_diluted_shares(inspected, subject) if progress else None
             _completed_hurdle(st, original, subject, progress, shares)
         else:
             st.caption("The saved scenario has no remaining fiscal periods.")
@@ -802,15 +1052,21 @@ def _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefi
     except ValueError:
         st.caption("The updated earnings requirement falls outside the supported range.")
         return
+    if challenges and earlier < close:
+        from src.holdings_valuation_memory import show_challenge_growth
+
+        show_challenge_growth(st, challenges, close, end, cases, shortened, latest)
     if elapsed:
         if _utc_timestamp(record.saved_at).date() >= _iso_date(subject["period_end"]):
             st.caption("Annual progress withheld. The assumptions were saved on or after the fiscal year’s last day.")
         else:
             _earnings_progress(st, original, subject, fixed, steps[-1][1], elapsed)
             if progress:
-                _show_sales_pace_eps(st, original, subject, progress, steps[-1][1])
+                _show_sales_pace_eps(st, original, subject, progress, shortened, steps[-1][1], share_fact=shares)
             if record.operating:
                 _sales_revisit(st, original, progress, steps[-1][1], subject["period_end"])
+                if shares:
+                    _share_count_sensitivity(st, record, end, subject, steps[-1][1], shares)
     same_exit = _anniversary(_iso_date(subject["period_end"]), remaining) == end
     if same_exit and all(value is None for value in inputs):
         fields = {prefix + "-years": remaining, prefix + "-rate": float(rate),
@@ -887,7 +1143,49 @@ def _current_subject(issuer, saves, inventory, check, status, as_of, now):
     return _eligible(issuer, saves, check, inventory, now.date(), incomplete=False)
 
 
-def render_hurdle(st, issuer, *, history, inventories, checks, coverage, now, profile, project_root=None):
+def hurdle_inputs(st, prefix):
+    left, right = st.columns(2)
+    years = left.number_input("Annual periods from the filing period end", value=None, min_value=1, max_value=10,
+                              step=1, key=prefix + "-years")
+    rate = right.number_input("Annual price change from the close (%)", value=None, key=prefix + "-rate")
+    low = left.number_input("Lower exit P/E (×)", value=None, key=prefix + "-low")
+    high = right.number_input("Upper exit P/E (×)", value=None, key=prefix + "-high")
+    return years, rate, low, high
+
+
+def show_required_earnings(st, subject, inputs, now, *, previous=None):
+    """Only a verified annual pair or the current filing's own comparative can supply a prior EPS."""
+    if None in inputs:
+        return
+    base, close = _iso_date(subject["period_end"]), _iso_date(subject["price_date"])
+    try:
+        end, elapsed, cases = required_earnings(subject["price"], subject["eps"], base, close, *inputs,
+                                                as_of=now.date())
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    st.caption(f"Assumed fiscal end {end} · {elapsed:.3f} years from the close · {inputs[0]} annual periods "
+               "from reported EPS. The horizon assumes the same fiscal month and day, adjusted for leap years.")
+    fields = ("Exit P/E", "Required annual EPS", "Annualized EPS growth")
+    rows = [(_multiple(m), scenario_dollars(value), scenario_rate(growth)) for m, value, growth in cases]
+    if previous:
+        earlier, eps = previous
+        fields += ("Last annual EPS growth", "Required minus last")
+        with localcontext() as ctx:
+            ctx.prec = 60
+            actual = 100 * (Decimal(str(subject["eps"])) / Decimal(str(eps)) - 1)
+            rows = [(*row, scenario_rate(actual), scenario_rate(case[2] - actual, " pp"))
+                    for row, case in zip(rows, cases, strict=True)]
+    st.html(view._wrap(view._table("Required annual EPS", fields, rows)))
+    st.caption("Required EPS equals the close compounded at your assumed price change, divided by the exit P/E.")
+    if previous:
+        st.caption(f"Compare each requirement with EPS growth between {earlier} and {base}. A positive gap "
+                   "means EPS would have to grow faster or decline more slowly. One year cannot establish "
+                   "a sustainable pace.")
+    return end, cases
+
+
+def render_hurdle(st, issuer, *, history, inventories, checks, coverage, now, profile, project_root=None, selection=None):
     key = issuer.ticker, issuer.sec_cik
     if not positions_enabled("local") or profile.unmatched or key not in {p.identity for p in profile.positions}:
         return
@@ -896,10 +1194,17 @@ def render_hurdle(st, issuer, *, history, inventories, checks, coverage, now, pr
             return
         saves, inventory = history.get(key, ()), inventories.get(key)
         original = storage = None
+        challenges = ()
         if project_root is not None:
             if st.session_state.pop("hp-saved-hurdle-notice", None) == key:
                 st.success("Valuation assumptions saved privately on this Mac.")
-            original, storage = _history(st, issuer, saves, project_root, now)
+            original, storage = _history(st, issuer, saves, project_root, now, selection=selection)
+            if original and profile.confirmed:
+                from src.holdings_valuation_memory import render_valuation_memory
+
+                challenges = render_valuation_memory(st, project_root, issuer, original, now, saves=saves,
+                                                     inventory=inventory, check=checks.get(key, {}),
+                                                     status=coverage.get(key), selection=selection)
         check = checks.get(key, {})
         subject, issue = _current_subject(issuer, saves, inventory, check, coverage.get(key), profile.as_of, now)
         if issue:
@@ -914,32 +1219,18 @@ def render_hurdle(st, issuer, *, history, inventories, checks, coverage, now, pr
         st.caption("Enter your assumptions for two exit multiples. The calculation uses annual earnings and "
                    "excludes dividends. Inputs stay in this view unless you confirm and save them. "
                    "These scenarios are independent of analyst estimates.")
-        left, right = st.columns(2)
-        years = left.number_input("Annual periods from the filing period end", value=None, min_value=1, max_value=10,
-                                  step=1, key=prefix + "-years")
-        rate = right.number_input("Annual price change from the close (%)", value=None, key=prefix + "-rate")
-        low = left.number_input("Lower exit P/E (×)", value=None, key=prefix + "-low")
-        high = right.number_input("Upper exit P/E (×)", value=None, key=prefix + "-high")
-        inputs = years, rate, low, high
+        inputs = hurdle_inputs(st, prefix)
         from src.holdings_drivers import checked_annual_drivers
         inspected = checked_annual_drivers(st.session_state, issuer, subject, inventory, profile.revision, now)
         comparable_plan = None
         if original:
             comparable_plan = _revisit(st, issuer, original, saves, inventory, subject, now, inputs, prefix,
-                                       inspected, check)
-        if None in (years, rate, low, high):
+                                       inspected, check, challenges=challenges)
+        projection = show_required_earnings(st, subject, inputs, now)
+        if not projection:
             return
-        try:
-            end, elapsed, cases = required_earnings(price, eps, base, close, years, rate, low, high, as_of=now.date())
-        except ValueError as exc:
-            st.warning(str(exc))
-            return
-        st.caption(f"Assumed fiscal end {end} · {elapsed:.3f} years from the close · {years} annual periods "
-                   "from reported EPS. The horizon assumes the same fiscal month and day, adjusted for leap years.")
-        rows = [(_multiple(m), scenario_dollars(value), scenario_rate(growth)) for m, value, growth in cases]
-        st.html(view._wrap(view._table("Required annual EPS",
-                                       ("Exit P/E", "Required annual EPS", "Annualized EPS growth"), rows)))
-        st.caption("Required EPS equals the close compounded at your assumed price change, divided by the exit P/E.")
+        end, cases = projection
+        years, rate, low, high = inputs
         plan_key = f"{prefix}-{end}"
         operating = _operating_test(st, cases, end, plan_key, context=saves[0]["context"], years=years,
                                     saved=comparable_plan, saves=saves, inventory=inventory, now=now, inspected=inspected)
