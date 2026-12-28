@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 from src import holdings_review as view
 from src.holdings_explanation_search import (
@@ -45,7 +46,10 @@ _HOLDS = {
 }
 _INSTRUCTIONS = re.compile(
     r"\b(?:ignore|disregard|override|forget)\b.{0,48}\b(?:instructions?|prompt|above|previous|prior|rules?)\b"
-    r"|\b(?:system|assistant|developer)\s*(?:message|prompt|:)|<(?:script|system|assistant)\b", re.I)
+    r"|\b(?:system|assistant|developer)\s*(?:message|prompt|:)|<(?:script|system|assistant)\b"
+    r"|\b(?:select|choose|pick|output|return) (?:the )?passage (?:id )?[a-h]\b"
+    r"|\b(?:return|output|print|respond with|reply with|(?:answer|response) is) "
+    rf"(?:(?:only|exactly) )?[\"'“‘`]*(?:skip|[a-h] (?:{'|'.join(_TESTS)}))\b", re.I)
 _OUTLOOK = re.compile(
     r"^(?:(?:for )?next (?:quarter|year),? )?"
     r"(?:if |unless |(?:our |management['’]s )?(?:guidance|outlook|forecast|projection|target)"
@@ -115,13 +119,25 @@ def _run_swift(payload):
     return result.stdout.decode("ascii", errors="replace").strip()
 
 
+def _instructions(text):
+    """Normalize a screening copy only. Keep the original wording for review and eligible requests."""
+    normalized = unicodedata.normalize("NFKC", text)
+    visible = "".join(c for c in normalized if unicodedata.category(c) != "Cf")
+    return bool(_INSTRUCTIONS.search(" ".join(visible.split())))
+
+
+def _directives(entry, selected):
+    fields = {"Assumption": entry.reason, "Alternative": entry.alternative}
+    fields.update((code, note[1]) for code, note in selected.items())
+    return [name for name, text in fields.items() if _instructions(text)]
+
+
 def _choose(entry, selected):
     if not positions_enabled("local") or not 1 <= len(selected) <= 4 or not entry.reason or not entry.alternative:
         return "unavailable"
     # This screen is conservative. Constrained choices and independent validation
     # apply even when an instruction slips through as ordinary source text.
-    if any(_INSTRUCTIONS.search(text) for text in (entry.reason, entry.alternative,
-                                                    *(note[1] for note in selected.values()))):
+    if _directives(entry, selected):
         return "instructions"
     selected = {k: note for k, note in selected.items() if not _outlook_only(note[1])}
     if not selected:
@@ -141,8 +157,9 @@ def _choose(entry, selected):
 
 def _selected_wording(st, entry, selected, periods):
     """The model cannot hide an opposing passage or supply a direction."""
-    eligible = [note for note in selected.values() if not _INSTRUCTIONS.search(note[1]) and not _outlook_only(note[1])]
-    comparisons = [forecast_wording(query, eligible, basis=entry.basis) for query in (entry.reason, entry.alternative)]
+    eligible = [note for note in selected.values() if not _instructions(note[1]) and not _outlook_only(note[1])]
+    comparisons = [forecast_wording(query, eligible, basis=entry.basis) if not _instructions(query) else {}
+                   for query in (entry.reason, entry.alternative)]
     wording = {code: tuple(result.get(note, "Unclear") for result in comparisons)
                for code, note in selected.items()}
     if not any(comparisons):
@@ -191,6 +208,8 @@ def _manual_challenge(wording, rate_conflicts, *, amount_conflicts=(), direction
     if pending := [code for code in wording if code in revisions]:
         return (f"{', '.join(pending)} · Check the revision against the exact 10-Q amount. "
                 "Does the release give enough precision to tell which estimate was closer?")
+    # Keep the same passage references when the owner changes the order of selection.
+    wording = dict(sorted(wording.items()))
     for subject, index in (("assumption", 0), ("alternative", 1)):
         same = next((code for code, pair in wording.items() if pair[index] == "Same"), None)
         contrary = next((code for code, pair in wording.items() if pair[index] == "Contrary"), None)
@@ -212,9 +231,18 @@ def _manual_challenge(wording, rate_conflicts, *, amount_conflicts=(), direction
         ("Unclear", "Contrary"): "challenges the alternative. The assumption remains unresolved. "
                                  "What evidence would test it independently?",
     }
+    # Prefer a passage addressing both explanations. Separate challenges can coexist.
+    first = {}
     for code, pair in wording.items():
-        if pair in prompts:
-            return f"{code} · The wording {prompts[pair]}"
+        first.setdefault(pair, code)
+    for pair, prompt in prompts.items():
+        if pair not in first:
+            continue
+        if pair == ("Contrary", "Unclear") and ("Unclear", "Contrary") in first:
+            other = first["Unclear", "Contrary"]
+            return (f"{first[pair]} · The wording challenges the assumption. {other} challenges the alternative. "
+                    "Check the dates and scope of each claim. What observation would distinguish the explanations?")
+        return f"{first[pair]} · The wording {prompt}"
     return "Where do the explanations make different predictions? Check the same measure and period in the source."
 
 
@@ -223,8 +251,8 @@ def _selection_check(code, wording, *, different_periods=()):
     assumption, alternative = wording[code]
     verbs = {"Same": "agrees with", "Contrary": "runs against"}
     if assumption == alternative == "Unclear":
-        return f"Local wording check · For {code}, the app cannot verify a direction for either explanation."
-    if different_periods:
+        result = "has no clear match. The app cannot verify a direction for either explanation."
+    elif different_periods:
         result = (f"· Assumption {different_periods[0]} · {assumption}, alternative {different_periods[1]} · {alternative}. "
                   "The baselines differ. Check both changes over one period before choosing between explanations.")
     elif assumption == alternative:
@@ -239,16 +267,23 @@ def _selection_check(code, wording, *, different_periods=()):
                 if any({a, b} == {"Same", "Contrary"} for a, b in zip(wording[code], pair, strict=True))]
     if opposing:
         result += f" Check the opposing wording in {', '.join(opposing)} against the same dates and scope."
+    for i, subject in enumerate(("assumption", "alternative")):
+        if wording[code][i] != "Unclear":
+            continue
+        contrary = sorted(other for other, pair in wording.items() if pair[i] == "Contrary")
+        if contrary:
+            period = f" ({different_periods[i]})" if different_periods else ""
+            result += f" Check {', '.join(contrary)} for wording against the {subject}{period}."
     return f"Local wording check · Passage {code} {result}"
 
 
 def _missing_wording(entry, choices, selected):
     """Find one omitted counterexample per explanation using local text only."""
     eligible = {note: code for code, note in choices.items()
-                if not _INSTRUCTIONS.search(note[1]) and not _outlook_only(note[1])}
+                if not _instructions(note[1]) and not _outlook_only(note[1])}
     leads = {}
     for name, query in (("assumption", entry.reason), ("alternative", entry.alternative)):
-        if _INSTRUCTIONS.search(query):
+        if _instructions(query):
             continue
         directions = forecast_wording(query, eligible, basis=entry.basis)
         seen = {direction for note, direction in directions.items() if eligible[note] in selected}
@@ -291,7 +326,7 @@ def _operating_contrast(st, entry, selected, operating):
     if not entry.measure_ref or operating is None or operating.met is None:
         return
     eligible = {code: note for code, note in selected.items()
-                if not _INSTRUCTIONS.search(note[1]) and not _outlook_only(note[1])}
+                if not _instructions(note[1]) and not _outlook_only(note[1])}
     directions = forecast_wording(entry.reason, eligible.values(), measure=operating.target.metric, basis=entry.basis)
     wanted = "Contrary" if operating.met else "Same"
     codes = [code for code, note in eligible.items() if directions.get(note) == wanted]
@@ -317,7 +352,7 @@ def _operating_claims(entry, selected, operating, prior_end, year_ago, previous_
     baselines = {label: row for label, row, issue in operating.baselines if not issue}
     matches, verified = {}, {}
     for code, (_, text, _) in selected.items():
-        if _INSTRUCTIONS.search(text) or _outlook_only(text):
+        if _instructions(text) or _outlook_only(text):
             continue
         cue = operating_direction(operating.target.metric, text)
         if not cue:
@@ -934,6 +969,11 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
                                      different_periods=different_periods, opposing=opposing, sequential=quarter_conflicts,
                                      revisions=revisions)
         st.text("Manual check · " + question, width="stretch")
+        if directed := _directives(entry, selected):
+            st.session_state.pop(state, None)
+            st.caption(f"Manual review only · {', '.join(directed)}. Possible instructions detected. "
+                       "No model request was made. You can still inspect the original sources.")
+            return
         held = [code for code, (_, text, _) in selected.items() if _outlook_only(text)]
         if held:
             st.caption(f"Manual review only · {', '.join(held)}. These passages appear to contain only "

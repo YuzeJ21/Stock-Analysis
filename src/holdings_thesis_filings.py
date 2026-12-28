@@ -31,6 +31,12 @@ class FiledTest:
     receipt: str
     window: str = YEAR_OVER_YEAR
     revenue_basis: str = "Revenues"
+    starts: tuple[str, ...] = ()
+    prior_accepted_at: str = ""
+
+    @property
+    def intervals(self):
+        return " → ".join(f"{start} to {end}" for start, (end, _) in zip(self.starts, self.sources, strict=True))
 
     @property
     def period(self):
@@ -176,10 +182,18 @@ def linked_filed_test(issuer, hypothesis, snapshot, checked, now):
     return _dated_test(issuer, link.test, recorded, snapshot, checked, now, (hypothesis, link))
 
 
-def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review=None):
+def filing_prediction(wording):
+    """Only standalone directions supported by the original quarterly statements."""
     prediction = _prediction(wording, thesis_test=True)
     if (not prediction or prediction[2] not in (YEAR_OVER_YEAR, QUARTER_OVER_QUARTER)
             or prediction[0] not in ("revenue", "net sales", "operating margin", "net income")):
+        return None
+    return prediction
+
+
+def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review=None):
+    prediction = filing_prediction(wording)
+    if not prediction:
         return None
     current, _ = _direct_quarter(issuer, snapshot, checked, now)
     if not current:
@@ -218,7 +232,8 @@ def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review
              checked["packet_digest"], latest_snapshot(snapshot)["snapshot_sha256"])
     receipt = sha256(repr(scope).encode()).hexdigest()
     sources = tuple((r.period.end, r.period.source_url) for r in (prior, current))
-    return FiledTest(subject, verb in _RISING, before, after, sources, receipt, window, basis)
+    return FiledTest(subject, verb in _RISING, before, after, sources, receipt, window, basis,
+                     (prior.period.start, current.period.start), prior.accepted_at.isoformat())
 
 
 def render_filed_test(st, issuer, comparison):

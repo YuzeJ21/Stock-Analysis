@@ -62,6 +62,114 @@ def _text(app):
     return " ".join(w.value for w in [*app.caption, *app.markdown, *app.warning])
 
 
+def test_filing_link_requires_a_review_and_keeps_older_assessment_identities(tmp_path, monkeypatch):
+    _held(tmp_path)
+    monkeypatch.setattr(review, "_now", lambda: BEFORE)
+    fields = dict(filing_review_ref="c" * 64, filing_change="Retained the estimate.", before_review_usd="0")
+    linked = replace(ENTRY, **fields)
+    old = replace(ENTRY, reason="Earlier view.", measure_ref="a" * 64, measure_rule=review.MEASURE_RULES[0])
+    before = review._packet((ENTRY, old))
+    assert before["schema"] == "holding-expectations-v6"
+    assert not set(fields).intersection(old.identity_fields())
+    packet = review._packet((ENTRY, old, linked))
+    assert packet["schema"] == "holding-expectations-v7" and packet["entries"][:2] == before["entries"]
+    assert review._test_signature(linked) != review._test_signature(replace(linked, before_review_usd="1"))
+    for invalid in (dict(filing_review_ref=""), dict(filing_change=""), dict(filing_review_ref="bad"),
+                    dict(before_review_usd="1.001"), dict(filing_change="line\nbreak")):
+        with pytest.raises(ValueError):
+            replace(linked, **invalid)
+    with pytest.raises(ValueError):
+        review._save(tmp_path, (KEY,), None, KEY, ENTRY.start, ENTRY.end, ENTRY.basis, ENTRY.usd, **fields)
+    assert not _path(tmp_path).exists()
+
+
+def _linked_filing_forecast(monkeypatch):
+    from src import holdings_hypothesis_store as links, holdings_test_review_store as memory
+
+    hypothesis = links.Hypothesis("Demand", "Orders slowed.",
+                                  (links.HypothesisLink(*KEY, "Orders.", "Revenue falls YoY.", "a"*64),
+                                   links.HypothesisLink("MOCK", "0000005678", "Supplier.", "Sales fall.", "b"*64)),
+                                  "2025-06-15T00:00:00Z")
+    old = memory.FilingReview(hypothesis.saved_at, *KEY, "c"*64, "Original assessment.", "2025-08-02T12:00:00Z",
+                              "2025-08-01T12:00:00Z", "Q2 revenue fell.", "Check unit demand.")
+    revised = replace(old, saved_at="2025-08-05T12:00:00Z", interpretation="Later assessment.", evidence_sha256="d"*64)
+    index = {memory.filing_reference(r, hypothesis): (r, hypothesis) for r in (old, revised)}
+    monkeypatch.setattr(memory, "filing_review_index", lambda root: index)
+    entry = replace(ENTRY, saved_at="2025-08-03T16:00:00Z", filing_review_ref=memory.filing_reference(old, hypothesis),
+                    filing_change="I reduced the assumed decline.", before_review_usd="8",
+                    review_when="Above", review_usd="12", review_by="2025-11-10")
+    return entry, old, revised, index, hypothesis
+
+
+def test_history_compares_a_filing_revision_only_to_its_verified_later_result(tmp_path, monkeypatch):
+    from src import holdings_test_review_store as memory
+    from test_holdings_risk_mix import _weight_rows
+
+    monkeypatch.setattr(review, "_now", lambda: NOW)
+    entry, old, revised, index, hypothesis = _linked_filing_forecast(monkeypatch)
+    saved = [entry]
+    monkeypatch.setattr(review, "expectations", lambda root: (tuple(saved), None))
+    ctx = _context()
+    app = _open(tmp_path, NOW.date(), {KEY: _snapshot(ctx)})
+    app.session_state.confirmed = True
+    app.session_state.inventories = {KEY: ctx["filing_inventory"]}
+    app.session_state.checks = {KEY: dict(filing_status="checked",
+                                          filing_success_at=ctx["filing_inventory"]["observed_at"])}
+    app.session_state.coverage = {KEY: "Checked"}
+    app.run()
+    assert not any(old.interpretation in t.value for t in app.text)
+    app.checkbox(key="hp-filing-feedback").check().run()
+
+    def rows():
+        assert not app.exception
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Forecasts after filing reviews")
+
+    assert rows() == [["FICT", "2025-09-30", "Net income", "$8.00", "$10.00", "$13.00", "$5.00", "$3.00",
+                       "$2.00 closer"]]
+    assert any(old.interpretation in t.value and old.next_test in t.value and hypothesis.event in t.value
+               for t in app.text)
+    assert not any(revised.interpretation in t.value for t in app.text)
+    assert any("later review" in c.value.lower() for c in app.caption)
+    assert any("000000123425000003/report.htm" in b.proto.url for b in app.get("link_button"))
+    saved.append(replace(entry, basis="Revenues", usd="110", before_review_usd="125"))
+    app.run()
+    assert len(rows()) == 2
+    assert any("2 forecasts" in c.value and "1 distinct review" in c.value and "1 distinct 10-Q" in c.value
+               for c in app.caption)
+    assert any("1 closer" in c.value and "1 farther" in c.value for c in app.caption)
+    saved.pop()
+    for before, result in (("13", "$3.00 farther"), ("16", "Tie"), ("10", "Unchanged"), ("", "No earlier amount")):
+        saved[0] = replace(entry, before_review_usd=before)
+        app.run()
+        assert rows()[0][-1] == result
+    saved[0] = entry
+    app.session_state.incomplete = {KEY}
+    app.run()
+    assert not rows() and any("matching 10-Q" in c.value for c in app.caption)
+    app.session_state.incomplete = set()
+    app.session_state.coverage = {KEY: "Stale"}
+    app.run()
+    assert not rows()
+    app.session_state.coverage = {KEY: "Checked"}
+    saved[0] = replace(entry, filing_review_ref=memory.filing_reference(revised, hypothesis))
+    app.run()
+    assert not rows() and not any(revised.interpretation in t.value for t in app.text)
+    saved[0] = entry
+    del index[entry.filing_review_ref]
+    app.run()
+    assert not rows() and not any(old.interpretation in t.value for t in app.text)
+
+
+def test_filing_review_feedback_keeps_signed_amounts_and_zero_distinct_from_no_revision():
+    from src.holdings_filing_feedback import _comparison
+
+    entry = replace(ENTRY, filing_review_ref="c"*64, filing_change="Expect smaller losses.",
+                    before_review_usd="0", usd="-0.01")
+    assert _comparison(review.MatchedEstimate(entry, Decimal("-0.01")))[3:] == (
+        "$0.00", "−$0.01", "−$0.01", "$0.01", "$0.00", "$0.01 closer")
+    assert _comparison(review.MatchedEstimate(entry, Decimal("-0.005")))[-1] == "Tie"
+
+
 def test_online_free_form_requires_explicit_save_and_shows_verified_result_after_reopening(tmp_path, monkeypatch):
     _held(tmp_path)
     path = _path(tmp_path)

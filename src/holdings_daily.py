@@ -47,7 +47,8 @@ def _assumption_choice(st, assumptions):
         when = _utc_timestamp(stamp).replace(tzinfo=None).isoformat(sep=" ")
         cues = [f"{ticker} {reason}" for reason, issuers in (
             ("missing match", item.missing), ("disclosure changed", item.changed),
-            ("wording match", item.wording), ("KPI rule met", [hit.identity for hit in item.thresholds])
+            ("wording match", item.wording), ("KPI rule met", [hit.identity for hit in item.thresholds]),
+            ("10-Q matches test direction", item.filings)
         ) for ticker, _ in issuers]
         return f"{', '.join(cues)} · {item.question} · {', '.join(item.names)} · Saved {when} UTC"
 
@@ -155,6 +156,9 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
     if assumptions is None:
         gaps.append("Shared assumption history unavailable")
     elif assumptions:
+        for key in {k for target in assumptions for k in target.filings}:
+            if key in reasons:
+                reasons[key].append("Shared assumption · 10-Q moved in the direction of my test")
         linked_triggers = {hit.identity for target in assumptions for hit in target.thresholds}
         for key in linked_triggers:
             if key in reasons:

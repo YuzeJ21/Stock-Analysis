@@ -143,6 +143,400 @@ def _linked_quarters(facts, filings):
     filings[:] = [row for row in filings if row["form"] == "10-Q"]
 
 
+def _shared_filing_setup(tmp_path, portfolio, monkeypatch, *, prices):
+    tracked, checks = portfolio
+    start = load_position_profile("local", tracked, project_root=tmp_path)
+    profile = save_positions("local", tracked, start.positions, project_root=tmp_path, as_of=_DAYS[0])
+    first, second = [p.identity for p in profile.positions[:2]]
+    notes = {first: _summary("Capital spending grew."), second: _summary("Data center demand grew.")}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes, notes)
+    clock = [datetime(2025, 6, 15, tzinfo=timezone.utc)]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+    for event, verb in (("Check equipment demand.", "rises"), ("Check another event.", "falls")):
+        links = (store.HypothesisLink(*first, "Private role.", f"Revenue {verb} YoY.", evidence[first]),
+                 store.HypothesisLink(*second, "Supplier.", "Check customer count.", evidence[second]))
+        store.save_hypothesis(tmp_path, question, event, links, profile_revision=profile.revision,
+                              revision=store.load_hypotheses(tmp_path)[1])
+        clock[0] += timedelta(minutes=1)
+    original = store.load_hypotheses(tmp_path)
+    stamp = _NOW.isoformat()
+    records = {k: _research(k, _context(_linked_quarters), stamp) for k in notes}
+    for k in records:
+        checks[k].update(last_split=None, filing_success_at=stamp, price_status=prices)
+
+    def research(warn, issuers, scope, *, history=None):
+        if history is not None:
+            history.update({k: [s] for k, (s, _) in records.items()})
+        return ({k: s for k, (s, _) in records.items()}, {k: i for k, (_, i) in records.items()}, set())
+
+    monkeypatch.setattr(holdings_review_ui, "_saved_research", research)
+    return profile, original, first, records, stamp
+
+
+def test_daily_opens_the_exact_shared_filing_test_and_rechecks_the_receipt(tmp_path, portfolio, monkeypatch):
+    from test_holdings_daily import _daily
+
+    tracked, checks = portfolio
+    profile, original, first, records, stamp = _shared_filing_setup(tmp_path, portfolio, monkeypatch, prices="stale")
+    app = _open(tmp_path)
+    cue = "Shared assumption · 10-Q moved in the direction of my test"
+    assert _daily(app).count(cue) == 1
+    assert all(text not in _daily(app) for text in ("Private role.", "Revenue rises YoY.", "Check equipment demand."))
+    assert not any(w.label == "Assumptions to revisit" for w in app.selectbox)
+    # A changed baseline can preserve the same direction. The old click is still stale.
+    def revised(facts, filings):
+        _linked_quarters(facts, filings)
+        facts["Revenues"]["units"]["USD"][-1]["val"] = 110
+
+    records[first] = _research(first, _context(revised), stamp)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("Shared assumptions changed" in w.value for w in app.warning)
+    assert not any("Filed comparison" in t.value for t in app.text)
+    _section(app, "Overview")
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and any("Check equipment demand." in t.value for t in app.text)
+    assert not any("Check another event." in t.value for t in app.text)
+    assert any("Filed comparison" in t.value and "110.00 → 130.00" in t.value for t in app.text)
+    assert any("Matches disproof test · FICT" in c.value and "No comparison · MOCK" in c.value for c in app.caption)
+    assert not any(w.label.startswith("I reviewed") and w.value for w in app.checkbox)
+    assert not any("Compare these tests with my saved valuations" == w.label for w in app.checkbox)
+    checks[first]["filing_comparison_incomplete"] = True
+    _section(app, "Overview")
+    assert cue not in _daily(app) and not any(b.key == "hp-daily-hypothesis" for b in app.button)
+    assert store.load_hypotheses(tmp_path) == original
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_private_filing_review_clears_only_current_evidence_and_reopens_on_correction(
+        tmp_path, portfolio, monkeypatch):
+    from src import holdings_test_review_store as memory
+    from test_holdings_daily import _daily
+    from test_holdings_review_ui import _capture_reports
+
+    tracked, _ = portfolio
+    profile, original, first, records, stamp = _shared_filing_setup(tmp_path, portfolio, monkeypatch, prices="stale")
+    monkeypatch.setattr(memory, "_now", lambda: _NOW)
+    retained = [records[first][0]]
+    monkeypatch.setattr(memory, "list_research_contexts", lambda **kw: retained)
+    reports = _capture_reports(monkeypatch)
+    app = _open(tmp_path)
+    app.button(key="hp-daily-hypothesis").click().run()
+    note = "Mix could explain this. <script>private</script>"
+    follow = "Compare quarterly orders with sales next quarter."
+
+    def prepare():
+        next(t for t in app.text_input if t.label == "What does the FICT filing change?").input(note)
+        next(t for t in app.text_input if t.label == "Next FICT test (optional)").input(follow)
+        _open_shortlist(app)
+        assert next(b for b in app.button if b.label == "Record FICT filing review").disabled
+        next(c for c in app.checkbox if c.label == "I checked both FICT filings against my test").check()
+        _open_shortlist(app)
+        button = next(b for b in app.button if b.label == "Record FICT filing review")
+        assert not button.disabled
+        return button
+
+    def revised(facts, filings):
+        _linked_quarters(facts, filings)
+        facts["Revenues"]["units"]["USD"][-1]["val"] = 110
+
+    baseline = records[first]
+    stale = prepare()
+    records[first] = _research(first, _context(revised), stamp)
+    retained[:] = [records[first][0]]
+    stale.click()
+    _open_shortlist(app)
+    assert memory.load_filing_reviews(tmp_path) == ((), None)
+    # A newly retained contradictory observation arriving between display and publication blocks the save.
+    prepared = prepare()
+    retained.append(baseline[0])
+    prepared.click()
+    _open_shortlist(app)
+    assert memory.load_filing_reviews(tmp_path) == ((), None)
+    retained.pop()
+    prepare().click()
+    _open_shortlist(app)
+    reviews, _ = memory.load_filing_reviews(tmp_path)
+    assert len(reviews) == 1 and reviews[0].interpretation == note and reviews[0].next_test == follow
+    assert "110.00 → 130.00" in reviews[0].reading and "2024-09-30" in reviews[0].reading
+    assert "2024-07-01 to 2024-09-30 → 2025-07-01 to 2025-09-30" in reviews[0].reading
+    assert "2024-11-01T12:00:00" in reviews[0].reading and "2025-11-03T22:11:00" in reviews[0].reading
+    assert memory.load_test_reviews(tmp_path) == memory.load_test_reviews(tmp_path, kpi=True) == ((), None)
+    _open_shortlist(app)
+    assert any("Filing reviewed" in t.value and note in t.value and follow in t.value for t in app.text)
+    assert not any(b.label == "Record FICT filing review" for b in app.button)
+    _section(app, "Overview")
+    assert "Shared assumption" not in _daily(app)
+    assert reports and all("Mix could explain" not in data and follow not in data for data in reports)
+    # A fresh check with identical facts stays reviewed. A same-direction correction reopens it.
+    later = (_NOW - timedelta(minutes=1)).isoformat()
+    portfolio[1][first]["filing_success_at"] = later
+    records[first] = _research(first, _context(revised), later)
+    app.run()
+    assert "Shared assumption" not in _daily(app)
+    # Even with unchanged amounts, an earlier 10-Q with a different interval or acceptance needs review.
+    def shorter(facts, filings):
+        revised(facts, filings)
+        for concept in ("Revenues", "NetIncomeLoss"):
+            facts[concept]["units"]["USD"][-1]["start"] = "2024-07-02"
+
+    def delayed(facts, filings):
+        revised(facts, filings)
+        prior = next(f for f in filings if f["reportDate"] == "2024-09-30")
+        prior["acceptanceDateTime"] = "2024-11-01T16:30:00Z"
+
+    for changed in (shorter, delayed):
+        records[first] = _research(first, _context(changed), later)
+        app.run()
+        assert "Shared assumption · 10-Q" in _daily(app)
+        assert memory.load_filing_reviews(tmp_path)[0] == reviews
+    records[first] = _research(first, _context(revised), later)
+    app.run()
+    assert "Shared assumption" not in _daily(app)
+    portfolio[1][first]["filing_success_at"] = stamp
+    records[first] = baseline
+    app.run()
+    assert "Shared assumption · 10-Q" in _daily(app)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert any("Previous filing review" in t.value and note in t.value for t in app.text)
+    assert next(b for b in app.button if b.label == "Record FICT filing review").disabled
+    assert not any(note in w.proto.body or follow in w.proto.body for w in app.get("html"))
+    assert store.load_hypotheses(tmp_path) == original
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def _draft_with_review(tmp_path, portfolio, monkeypatch):
+    from datetime import date
+    from src import holdings_expectations as forecasts, holdings_test_review_store as memory
+
+    _, _, first, records, _ = _shared_filing_setup(tmp_path, portfolio, monkeypatch, prices="stale")
+    monkeypatch.setattr(memory, "_now", lambda: _NOW)
+    monkeypatch.setattr(forecasts, "_now", lambda: _NOW)
+    snapshots = [records[first][0]]
+    monkeypatch.setattr(memory, "list_research_contexts", lambda **kw: snapshots)
+    app = _open(tmp_path)
+    app.button(key="hp-daily-hypothesis").click().run()
+    note, follow = "Private interpretation.", "Separate units from price changes."
+
+    def control(group, label):
+        return next(w for w in group if w.label == label)
+
+    control(app.text_input, "What does the FICT filing change?").input(note)
+    control(app.text_input, "Next FICT test (optional)").input(follow)
+    _open_shortlist(app)
+    control(app.checkbox, "I checked both FICT filings against my test").check()
+    _open_shortlist(app)
+    control(app.button, "Record FICT filing review").click()
+    _open_shortlist(app)
+    original = memory.load_filing_reviews(tmp_path)
+    assert len(original[0]) == 1
+
+    def draft():
+        app.session_state["hp-drivers"] = False
+        app.session_state["hp-expectations"] = True
+        app.run()
+        assert not app.exception
+
+    draft()
+    control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31))
+    draft()
+    label = "Revisit my FICT filing review before forecasting"
+    assert not any(note in t.value or follow in t.value for t in app.text)
+    control(app.checkbox, label).check()
+    draft()
+    assert any(note in t.value and follow in t.value and "Check equipment demand." in t.value for t in app.text)
+    assert len([w for w in app.get("link_button") if "FICT · Reviewed 10-Q" in w.label]) == 2
+    assert not control(app.text_input, "What has to be true for this estimate? (optional)").value
+    return app, draft, control, first, snapshots, records, note, follow, original, label
+
+
+def test_checked_filing_lesson_can_inform_a_draft_but_never_populates_it(tmp_path, portfolio, monkeypatch):
+    from src import holdings_expectations as forecasts, holdings_test_review_store as memory
+
+    app, draft, control, first, snapshots, records, note, follow, original, label = _draft_with_review(
+        tmp_path, portfolio, monkeypatch)
+    amount = "My expectation in full USD"
+    control(app.text_input, amount).set_value("45")
+    snapshots.clear()
+    control(app.button, "Save my expectation").click()
+    draft()
+    assert not forecasts.expectations(tmp_path)[0] and any("filing review changed" in w.value for w in app.warning)
+    assert control(app.text_input, amount).value == "45"
+    snapshots.append(records[first][0])
+    portfolio[1][first]["filing_comparison_incomplete"] = True
+    control(app.button, "Save my expectation").click()
+    draft()
+    assert not forecasts.expectations(tmp_path)[0] and not any(note in t.value for t in app.text)
+    portfolio[1][first].pop("filing_comparison_incomplete")
+    draft()
+    assert not control(app.checkbox, label).value
+    control(app.checkbox, label).check()
+    draft()
+    control(app.button, "Save my expectation").click()
+    draft()
+    locked, = forecasts.expectations(tmp_path)[0]
+    assert locked.usd == "45" and not locked.reason and not locked.lesson_ref
+    assert forecasts._packet((locked,))["schema"] == "holding-expectations-v1"
+    assert note not in repr(locked) and follow not in repr(locked)
+    assert memory.load_filing_reviews(tmp_path) == original
+
+
+def test_explicit_filing_link_locks_the_owners_revision_and_preserves_the_original_review(
+        tmp_path, portfolio, monkeypatch):
+    import pytest
+    from src import holdings_expectations as forecasts, holdings_test_review_store as memory
+    from src.local_profile_recovery import _verify_positions
+    from test_holdings_expectations import _path
+
+    app, draft, control, _, _, _, note, follow, original, _ = _draft_with_review(tmp_path, portfolio, monkeypatch)
+    link = "Link this filing review to my forecast"
+    assert not control(app.checkbox, link).value
+    control(app.text_input, "My expectation in full USD").input("45")
+    control(app.text_input, "My estimate before the filing review in full USD (optional)").input("40")
+    control(app.button, "Save my expectation").click()
+    draft()
+    assert not forecasts.expectations(tmp_path)[0] and any("Link this filing review" in w.value for w in app.warning)
+    control(app.checkbox, link).check()
+    control(app.button, "Save my expectation").click()
+    draft()
+    assert not forecasts.expectations(tmp_path)[0] and any("Describe how the filing" in w.value for w in app.warning)
+    decision = "Higher orders justify a smaller decline."
+    control(app.text_input, "How did the filing review affect this forecast?").input(decision)
+    control(app.button, "Preview before locking").click()
+    draft()
+    assert any("above $42.50" in c.value for c in app.caption)
+    assert not forecasts.expectations(tmp_path)[0]
+    control(app.button, "Save my expectation").click()
+    draft()
+    locked, = forecasts.expectations(tmp_path)[0]
+    assert locked.filing_change == decision and locked.before_review_usd == "40"
+    assert locked.usd == "45" and not locked.lesson_ref and not locked.reason
+    assert memory.original_filing_review(locked, memory.filing_review_index(tmp_path))[0] == original[0][0]
+    assert any(decision in t.value for t in app.text)
+    raw = _path(tmp_path).read_text()
+    assert note not in raw and follow not in raw and json.loads(raw)["schema"] == "holding-expectations-v7"
+    assert memory.load_filing_reviews(tmp_path) == original
+    _verify_positions(tmp_path)
+    _path(tmp_path).with_name(memory._FILINGS[0]).unlink()
+    with pytest.raises(ValueError, match="Missing original filing review"):
+        _verify_positions(tmp_path)
+    assert forecasts.expectations(tmp_path)[0] == (locked,)
+
+
+def test_shared_test_revision_replays_only_the_selected_pair_of_original_quarters(tmp_path, portfolio, monkeypatch):
+    from test_holdings_risk_mix import _weight_rows
+
+    profile, (history, _), _, _, _ = _shared_filing_setup(tmp_path, portfolio, monkeypatch, prices="stale")
+    original = history[0]
+    first, second = original.links
+
+    def revise(month, test):
+        monkeypatch.setattr(store, "_now", lambda: datetime(2025, month, 7, tzinfo=timezone.utc))
+        store.save_hypothesis(tmp_path, original.question, original.event,
+                              (replace(first, test=test), second), profile_revision=profile.revision,
+                              revision=store.load_hypotheses(tmp_path)[1])
+
+    revise(7, "Revenue falls YoY.")
+    revise(8, "Revisit if revenue rises YoY.")
+    versions = store.load_hypotheses(tmp_path)
+    app = _open(tmp_path)
+    app.button(key="hp-daily-hypothesis").click().run()
+    title = "Did changing my test change the result?"
+
+    def rows():
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), title)
+
+    assert not rows()
+    next(w for w in app.checkbox if w.label == "Compare saved reasoning").check()
+    _open_shortlist(app)
+    assert rows() == [["FICT", "2024-09-30", "2025-09-30", "Opposite direction", "Same direction"]]
+    assert any("same two filings" in w.value for w in app.caption)
+    next(w for w in app.radio if w.label == "Compare with").set_value("Original version")
+    _open_shortlist(app)
+    assert rows() == [["FICT", "2024-09-30", "2025-09-30", "Same direction", "Same direction"]]
+    next(w for w in app.checkbox if w.label == "Compare the latest filings for these links").uncheck()
+    _open_shortlist(app)
+    assert not rows() and store.load_hypotheses(tmp_path) == versions
+    # Saving after quarter end must not make an older, eligible lock count for the new version.
+    revise(10, "Revenue falls YoY.")
+    _open_shortlist(app)
+    next(w for w in app.checkbox if w.label == "Compare saved reasoning").check()
+    next(w for w in app.checkbox if w.label == "Compare the latest filings for these links").check()
+    _open_shortlist(app)
+    assert not rows() and not any("Filed comparison" in t.value for t in app.text)
+
+
+def test_daily_shared_filing_compares_only_matching_pre_filing_plans_after_review(tmp_path, portfolio, monkeypatch):
+    from datetime import date
+    from src import holdings_growth_review as growth
+    from src.holdings_hurdle_store import OperatingHurdle
+    from test_holdings_risk_mix import _weight_rows
+
+    _, checks = portfolio
+    profile, original, first, records, _ = _shared_filing_setup(tmp_path, portfolio, monkeypatch, prices="checked")
+    for check in checks.values():
+        check["last_split"] = None
+    plan = OperatingHurdle(*first, "a"*64, "b"*64, 4, 0., 15., 30., "2025-10-01T00:00:00Z",
+                           revenue_m=100., margin_pct=9., shares_m=10.)
+    annual = dict(period_end="2024-12-31", filing_ref="https://example.org/annual", eps=1)
+    end = date(2028, 12, 31)
+    before = dict(annual, price_date="2025-09-30", price=90)
+    current = dict(annual, price_date=_DAYS[-1], price=checks[first]["close"])
+
+    def cases(subject):
+        return growth._at_horizon(subject["price"], 1, date.fromisoformat(subject["price_date"]), end, *plan.inputs)[2]
+
+    change = growth.GrowthChange(plan, end, 4, cases(before), cases(current), before, current)
+    calls = []
+
+    def valuation(issuers, owner, prices, history, **kwargs):
+        calls.append(tuple((i.ticker, i.sec_cik) for i in issuers))
+        assert owner == profile and history == {first: (records[first][0],)}
+        assert kwargs["acceptances"] == {first: datetime(2025, 11, 3, 22, 11, tzinfo=timezone.utc)}
+        return {first: change.plan}, {first: change}, {}
+
+    monkeypatch.setattr(growth, "compare_saved_growth", valuation)
+    app = _open(tmp_path)
+    app.button(key="hp-daily-hypothesis").click().run()
+    assert not app.exception and not calls
+
+    def option():
+        return next(w for w in app.checkbox if w.label == "Compare these tests with my saved valuations")
+
+    def table(title="Required EPS growth since saving"):
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), title)
+
+    assert not option().value and not table()
+    option().check()
+    _open_shortlist(app)
+    assert calls == [(first,)]
+    assert [r[0] for r in table()] == ["FICT", "FICT"]
+    assert any("FICT" in c.value and "8.58% of all stock value" in c.value for c in app.caption)
+    next(w for w in app.checkbox if w.label == "Separate the earnings, time and price effects").check()
+    next(w for w in app.checkbox if w.label == "Compare my operating plans with both EPS targets").check()
+    _open_shortlist(app)
+    assert len(table("Changes in required annual EPS growth")) == 2
+    operating = "Operating plans against saved and current EPS targets"
+    assert [row[0] for row in table(operating)] == ["FICT", "FICT"]
+    assert any("Below both EPS targets · FICT · 8.58%" in c.value for c in app.caption)
+    change = replace(change, plan=replace(plan, saved_at="2025-11-03T22:11:00Z"))
+    _open_shortlist(app)
+    assert not table() and not table(operating)
+    assert any("not saved before SEC acceptance" in c.value for c in app.caption)
+    change = replace(change, plan=plan, current=dict(current, price_date=_DAYS[-2]))
+    _open_shortlist(app)
+    assert not table() and any("Filed comparison" in t.value for t in app.text)
+    change = replace(change, current=current)
+    checks[first]["close"] += 1
+    checks[first]["closes"][-1] = (_DAYS[-1], checks[first]["close"])
+    count = len(calls)
+    _open_shortlist(app)
+    assert not option().value and not table() and len(calls) == count
+    assert store.load_hypotheses(tmp_path) == original
+
+
 def test_linked_holdings_check_their_own_saved_tests_on_original_quarters_only(tmp_path, portfolio, monkeypatch):
     from datetime import date
 
@@ -273,16 +667,23 @@ def test_disproof_exposure_counts_shared_companies_once_and_keeps_all_stocks_in_
         _open_shortlist(app)
         return _weight_rows("".join(h.proto.body for h in app.get("html")), "Exposure to filed disproof directions")
 
+    def coverage():
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Evidence by shared assumption")
+
     assert not results()
     app.checkbox(key="hp-business-overlap").check()
     assert not results()
     next(w for w in app.multiselect if w.label == "Assumptions to compare").set_value([0, 1])
     assert not results()
+    next(w for w in app.checkbox if w.label == "Compare the linked tests without prices").check()
+    assert not results() and coverage()[0] == ["#1", "FICT", "SAMP", "—", "—"]
     next(w for w in app.checkbox if w.label == "I reviewed the selected links and current disclosures").check()
     assert not results()
     next(w for w in app.checkbox if w.label == "Check the selected tests against original 10-Qs").check()
     assert results() == [["At least one assumption", "FICT, MOCK", "$383.00", "27.16%"],
                          ["Two or more assumptions", "FICT", "$121.00", "8.58%"]]
+    assert coverage() == [["#1", "FICT · 8.58%", "SAMP · 30.00%", "—", "—"],
+                          ["#2", "FICT, MOCK · 27.16%", "—", "—", "—"]]
     assert any("4 of 4" in w.value and "before close" in w.value for w in app.caption)
     assert any("FICT · #1, #2" in w.value and "same revenue change" in w.value for w in app.caption)
     latest = holdings_watchlist_fit.latest_statement
@@ -294,14 +695,23 @@ def test_disproof_exposure_counts_shared_companies_once_and_keeps_all_stocks_in_
     with monkeypatch.context() as mod:
         mod.setattr(holdings_watchlist_fit, "latest_statement", at_close)
         assert not results()
+        assert coverage()[0] == ["#1", "—", "—", "—", "FICT, SAMP · 38.58%"]
         assert any("0 of 4" in w.value and "before close" in w.value for w in app.caption)
     checks[first]["filing_comparison_incomplete"] = True
     assert results() == [["At least one assumption", "MOCK", "$262.00", "18.58%"],
                          ["Two or more assumptions", "None", "$0.00", "0.00%"]]
+    assert coverage() == [["#1", "—", "SAMP · 30.00%", "—", "FICT · 8.58%"],
+                          ["#2", "MOCK · 18.58%", "—", "—", "FICT · 8.58%"]]
     assert any("2 of 4" in w.value and "before close" in w.value for w in app.caption)
     assert not any("same revenue change" in w.value for w in app.caption)
     checks[fourth]["price_status"] = "stale"
+    assert not results() and not coverage()
+    next(w for w in app.checkbox if w.label == "Compare the linked tests without prices").check()
     assert not results()
+    assert coverage() == [["#1", "—", "SAMP", "—", "FICT"], ["#2", "MOCK", "—", "—", "FICT"]]
+    checks[fourth]["price_status"] = "checked"
+    assert not results() and not coverage()
+    assert not next(w for w in app.checkbox if w.label == "I reviewed the selected links and current disclosures").value
 
 
 def test_compare_unheld_company_with_current_saved_links_then_change_sheet(tmp_path, portfolio, monkeypatch):
@@ -569,6 +979,64 @@ def test_watchlist_shortlist_only_loads_opted_in_names_and_rechecks_filings_and_
     assert "On or before review" in refreshed[1] and "New conflicting evidence" not in refreshed[1][-1]
     save_positions("local", tracked, start.positions[:2], project_root=tmp_path, as_of=_DAYS[0])
     assert not render() and not choices().value and first[0] not in choices().options
+
+
+def test_unheld_review_tests_only_compare_the_selected_assumption_and_aligned_quarters(tmp_path, portfolio, monkeypatch):
+    from test_holdings_risk_mix import _weight_rows
+
+    tracked, checks = portfolio
+    start, original, first, records, stamp = _shared_filing_setup(tmp_path, portfolio, monkeypatch, prices="stale")
+    sheet = save_positions("local", tracked, start.positions[:3], project_root=tmp_path, as_of=_DAYS[0])
+    candidate = start.positions[-1].identity
+    records[candidate] = _research(candidate, _context(_linked_quarters), stamp)
+    checks[candidate].update(price_status="stale", filing_success_at=stamp)
+    path = notes_paths(CompanyNotesScope("local", *candidate), project_root=tmp_path).journal
+    date = "2025-06-14T12:00:00Z"
+    thesis = replace(entry("local", candidate[0]), recorded_at=date, effective_at=date)
+    append_journal_entry(path, thesis)
+    lock = "2025-06-15T12:00:00Z"
+    append_journal_entry(path, replace(thesis, entry_id="test", entry_type="invalidation", recorded_at=lock,
+                                       effective_at=lock, source="Synthetic", source_ref="Original",
+                                       source_published_at=date, summary="Revisit if revenue rises YoY."))
+    journal = path.read_bytes()
+    app = _open(tmp_path)
+    _section(app, "Financials")
+
+    def rows():
+        _open_shortlist(app)
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Watchlist and holding review tests")
+
+    assert not rows()
+    next(w for w in app.selectbox if w.label == "Unheld company to compare").select(candidate)
+    assert rows() == [["FICT", "Revenue YoY", "Up", "Up", "Candidate only"],
+                      ["MOCK", "—", "—", "—", "No comparable test"]]
+    next(w for w in app.selectbox if w.label == "Saved assumption to test").select(1)
+    assert rows()[0][-1] == "Both tests matched"
+    assert len([b for b in app.get("link_button") if "FICT · Link test 10-Q" in b.label]) == 2
+    checks[first]["filing_comparison_incomplete"] = True
+    assert rows()[0][-1] == "No comparable test"
+    assert not any("FICT · Link test 10-Q" in b.label for b in app.get("link_button"))
+    checks[first]["filing_comparison_incomplete"] = False
+    next(w for w in app.selectbox if w.label == "Saved assumption to test").select(2)
+    assert not rows()
+    assert path.read_bytes() == journal and store.load_hypotheses(tmp_path) == original
+    assert load_position_profile("local", tracked, project_root=tmp_path) == sheet
+
+
+def test_watchlist_does_not_conflate_condition_matches_with_comparable_business_changes():
+    from decimal import Decimal
+    from src.holdings_thesis_filings import FiledTest
+    from src.holdings_watchlist_fit import _paired_conditions
+
+    sources = (("2024-09-30", "https://example.org/a"), ("2025-09-30", "https://example.org/b"))
+    test = FiledTest("revenue", True, Decimal(1), Decimal(2), sources, "x", starts=("2024-07-01", "2025-07-01"))
+    assert _paired_conditions(test, replace(test, expected_up=False, after=Decimal(0))) == (
+        "Revenue YoY", "Up", "Down", "Both tests matched")
+    assert _paired_conditions(test, replace(test, starts=("2024-07-02", "2025-07-01")))[-1] == "Different periods"
+    assert _paired_conditions(test, replace(test, starts=()))[-1] == "Different periods"
+    assert _paired_conditions(test, replace(test, revenue_basis="SalesRevenueNet"))[-1] == "Different measure"
+    assert _paired_conditions(test, replace(test, subject="net income"))[-1] == "Different measure"
+    assert _paired_conditions(test, replace(test, after=Decimal(1)))[2:] == ("Flat", "Candidate only")
 
 
 def test_watchlist_checks_each_revisit_condition_against_its_own_original_quarters(

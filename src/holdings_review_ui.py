@@ -99,6 +99,8 @@ def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions
     from src.holdings_dashboard import _filing_status
     from src.holdings_watchlist_fit import WatchlistResearch, latest_statement
 
+    held_statements = {}
+
     def load(issuer, evidence, follow, *, hypothesis=None):
         key = issuer.ticker, issuer.sec_cik
         check = checks.get(key, {})
@@ -115,8 +117,13 @@ def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions
             if key in unavailable or key in prior:
                 return WatchlistResearch(None, "Verify saved research and the latest filing check.")
         saves = tuple(history.get(key, ()))
-        statement, issue = latest_statement(issuer, saved.get(key), packets.get(key), check, status, now,
-                                            history=saves)
+        if key not in held_statements:
+            statement, issue = latest_statement(issuer, saved.get(key), packets.get(key), check, status, now,
+                                                history=saves)
+            if key in held:
+                held_statements[key] = statement, issue
+        else:
+            statement, issue = held_statements[key]
         comparison = link_test = None
         linked = key in held and hypothesis is not None
         if statement and statement[0].form == "10-Q" and (linked or (key not in held and follow.journal)):
@@ -625,6 +632,9 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                  thesis_targets={k: t for k, t in thesis_targets.items() if k not in incomplete},
                                  assumptions=hypothesis_targets(
                                      project_root, profile, summaries, now,
+                                     watchlist=_watchlist(st, rows, updates, checks,
+                                                          {p.identity for p in profile.positions}, verified,
+                                                          inventories, versions, incomplete, scope, now),
                                      thresholds={item.threshold.identity: item.threshold
                                                  for _, item, _ in reports or () if item.threshold}))
                     render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable,
@@ -651,12 +661,11 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                 eligible = {k: v for k, v in inventories.items() if k not in prior and k not in unavailable}
                 verified = {k: v for k, v in snapshots.items() if k not in unavailable}
                 quarter_inputs = {k: v for k, v in all_quarters.items() if k in verified}
+                research = _watchlist(st, rows, updates, checks, {p.identity for p in profile.positions},
+                                      verified, eligible, versions, incomplete, scope, now)
                 render_operating_metrics(st, issuers, summaries, eligible, **scope,
                                          profile=profile, checks=checks, focus=hypothesis_focus, limits=limits,
-                                         coverage=coverage,
-                                         watchlist=_watchlist(st, rows, updates, checks,
-                                                              {p.identity for p in profile.positions},
-                                                              verified, eligible, versions, incomplete, scope, now),
+                                         coverage=coverage, watchlist=research,
                                          snapshots={k: v for k, v in quarter_inputs.items() if k not in incomplete},
                                          revision=profile.revision, now=datetime.now(timezone.utc))
                 render_earnings_review(st, issuers, quarter_inputs, today=today, inventories=inventories,
@@ -664,7 +673,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                 render_expectations(st, issuers, quarter_inputs, today=today, inventories=inventories,
                                     focus=estimate_focus, incomplete=incomplete, checks=checks,
                                     confirmed=profile.confirmed and not profile.unmatched, profile=profile,
-                                    coverage=coverage, summaries=summaries, **scope)
+                                    coverage=coverage, summaries=summaries, watchlist=research, **scope)
                 render_guidance(st, issuers, profile, quarter_inputs, eligible, checks, project_root=project_root, now=now)
                 render_kpi_review(st, issuers, all_quarters, today=today, inventories=inventories, **scope)
             render_source_search(st, issuers, rows, summaries, inventories, today=today,

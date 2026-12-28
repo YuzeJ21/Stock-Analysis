@@ -820,6 +820,46 @@ def _candidate_operating_tests(st, key, group, linked, summaries, linked_forecas
     return groups, miss_times
 
 
+def _paired_conditions(candidate, holding):
+    """Compare factual direction and each owner's independent condition on the same fiscal windows."""
+    if not holding:
+        return "—", "—", "—", "No comparable test"
+    if (candidate.subject, candidate.revenue_basis) != (holding.subject, holding.revenue_basis):
+        return "—", "—", "—", "Different measure"
+    if (candidate.window != holding.window or len(candidate.starts) != 2 or not all(candidate.starts)
+            or candidate.starts != holding.starts or len(candidate.sources) != 2
+            or tuple(e for e, _ in candidate.sources) != tuple(e for e, _ in holding.sources)):
+        return "—", "—", "—", "Different periods"
+
+    def movement(test):
+        return "Up" if test.after > test.before else "Down" if test.after < test.before else "Flat"
+
+    labels = {(True, True): "Both tests matched", (True, False): "Candidate only",
+              (False, True): "Holding only", (False, False): "Neither test matched"}
+    matched = candidate.direction == "Same direction", holding.direction == "Same direction"
+    return f"{candidate.subject.capitalize()} {candidate.period}", movement(candidate), movement(holding), labels[matched]
+
+
+def _candidate_conditions(st, company, candidate, linked):
+    rows, sources = [], []
+    for (ticker, cik), record in linked.items():
+        test = record.link_test
+        rows.append((ticker, *_paired_conditions(candidate, test)))
+        if test:
+            sources.append((ticker, cik, test))
+    fields = ("Holding", "Measure", f"{company.ticker} change", "Holding change", "Matched own review test")
+    st.html(view._wrap(view._table("Watchlist and holding review tests", fields, rows)))
+    st.caption("Each direction comes from the same measure and both matching fiscal periods. The candidate uses "
+               "its own thesis condition. Each holding uses its test for the selected assumption. Both tests can "
+               "match even if the figures move in opposite directions. A shared cause remains unverified.")
+    if sources:
+        with st.expander("Check the holding tests against their filings"):
+            for ticker, cik, test in sources:
+                st.text(f"{ticker} · {test.result}", width="stretch")
+                for end, url in test.sources:
+                    st.link_button(f"{ticker} · Link test 10-Q · {end}", url, key=f"hp-fit-link-{cik}-{end}")
+
+
 def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, limits=None, summaries=None,
                      linked_forecasts=None):
     held = {p.identity: p for p in profile.positions}
@@ -865,11 +905,14 @@ def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, 
         if shared:
             st.text("Shared wording to check · " + ", ".join(shared), width="stretch")
     research = shortlist[key] if key in shortlist else load()
-    linked = {link.identity: watchlist[link.identity][2]() for link in row.links} if row else {}
+    compare = row if thesis and research.thesis_test else None
+    linked = {link.identity: watchlist[link.identity][2](hypothesis=compare) for link in row.links} if row else {}
     _business_changes(st, company, research, linked, thesis, follow, now)
     if thesis and research.thesis_test:
         st.markdown("**Did the quarter move in the direction I flagged for revisiting my thesis?**")
         render_filed_test(st, company, research.thesis_test)
+        if compare:
+            _candidate_conditions(st, company, research.thesis_test, linked)
     operating_review = None
     if row and linked_forecasts:
         operating_review = _candidate_operating_tests(st, key, row, linked, summaries, linked_forecasts, prefix)

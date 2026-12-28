@@ -326,7 +326,7 @@ def render_revenue_review(st, change, record):
     st.text("Does your exit plan depend on this quarterly assumption? " + question, width="stretch")
 
 
-def _growth_table(st, changes, values):
+def _growth_table(st, changes, values, *, prefix="hp-growth"):
     rows = []
     for change in changes.values():
         plan = change.plan
@@ -340,8 +340,8 @@ def _growth_table(st, changes, values):
     st.caption("Each row keeps the saved exit date, annual price change and exit multiple. "
                "Growth runs from the filed annual diluted EPS. Changes are in percentage points (pp). "
                "The two cases are assumptions. Dividends are excluded.")
-    render_price_test(st, changes.values(), values, key="hp-growth-price-test")
-    if st.checkbox("Separate the earnings, time and price effects", key="hp-growth-effects"):
+    render_price_test(st, changes.values(), values, key=prefix + "-price-test")
+    if st.checkbox("Separate the earnings, time and price effects", key=prefix + "-effects"):
         _effects_table(st, changes)
     for change in changes.values():
         plan, old, current = change.plan, change.before, change.current
@@ -350,7 +350,80 @@ def _growth_table(st, changes, values):
                    f"{scenario_dollars(current['price'])} on {current['price_date']}")
         for item in (old, current) if old["filing_ref"] != current["filing_ref"] else (current,):
             st.link_button(f"{plan.ticker} · Annual EPS {scenario_dollars(item['eps'])} for {item['period_end']}",
-                           item["filing_ref"], key=f"hp-growth-source-{plan.sec_cik}-{item['period_end']}")
+                           item["filing_ref"], key=f"{prefix}-source-{plan.sec_cik}-{item['period_end']}")
+
+
+def _linked_revisions(st, pairs, records, values, prefix):
+    if not pairs or not st.checkbox("Compare plans revised after this 10-Q", key=prefix + "-revisions"):
+        return
+    st.caption("These consecutive plans straddle SEC acceptance. Both use the same current close and annual EPS. "
+               "The filing alone cannot explain a revision. Neither version counts toward the pre-filing comparison.")
+    render_revision_pairs(st, pairs, records, values)
+    with st.expander("Check the evidence for the revised plans"):
+        for earlier, latest in pairs:
+            key = latest.plan.identity
+            test = records[key].link_test
+            accepted = records[key].statement[1]
+            st.caption(f"{key[0]} · {test.direction} vs test · Accepted {accepted:%Y-%m-%d %H:%M:%S} UTC · "
+                       f"Close {scenario_dollars(latest.current['price'])} on {latest.current['price_date']}")
+            sources = {("10-Q", test.sources[-1][0]): test.sources[-1][1]}
+            for item in (earlier.before, latest.before, latest.current):
+                sources["10-K", item["period_end"]] = item["filing_ref"]
+            for (form, end), url in sources.items():
+                st.link_button(f"{key[0]} · {form} · {end}", url, key=f"{prefix}-revision-{key[1]}-{form}-{end}")
+
+
+def render_link_valuations(st, records, result, now, scope, lookup):
+    """Keep a filed direction distinct from an annual earnings requirement at the portfolio close."""
+    from src.holdings_scenarios import _scenario_key
+    from src.holdings_sessions import close_time, trading_day
+    from src.monitor_brief import research_values
+
+    if not any(r.link_test.direction == "Same direction" for r in records.values()):
+        return
+    tests = tuple((k, r.link_test, r.statement[1]) for k, r in records.items())
+    prefix = "hp-linked-growth-" + _scenario_key(result, True, (scope, tests))
+    if not st.checkbox("Compare these tests with my saved valuations", key=prefix):
+        return
+    try:
+        plans, changes, missing = lookup(records)
+    except (ValueError, OSError, RecursionError):
+        st.warning("Cannot verify saved valuation assumptions. Check the private history.")
+        return
+    day = _iso_date(result["as_of"])
+    closes = {(p["ticker"], p["sec_cik"]): p["close"] for p in result["positions"]}
+    displayed, higher, revisions = {}, [], []
+    for key, test, accepted in tests:
+        ticker = key[0]
+        plan, change = plans.get(key), changes.get(key)
+        if not plan or not change or change.plan != plan or plan.identity != key:
+            st.caption(f"{ticker} · {missing.get(key, 'Check the original valuation save.')}")
+        elif (not trading_day(day) or not accepted < close_time(day) <= now
+              or change.current["price_date"] != result["as_of"]
+              or change.current["price"] != closes.get(key)):
+            st.caption(f"{ticker} · A matching portfolio close after SEC acceptance is needed.")
+        elif _utc_timestamp(plan.saved_at) >= accepted:
+            st.caption(f"{ticker} · The latest valuation was not saved before SEC acceptance of this 10-Q.")
+            # compare_saved_growth verifies adjacent saves, strict timing and identical current inputs.
+            if change.previous:
+                revisions.append((change.previous, change))
+        else:
+            displayed[key] = change
+            st.caption(f"{ticker} · {test.direction} vs test · Required EPS growth · {change.comparison}")
+            if test.direction == "Same direction" and change.increases == 2:
+                higher.append(ticker)
+    values = stock_values(result["positions"])
+    _linked_revisions(st, revisions, records, values, prefix)
+    if not displayed:
+        return
+    if higher:
+        weight = scenario_weight(stock_exposure(values, higher)[1])
+        st.caption(f"The filing matches the direction of your test and required EPS growth rose at both exit multiples · "
+                   f"{', '.join(higher)} · {weight} of all stock value")
+    st.caption("Your latest plan must predate SEC acceptance. Results may have been public earlier. "
+               "The quarterly test alone cannot explain why annual EPS requirements changed.")
+    _growth_table(st, displayed, values, prefix=prefix)
+    render_operating_plan_review(st, displayed, records, research_values(result), widget_key=prefix + "-operating")
 
 
 def path_comparison(change, index):

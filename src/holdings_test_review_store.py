@@ -1,9 +1,10 @@
-"""Private interpretations of later passages and KPI readings, separate from hypothesis approval."""
+"""Independent owner reviews of passages, KPI readings and original filing pairs."""
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 import fcntl
 from hashlib import sha256
 import re
+from typing import TYPE_CHECKING
 
 from src import holdings_hypothesis_store as hypotheses
 from src.company_research_notes import valid_notes_cik
@@ -17,6 +18,8 @@ from src.personal_refresh_store import monitor_cache_revision
 from src.personal_research_list import _json, _list_directory, _read_list
 from src.sec_research_review import _ticker
 
+if TYPE_CHECKING:
+    from src.holdings_watchlist_fit import WatchlistResearch
 
 _FILE = "local.business-test-reviews.json"
 _SCHEMA = "business-test-reviews-v1"
@@ -72,7 +75,7 @@ class LeadReview:
 
 
 @dataclass(frozen=True)
-class KpiReview(LeadReview):
+class DatedReview(LeadReview):
     accepted_at: str
     reading: str
 
@@ -80,6 +83,32 @@ class KpiReview(LeadReview):
         accepted = _utc_timestamp(self.accepted_at)
         return (accepted and hypothesis < accepted <= saved and isinstance(self.reading, str)
                 and 1 <= len(self.reading) <= 1024 and self.reading.isprintable())
+
+
+@dataclass(frozen=True)
+class FilingReview(DatedReview):
+    next_test: str
+
+    def _valid_time(self, hypothesis, saved):
+        return super()._valid_time(hypothesis, saved) and (self.next_test == "" or hypotheses._text(self.next_test))
+
+
+_PASSAGES = _FILE, _SCHEMA, LeadReview
+_KPIS = _KPI_FILE, _KPI_SCHEMA, DatedReview
+_FILINGS = "local.business-filing-reviews.json", "business-filing-reviews-v1", FilingReview
+
+
+def filing_digest(row, identity, record):
+    """A repeated check can renew the packet without changing either tested observation."""
+    test = record.link_test
+    period, accepted = record.statement
+    if (identity not in row.group[2] or not test or test.direction != "Same direction"
+            or test.sources[-1] != (period.end, period.source_url)):
+        raise ValueError(_BAD)
+    scope = (asdict(row), identity, period.accession, accepted.isoformat(), test.sources, test.subject,
+             test.expected_up, test.window, test.revenue_basis, test.before.as_integer_ratio(),
+             test.after.as_integer_ratio(), test.starts, test.prior_accepted_at)
+    return sha256(_json(scope)).hexdigest()
 
 
 def kpi_digest(row, hit):
@@ -97,8 +126,8 @@ def latest_test_review(rows, row, identity):
     return next((r for r in reversed(rows) if r.hypothesis_at == row.saved_at and r.identity == identity), None)
 
 
-def _read(fd, history, *, kpi=False):
-    name, schema, kind = (_KPI_FILE, _KPI_SCHEMA, KpiReview) if kpi else (_FILE, _SCHEMA, LeadReview)
+def _read(fd, history, series):
+    name, schema, kind = series
     rows, revision = read_history(fd, name, schema, kind, _now())
     links = {row.saved_at: {link.identity for link in row.links} for row in history}
     latest = {}
@@ -112,13 +141,53 @@ def _read(fd, history, *, kpi=False):
 
 
 def load_test_reviews(root, *, kpi=False):
+    return _load(root, _KPIS if kpi else _PASSAGES)
+
+
+def load_filing_reviews(root):
+    return _load(root, _FILINGS)
+
+
+def filing_reference(review, hypothesis):
+    """Bind an explicit forecast link to the owner's exact interpretation and original test."""
+    return sha256(_json((asdict(review), asdict(hypothesis)))).hexdigest()
+
+
+def filing_review_index(root):
+    """Resolve historical links independently of the latest interpretation and current price."""
+    if not positions_enabled("local"):
+        raise ValueError(_BAD)
+    with _list_directory(root) as fd:
+        if fd is None:
+            return {}
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        rows, _ = hypotheses._read(fd)
+        reviews, _ = _read(fd, rows, _FILINGS)
+    by_time = {row.saved_at: row for row in rows}
+    index = {}
+    for review in reviews:
+        row = by_time[review.hypothesis_at]
+        index[filing_reference(review, row)] = review, row
+    return index
+
+
+def original_filing_review(entry, index):
+    pair = index.get(entry.filing_review_ref)
+    if pair:
+        review, _ = pair
+        if (review.identity == (entry.ticker, entry.sec_cik)
+                and _utc_timestamp(review.saved_at) <= _utc_timestamp(entry.saved_at)):
+            return pair
+
+
+def _load(root, series):
     if not positions_enabled("local"):
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
         if fd is None:
             return (), None
         fcntl.flock(fd, fcntl.LOCK_SH)
-        return _read(fd, hypotheses._read(fd)[0], kpi=kpi)
+        return _read(fd, hypotheses._read(fd)[0], series)
 
 
 def kpi_evidence_current(root, fd, reading, now, monitor_revision):
@@ -141,10 +210,82 @@ def save_kpi_review(root, row, hit, interpretation, *, evidence_sha256, profile_
     def record(fd, now):
         if not kpi_evidence_current(root, fd, hit, now, monitor_revision):
             raise ValueError(_BAD)
-        return KpiReview(row.saved_at, *hit.identity, evidence_sha256, interpretation, now.isoformat(),
-                         hit.accepted.isoformat(), hit.detail)
+        return DatedReview(row.saved_at, *hit.identity, evidence_sha256, interpretation, now.isoformat(),
+                           hit.accepted.isoformat(), hit.detail)
 
-    return _save(root, row, hit.identity, record, profile_revision, history_revision, revision, kpi=True)
+    return _save(root, row, hit.identity, record, profile_revision, history_revision, revision, series=_KPIS)
+
+
+def _replay_filing(root, fd, now, issuer, row, displayed, monitor_revision):
+    from src.holdings_dashboard import FILING_MAX_AGE
+    from src.holdings_fundamentals import _inventory, quarter_sources
+    from src.holdings_thesis_filings import linked_filed_test
+
+    identity = issuer.ticker, issuer.sec_cik
+    if monitor_cache_revision(fd, "local") != monitor_revision:
+        raise ValueError(_BAD)
+    snapshots = list_research_contexts(profile_key="local", ticker=issuer.ticker, sec_cik=issuer.sec_cik,
+                                       project_root=root, limit=MAX_SNAPSHOTS_PER_SCOPE)
+    if not snapshots or tuple(snapshots) != displayed.saves:
+        raise ValueError(_BAD)
+    checked = _inventory(issuer, displayed.inventory, now)
+    period, accepted = displayed.statement
+    observed = _utc_timestamp(checked["observed_at"]) if checked else None
+    anchor = checked["latest"]["quarterly"] if checked else None
+    if (not observed or not accepted <= observed <= now or now - observed > FILING_MAX_AGE
+            or not anchor or anchor["accession"] != period.accession
+            or _utc_timestamp(anchor["accepted_at"]) != accepted):
+        raise ValueError(_BAD)
+    source = quarter_sources({identity: snapshots[0]}, {identity: snapshots})[identity]
+    test = linked_filed_test(issuer, row, source, checked, now)
+    if not test or test != displayed.link_test:
+        raise ValueError(_BAD)
+    return test
+
+
+@dataclass(frozen=True)
+class DraftFilingReview:
+    """For this render only. Neither the interpretation nor the test is copied into the estimate."""
+    review: FilingReview
+    hypothesis: hypotheses.Hypothesis
+    displayed: "WatchlistResearch"
+    profile_revision: str
+    monitor_revision: tuple | None
+
+    @property
+    def reference(self):
+        return filing_reference(self.review, self.hypothesis)
+
+    def verify(self, root, fd, now, sheet, issuer, start):
+        key = issuer.ticker, issuer.sec_cik
+        row = self.hypothesis
+        history, _ = hypotheses._read(fd)
+        latest = next((item for item in reversed(history) if item.group == row.group), None)
+        reviews, _ = _read(fd, history, _FILINGS)
+        if (not sheet.confirmed or sheet.revision != self.profile_revision or latest != row
+                or latest_test_review(reviews, row, key) != self.review
+                or self.review.evidence_sha256 != filing_digest(row, key, self.displayed)
+                or self.displayed.statement[0].end >= start):
+            raise ValueError(_BAD)
+        _replay_filing(root, fd, now, issuer, row, self.displayed, self.monitor_revision)
+
+
+def save_filing_review(root, row, issuer, displayed, interpretation, next_test, *, evidence_sha256,
+                       profile_revision, history_revision, revision, monitor_revision):
+    """Rebuild the comparison from local evidence under the same lock as the private review."""
+    identity = issuer.ticker, issuer.sec_cik
+    if filing_digest(row, identity, displayed) != evidence_sha256:
+        raise ValueError(_BAD)
+
+    def record(fd, now):
+        test = _replay_filing(root, fd, now, issuer, row, displayed, monitor_revision)
+        accepted = displayed.statement[1]
+        reading = (f"{test.intervals} · {test.result} · SEC acceptance "
+                   f"{test.prior_accepted_at} → {accepted.isoformat()}")
+        return FilingReview(row.saved_at, *identity, evidence_sha256, interpretation, now.isoformat(),
+                            accepted.isoformat(), reading, next_test)
+
+    return _save(root, row, identity, record, profile_revision, history_revision, revision, series=_FILINGS)
 
 
 def save_test_review(root, row, identity, interpretation, *, summaries, today, evidence_sha256,
@@ -155,10 +296,10 @@ def save_test_review(root, row, identity, interpretation, *, summaries, today, e
             raise ValueError(_BAD)
         return LeadReview(row.saved_at, *identity, evidence_sha256, interpretation, now.isoformat())
 
-    return _save(root, row, identity, record, profile_revision, history_revision, revision, kpi=False)
+    return _save(root, row, identity, record, profile_revision, history_revision, revision, series=_PASSAGES)
 
 
-def _save(root, row, identity, build, profile_revision, history_revision, revision, *, kpi):
+def _save(root, row, identity, build, profile_revision, history_revision, revision, *, series):
     if (not positions_enabled("local") or type(row) is not hypotheses.Hypothesis
             or type(identity) is not tuple or identity not in row.group[2]):
         raise ValueError(_BAD)
@@ -168,7 +309,7 @@ def _save(root, row, identity, build, profile_revision, history_revision, revisi
         fcntl.flock(fd, fcntl.LOCK_EX)
         profile = _profile(fd, _read_list(fd, "local"))
         history, current_revision = hypotheses._read(fd)
-        rows, actual = _read(fd, history, kpi=kpi)
+        rows, actual = _read(fd, history, series)
         now = _now()
         current = next((item for item in reversed(history) if item.group == row.group), None)
         previous = latest_test_review(rows, row, identity)
@@ -180,8 +321,8 @@ def _save(root, row, identity, build, profile_revision, history_revision, revisi
                 or (previous and previous.evidence_sha256 == record.evidence_sha256)):
             raise ValueError(_BAD)
         updated = (*rows, record)
-        name, schema = (_KPI_FILE, _KPI_SCHEMA) if kpi else (_FILE, _SCHEMA)
+        name, schema, _ = series
         publish_history(fd, name, schema, updated)
-        if _read(fd, history, kpi=kpi)[0] != updated:
+        if _read(fd, history, series)[0] != updated:
             raise ValueError(_BAD)
         return record

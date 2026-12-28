@@ -264,6 +264,60 @@ def test_a_forecast_miss_and_a_higher_annual_requirement_need_a_plan_before_the_
     assert not table() and not any(w.key == "hp-forecast-growth" for w in app.checkbox)
 
 
+def _shared_plans_panel():
+    import streamlit as st
+    from src.holdings_analytics import analyze_holdings
+    from src.holdings_growth_review import compare_saved_growth, render_link_valuations
+
+    data = st.session_state.data
+    owner = data["profile"]
+    result = analyze_holdings(owner.positions, data["checks"], today=data["now"].date(), positions_as_of=owner.as_of)
+
+    def lookup(records):
+        return compare_saved_growth(**data, acceptances={k: r.statement[1] for k, r in records.items()})
+
+    render_link_valuations(st, st.session_state.records, result, data["now"], "synthetic", lookup)
+
+
+def test_shared_test_explains_revised_multiples_without_backdating_them(tmp_path, plans):
+    from datetime import datetime
+    from src.holdings_thesis_filings import FiledTest
+    from src.holdings_watchlist_fit import WatchlistResearch
+
+    data, saved = plans
+    data.pop("profile_key")
+    before = "2026-10-29T23:00:00+00:00"
+    accepted = datetime.fromisoformat("2026-10-30T14:00:00+00:00")
+    saved[:] = [replace(p, saved_at=before) for p in saved]
+    sources = (("2025-09-30", "https://example.org/previous"), ("2026-09-30", "https://example.org/latest"))
+    test = FiledTest("revenue", True, Decimal(10), Decimal(11), sources, "a"*64)
+    records = {p.identity: WatchlistResearch((None, accepted), "", link_test=replace(test, expected_up=i == 0))
+               for i, p in enumerate(saved[:2])}
+    app = AppTest.from_function(_shared_plans_panel, default_timeout=15)
+    app.session_state.data = dict(data, project_root=tmp_path)
+    app.session_state.records = records
+    app.run()
+    app.checkbox[0].check().run()
+    original = "Required EPS growth since saving"
+    revised = "Required growth under consecutive valuation plans"
+    assert not app.exception and all(t in _table(app, original) for t in ("AAA", "BBB"))
+    assert any("AAA · 15.00% of all stock value" in c.value for c in app.caption)
+    saved.append(replace(saved[0], low=20., high=40., saved_at="2026-10-31T01:30:00+00:00"))
+    app.run()
+    assert "AAA" not in _table(app, original) and "BBB" in _table(app, original)
+    assert not _table(app, revised)
+    assert not any("rose at both exit multiples" in w.value for w in app.caption)
+    next(w for w in app.checkbox if w.label == "Compare plans revised after this 10-Q").check().run()
+    assert not app.exception and _table(app, revised).count("Rise became a fall") == 2
+    assert any("AAA (both cases)" in c.value and "15.00%" in c.value for c in app.caption)
+    assert any("AAA" in b.label and "10-K" in b.label for b in app.get("link_button"))
+    # A second revision after acceptance disqualifies the pair. Never skip back over it.
+    saved.append(replace(saved[-1], low=21., saved_at="2026-10-31T01:35:00+00:00"))
+    app.run()
+    assert not app.exception and "AAA" not in _table(app, original) and not _table(app, revised)
+    assert not any("AAA" in b.label for b in app.get("link_button"))
+
+
 def test_review_replays_a_revision_across_filing_without_substituting_it_for_a_pre_filing_plan(post_valuation):
     app, table, records = post_valuation
     old = records[0]

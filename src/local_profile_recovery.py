@@ -191,6 +191,7 @@ def _verify_positions(root):
     from src.holdings_measure_guidance import original_target
     from src.holdings_profile import load_position_profile
     from src.holdings_review_inbox import _progress as load_review_progress
+    from src.holdings_test_review_store import filing_review_index, original_filing_review
     from src.personal_refresh_store import load_refresh
     from src.personal_research_list import _list_directory, load_research_list
 
@@ -212,6 +213,9 @@ def _verify_positions(root):
     estimates, _ = expectations(root)
     if any(e.measure_ref and original_target(e, guides) is None for e in estimates):
         raise ValueError("Missing original operating target")
+    filings = filing_review_index(root)
+    if any(e.filing_review_ref and original_filing_review(e, filings) is None for e in estimates):
+        raise ValueError("Missing original filing review")
     saved_guidance(root)
     saved_hurdles(root)
     with _list_directory(root) as directory:

@@ -248,15 +248,16 @@ def _displayed_evidence(question, keys, summaries):
     return result
 
 
-def hypothesis_targets(root, profile, summaries, now, *, thresholds=None):
+def hypothesis_targets(root, profile, summaries, now, *, thresholds=None, watchlist=()):
     from src.holdings_hypothesis_ui import changed_hypotheses
 
     held = tuple(p.identity for p in profile.positions)
     return changed_hypotheses(root, profile, lambda question: _displayed_evidence(question, held, summaries),
-                              summaries, now, thresholds=thresholds)
+                              summaries, now, thresholds=thresholds, watchlist=watchlist)
 
 
-def _shared_change(st, issuers, matches, summaries, profile, checks, now, root, focus, limits, thresholds, watchlist):
+def _shared_change(st, issuers, matches, summaries, profile, checks, now, root, focus, limits, thresholds, watchlist,
+                   linked_valuations):
     """Excerpts suggest names only. The owner supplies each link and its direction."""
     if (not profile or profile.unmatched or len(matches) < 2 or checks is None
             or tuple((i.ticker, i.sec_cik) for i in issuers) != tuple(p.identity for p in profile.positions)):
@@ -288,7 +289,8 @@ def _shared_change(st, issuers, matches, summaries, profile, checks, now, root, 
     if reason:
         st.caption(reason)
     storage = hypothesis_history(st, root, question, evidence, prefix, summaries, now, profile=profile, focus=focus,
-                                 result=None if reason else result, thresholds=thresholds, watchlist=watchlist)
+                                 result=None if reason else result, thresholds=thresholds, watchlist=watchlist,
+                                 linked_valuations=linked_valuations)
     if reason and (storage is None or result.get("history_unverified") or result["historical"]):
         return
     st.caption("Use the dated excerpts to form a hypothesis. Historical notes may be out of date. "
@@ -496,6 +498,15 @@ def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key
         from src.holdings_kpi_review import recheck_thresholds
         return recheck_thresholds(project_root, issuers, snapshots or {}, inventories, checks or {}, coverage or {}, now)
 
+    def linked_valuations(records):
+        from src.holdings_growth_review import compare_saved_growth
+
+        selected = [i for i in issuers if (i.ticker, i.sec_cik) in records]
+        return compare_saved_growth(selected, profile, checks, {k: r.saves for k, r in records.items()},
+                                    inventories=inventories, coverage=coverage or {}, now=now,
+                                    project_root=project_root, state=st.session_state,
+                                    acceptances={k: r.statement[1] for k, r in records.items()})
+
     def linked_forecasts(linked):
         """Reuse the checked forecast path for the statements displayed in this render."""
         from src.holdings_intelligence import overview_expectations
@@ -523,7 +534,8 @@ def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key
     if focus is not None:
         hits = thresholds()
         if (not profile or profile.revision != revision
-                or focus not in (hypothesis_targets(project_root, profile, summaries, now, thresholds=hits) or ())):
+                or focus not in (hypothesis_targets(project_root, profile, summaries, now, thresholds=hits,
+                                                     watchlist=watchlist) or ())):
             st.warning("Shared assumptions changed. Reopen Daily research to check the latest disclosures.")
             st.session_state["hp-drivers"] = False
             focus = None
@@ -558,7 +570,7 @@ def render_operating_metrics(st, issuers, summaries, inventories, *, profile_key
             if len(matches) > 1:
                 if profile and profile.revision == revision:
                     _shared_change(st, issuers, matches, summaries, profile, checks, now, project_root, focus, limits,
-                                   thresholds, watchlist)
+                                   thresholds, watchlist, linked_valuations)
                 key = st.selectbox("Compare company results for", list(matches), format_func=lambda k: k[0],
                                    key="hp-driver-trend")
             issuers = (matches[key],)

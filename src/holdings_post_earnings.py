@@ -841,6 +841,11 @@ def render_post_earnings(st, issuers, profile, snapshots, inventories, checks, b
                     render_operating_replay(st, ((f, operating.get(f.entry)) for f in comparison.figures))
                     render_challenge(st, issuer, comparison, sources[key], inventories[key], now,
                                      entries=entries, project_root=project_root)
+                    if profile.confirmed and any(f.entry.filing_review_ref for f in comparison.figures):
+                        from src.holdings_filing_feedback import FilingOutcome, render_filing_feedback
+                        outcomes = (FilingOutcome(f.entry, f.reported, period, accepted) for f in comparison.figures)
+                        render_filing_feedback(st, outcomes, project_root, now,
+                                               selection=(key, period.accession, profile.revision))
                 else:
                     st.caption("Refresh the filing check before scoring these locked estimates.")
                 cache = {}

@@ -42,6 +42,7 @@ _WITH_RANGES = "holding-expectations-v3"
 _WITH_LESSONS = "holding-expectations-v4"
 _WITH_TESTS = "holding-expectations-v5"
 _WITH_OPERATING_TESTS = "holding-expectations-v6"
+_WITH_FILING_REVIEWS = "holding-expectations-v7"
 _USD = re.compile(r"-?[0-9]{1,16}(?:\.[0-9]{1,2})?")
 _LIMIT = 1024 * 1024
 _BAD = "Cannot verify private expectations"
@@ -92,6 +93,9 @@ class Expectation:
     review_by: str = ""
     measure_ref: str = ""
     measure_rule: str = ""
+    filing_review_ref: str = ""
+    filing_change: str = ""
+    before_review_usd: str = ""
 
     def __post_init__(self):
         start, end, saved = _iso_date(self.start), _iso_date(self.end), _utc_timestamp(self.saved_at)
@@ -103,10 +107,10 @@ class Expectation:
                 or not _valid_range(self.low_usd, self.usd, self.high_usd)
                 or not _valid_test(self.review_when, self.review_usd, self.review_by, end)):
             raise ValueError(_BAD)
-        for text in (self.reason, self.alternative, self.lesson_change):
+        for text in (self.reason, self.alternative, self.lesson_change, self.filing_change):
             if not isinstance(text, str) or len(text) > 320 or text.strip() != text or not text.isprintable():
                 raise ValueError(_BAD)
-        for ref in (self.thesis_ref, self.lesson_ref, self.measure_ref):
+        for ref in (self.thesis_ref, self.lesson_ref, self.measure_ref, self.filing_review_ref):
             if not isinstance(ref, str) or not re.fullmatch(r"(?:[0-9a-f]{64})?", ref):
                 raise ValueError(_BAD)
         if self.measure_ref:
@@ -114,17 +118,22 @@ class Expectation:
                 raise ValueError(_BAD)
         elif self.measure_rule != "":
             raise ValueError(_BAD)
-        if (bool(self.lesson_ref) != bool(self.lesson_change) or not isinstance(self.before_lesson_usd, str)
-                or self.before_lesson_usd and (not self.lesson_ref or not _USD.fullmatch(self.before_lesson_usd))):
-            raise ValueError(_BAD)
+        for reference, change, initial in ((self.lesson_ref, self.lesson_change, self.before_lesson_usd),
+                                           (self.filing_review_ref, self.filing_change, self.before_review_usd)):
+            if (bool(reference) != bool(change) or not isinstance(initial, str)
+                    or initial and (not reference or not _USD.fullmatch(initial))):
+                raise ValueError(_BAD)
 
     @property
     def has_context(self):
-        return bool(self.reason or self.alternative or self.thesis_ref or self.lesson_ref)
+        return bool(self.reason or self.alternative or self.thesis_ref or self.lesson_ref or self.filing_review_ref)
 
     def identity_fields(self):
         """Keep earlier assessment IDs stable when reading a history with newer bounded estimates."""
         item = asdict(self)
+        if not self.filing_review_ref:
+            for name in ("filing_review_ref", "filing_change", "before_review_usd"):
+                item.pop(name)
         if not self.measure_ref:
             item.pop("measure_ref")
             item.pop("measure_rule")
@@ -205,6 +214,8 @@ def _packet(rows):
         schema = _WITH_TESTS
     if any(row.measure_ref for row in rows):
         schema = _WITH_OPERATING_TESTS
+    if any(row.filing_review_ref for row in rows):
+        schema = _WITH_FILING_REVIEWS
     return dict(schema=schema, entries=entries)
 
 
@@ -238,6 +249,11 @@ def render_estimate_context(st, entry, project_root, cache):
         lines.append("My use of an earlier lesson at lock · " + entry.lesson_change)
         if entry.before_lesson_usd:
             lines.append(f"My earlier estimate · USD {Decimal(entry.before_lesson_usd):,f} · "
+                         f"Locked · USD {Decimal(entry.usd):,f}")
+    if entry.filing_review_ref:
+        lines.append("How I used the filing review · " + entry.filing_change)
+        if entry.before_review_usd:
+            lines.append(f"Before review (recalled at lock) · USD {Decimal(entry.before_review_usd):,f} · "
                          f"Locked · USD {Decimal(entry.usd):,f}")
     if entry.thesis_ref:
         key = entry.ticker, entry.sec_cik
@@ -284,7 +300,7 @@ def _read(fd):
     if (len(raw) != info.st_size or packet.pop("sha256", None) != sha256(_json(packet)).hexdigest()
             or set(packet) != {"schema", "entries"}
             or packet["schema"] not in (_SCHEMA, _WITH_REASONS, _WITH_RANGES, _WITH_LESSONS, _WITH_TESTS,
-                                        _WITH_OPERATING_TESTS)
+                                        _WITH_OPERATING_TESTS, _WITH_FILING_REVIEWS)
             or not isinstance(packet["entries"], list) or not packet["entries"]):
         raise ValueError(_BAD)
     try:
@@ -306,6 +322,10 @@ def expectations(root):
             return (), None
         fcntl.flock(fd, fcntl.LOCK_SH)
         return _read(fd)
+
+
+class _FilingReviewChanged(ValueError):
+    """The private interpretation or a source changed before the forecast was locked."""
 
 
 class _KpiChanged(ValueError):
@@ -353,19 +373,23 @@ def _current_inventory(key, inventory, cutoff, *, coverage=None, checks=None):
 
 
 def _test_signature(row, *, compared=False):
-    if not (compared or row.measure_ref or row.review_when or row.lesson_ref):
+    if not (compared or row.measure_ref or row.review_when or row.lesson_ref or row.filing_review_ref):
         return ""
     amounts = (row.usd, row.low_usd, row.high_usd, row.review_usd, row.before_lesson_usd)
     cents = [int(Decimal(value) * 100) if value else None for value in amounts]
     test = (row.reason, row.alternative, row.measure_ref, row.measure_rule) if row.measure_ref else None
-    return sha256(_json([row.ticker, row.sec_cik, row.start, row.end, row.basis, cents, test, row.review_when,
-                         row.review_by, row.lesson_ref, row.lesson_change])).hexdigest()
+    fields = [row.ticker, row.sec_cik, row.start, row.end, row.basis, cents, test, row.review_when,
+              row.review_by, row.lesson_ref, row.lesson_change]
+    if row.filing_review_ref:
+        fields.extend((row.filing_review_ref, row.filing_change, row.before_review_usd))
+    return sha256(_json(fields)).hexdigest()
 
 
 def _save(root, identities, revision, key, start, end, basis, usd, *, reason="", alternative="", thesis_ref="",
           low_usd="", high_usd="", lesson_ref="", lesson_change="", before_lesson_usd="", snapshot=None, inventory=None,
           review_when="", review_usd="", review_by="", guidance_receipt=None, measure_ref="", measure_rule="",
-          history=(), lesson_context=None, kpi_context=None):
+          history=(), lesson_context=None, kpi_context=None, filing_context=None,
+          filing_review_ref="", filing_change="", before_review_usd=""):
     if not positions_enabled("local") or key not in identities:
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
@@ -378,6 +402,14 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
         if (sheet.unmatched or tuple(p.identity for p in sheet.positions) != identities or actual != revision):
             raise ValueError(_BAD)
         now = _now()
+        if filing_review_ref and (not filing_context or filing_context.reference != filing_review_ref):
+            raise _FilingReviewChanged(_BAD)
+        if filing_context:
+            issuer = next(i for i in tracked if (i.ticker, i.sec_cik) == key)
+            try:
+                filing_context.verify(root, fd, now, sheet, issuer, start)
+            except (ValueError, OSError, RecursionError) as exc:
+                raise _FilingReviewChanged(_BAD) from exc
         if kpi_context:
             from src.holdings_test_review_store import kpi_evidence_current
             reading, monitor, profile_version, thesis_version = kpi_context
@@ -387,7 +419,8 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
                 raise _KpiChanged(_BAD)
         row = Expectation(*key, start, end, basis, usd, now.isoformat(), reason, alternative, thesis_ref,
                           low_usd, high_usd, lesson_ref, lesson_change, before_lesson_usd,
-                          review_when, review_usd, review_by, measure_ref, measure_rule)
+                          review_when, review_usd, review_by, measure_ref, measure_rule,
+                          filing_review_ref, filing_change, before_review_usd)
         if lesson_ref or lesson_context or guidance_receipt is not None:
             inventory = _current_inventory(key, inventory, now)
         if guidance_receipt is not None or measure_ref:
@@ -2001,6 +2034,12 @@ def _history(st, active, holdings, snapshots, inventories, cutoff, version, focu
     _repeat_history(st, periods, selection, current, resolve)
     baselines = _baseline_history(st, closed, details, holdings, snapshots, inventories, cutoff)
     _revision_history(st, revisions, baselines, current, resolve)
+    if confirmed:
+        from src.holdings_filing_feedback import FilingOutcome, render_filing_feedback
+        outcomes = (FilingOutcome(row, q.figures[row.basis], q.period, q.accepted_at)
+                    if q and current(q.identity) and q.matches(row) else FilingOutcome(row)
+                    for row, _, _, q in details if row.filing_review_ref)
+        render_filing_feedback(st, outcomes, project_root, cutoff)
     _range_history(st, ranges)
     _condition_history(st, periods, selection, current)
     st.caption("Difference is reported minus expected USD. Percentages require a positive expectation.")
@@ -2040,7 +2079,8 @@ def _history(st, active, holdings, snapshots, inventories, cutoff, version, focu
 
 
 def render_expectations(st, issuers, snapshots, *, today, inventories, profile_key, project_root, focus=None,
-                        incomplete=(), checks=None, confirmed=False, profile=None, coverage=None, summaries=None):
+                        incomplete=(), checks=None, confirmed=False, profile=None, coverage=None, summaries=None,
+                        watchlist=()):
     if not issuers or not positions_enabled(profile_key):
         return
     holdings = {(i.ticker, i.sec_cik): i for i in issuers}
@@ -2110,6 +2150,7 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                                     key=draft + "-start")
             end = right.date_input("Quarter ends", value=None, min_value=first, key=draft + "-end")
         lesson = lesson_context = feedback = kpi_review = kpi_context = None
+        filing_review = None
         history = ()
         inventory = None if key in incomplete else _current_inventory(
             key, inventories.get(key), cutoff, coverage=coverage, checks=checks)
@@ -2126,9 +2167,11 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             feedback, history = _draft_feedback(st, holdings[key], active, snapshots.get(key), inventory,
                                                 cutoff, start, end, basis, quarters, check, project_root, lesson)
             if confirmed and profile and coverage and check:
-                from src.holdings_hypothesis_ui import render_draft_review
+                from src.holdings_hypothesis_ui import render_draft_review, render_filing_lesson
                 from src.holdings_kpi_review import render_draft_kpi
                 if summaries:
+                    filing_review = render_filing_lesson(st, project_root, profile, key, summaries, watchlist,
+                                                         cutoff, start, end, _BASES[basis])
                     kpi_review = render_draft_review(st, project_root, profile, holdings[key], summaries, snapshots,
                                                      inventories, checks, coverage, cutoff, start, end, _BASES[basis])
                 if kpi_review is None:
@@ -2153,6 +2196,10 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
         review_key = (kpi_review[0], kpi_context) if kpi_review else None
         review_changed = old_scope == scope and old_review and old_review != review_key
         st.session_state["hp-draft-kpi-review"] = scope, review_key
+        prior_scope, old_filing = st.session_state.get("hp-draft-filing-review", (None, None))
+        filing_key = filing_review[0] if filing_review else None
+        filing_changed = prior_scope == scope and old_filing and old_filing != filing_key
+        st.session_state["hp-draft-filing-review"] = scope, filing_key
         from src.holdings_measure_guidance import draft_targets, select_test
         targets = draft_targets(st, project_root, key, start, end, cutoff) if confirmed and start and end else {}
         prior_targets = st.session_state.get("hp-estimate-targets")
@@ -2186,6 +2233,23 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             alternative = st.text_input("What else could explain the result? (optional)", max_chars=320).strip()
             measure_ref, measure_rule = select_test(st, targets, form)
             measure = dict(measure_ref=measure_ref, measure_rule=measure_rule)
+            filing = {}
+            use_filing = False
+            effect = before_review = ""
+            if filing_review:
+                key_prefix = f"{form}-filing-{filing_review[0]}"
+                with st.expander("Record how the filing review influenced this forecast"):
+                    use_filing = st.checkbox("Link this filing review to my forecast", key=key_prefix)
+                    st.caption("Optional. Describe what changed or stayed the same. Only enter an earlier estimate "
+                               "if you made one. Both amounts are recorded now. Linked forecasts require version 7 "
+                               "support to reopen.")
+                    effect = st.text_input("How did the filing review affect this forecast?",
+                                           max_chars=320, key=key_prefix + "-change").strip()
+                    before_review = st.text_input("My estimate before the filing review in full USD (optional)",
+                                                  max_chars=20, key=key_prefix + "-before").strip()
+                if use_filing:
+                    filing = dict(filing_review_ref=filing_review[1].reference, filing_change=effect,
+                                  before_review_usd=before_review)
             change = initial = ""
             if lesson:
                 with st.expander("Record how I used the earlier lesson"):
@@ -2223,6 +2287,8 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             if save or inspect:
                 if changed:
                     st.warning("Review the updated evidence and submit again. Nothing was saved.")
+                elif filing_changed and save:
+                    st.warning("The filing review changed. Check your draft again. Nothing was saved.")
                 elif review_changed and save:
                     st.warning("The KPI review changed. Recheck your reasoning before submitting again. "
                                "Your draft is still here. Nothing was saved.")
@@ -2247,6 +2313,12 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                                "To skip the test, choose Off and clear both fields.")
                 elif not _valid_range(low, amount, high):
                     st.warning("Enter a low and a higher amount that include your estimate, or leave both blank.")
+                elif (effect or before_review) and not use_filing:
+                    st.warning("Link this filing review to your forecast or clear the two review fields.")
+                elif use_filing and (not effect or not effect.isprintable()):
+                    st.warning("Describe how the filing review affected your forecast in one line.")
+                elif before_review and not _USD.fullmatch(before_review):
+                    st.warning("Enter your estimate before review in full USD with up to two decimal places.")
                 elif initial and not change:
                     st.warning("Describe how the earlier lesson changed your reasoning or clear the earlier estimate.")
                 elif initial and not _USD.fullmatch(initial):
@@ -2263,7 +2335,11 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                     preview = Expectation(*key, str(start), str(end), basis, amount, cutoff.isoformat(),
                                           reason=reason, alternative=alternative,
                                           lesson_ref=lesson if change else "", lesson_change=change, before_lesson_usd=initial,
-                                          low_usd=low, high_usd=high, **measure, **test)
+                                          low_usd=low, high_usd=high, **measure, **test, **filing)
+                    if use_filing:
+                        st.text("Proposed use of the filing review · " + effect, width="stretch")
+                        if before_review:
+                            st.caption(ForecastRevision(Decimal(before_review), Decimal(amount)).test(low, high))
                     if change:
                         st.text("Proposed use of the lesson · " + change, width="stretch")
                     if initial:
@@ -2278,10 +2354,14 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                               before_lesson_usd=initial, snapshot=None if key in incomplete else snapshots.get(key),
                               inventory=inventory,
                               guidance_receipt=receipt, history=history, lesson_context=lesson_context,
-                              kpi_context=kpi_context, **measure, **test)
+                              kpi_context=kpi_context, filing_context=filing_review[1] if filing_review else None,
+                              **measure, **test, **filing)
                         st.session_state["hp-expectation-saved"] = ids
                         st.session_state.pop(preview_key, None)
                         st.rerun()
+                    except _FilingReviewChanged:
+                        st.warning("The filing review changed. Check the sources again. "
+                                   "Your draft is still here. Nothing was saved.")
                     except _KpiChanged:
                         st.warning("The KPI review changed. Check the filing and rule again. "
                                    "Your draft is still here. Nothing was saved.")

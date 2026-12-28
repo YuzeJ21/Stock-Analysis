@@ -1676,6 +1676,44 @@ def test_challenge_handles_prior_losses_equalities_and_no_sales():
     assert not _margin_test(loss, MatchedEstimate(replace(ENTRY, basis="Revenues"), Decimal(0)), Decimal(-2))
 
 
+def test_filing_review_feedback_follows_only_the_selected_verified_result(tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_intelligence
+    from test_holdings_expectations import _linked_filing_forecast
+    from test_holdings_risk_mix import _weight_rows
+    from test_online_research_tools import reseal_inventory
+
+    entry, old, revised, index, _ = _linked_filing_forecast(monkeypatch)
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *args: (entry,))
+    tracked, checks = portfolio
+    previous = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, previous.positions, as_of=previous.as_of, project_root=tmp_path)
+    app = _open(tmp_path)
+
+    def feedback():
+        _render(app)
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "Forecasts after filing reviews")
+
+    def toggle():
+        return [c for c in app.checkbox if (c.key or "").startswith("hp-post-filing-feedback-")]
+
+    assert not feedback() and not toggle()
+    raw = review[1][KEY]
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(raw).replace(raw["observed_at"],
+                                                                         checks[KEY]["filing_success_at"])))
+    assert not feedback() and len(toggle()) == 1
+    assert not any(old.interpretation in t.value for t in app.text)
+    toggle()[0].check()
+    assert feedback() == [["FICT", "2025-09-30", "Net income", "$8.00", "$10.00", "$13.00", "$5.00", "$3.00",
+                           "$2.00 closer"]]
+    assert any(old.interpretation in t.value and old.next_test in t.value for t in app.text)
+    assert not any(revised.interpretation in t.value for t in app.text)
+    del index[entry.filing_review_ref]
+    assert not feedback() and any("original review unavailable" in c.value for c in app.caption)
+    assert not any(old.interpretation in t.value for t in app.text)
+    app.radio(key="hp-post-period").set_value("Fiscal years")
+    assert not feedback() and not toggle()
+
+
 def test_estimates_match_only_the_direct_quarter_and_a_failed_check_holds_results(tmp_path, portfolio, review,
                                                                                  monkeypatch):
     from src import holdings_intelligence
