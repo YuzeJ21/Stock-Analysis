@@ -165,8 +165,13 @@ def render(st, profile, root, history, context, *, summaries=None):
         st.caption("Check the private forecast record before comparing locked estimates.")
         return
     scores, summary = {}, []
-    selection = st.radio("Sales model year", ("Current", "Latest completed 10-K", "Open forecasts"),
+    selection = st.radio("Sales forecast comparison", ("Current", "Latest completed 10-K", "Open forecasts",
+                                                      "Reporting window"),
                          horizontal=True, key="hp-benchmark-year")
+    if selection == "Reporting window":
+        from src.holdings_reporting_window import render as review_window
+        review_window(st, profile, root, context, history, entries, summaries)
+        return
     if selection == "Open forecasts":
         from src.holdings_open_benchmark import render as open_forecasts
         open_forecasts(st, profile, root, context, history, entries, summaries)
