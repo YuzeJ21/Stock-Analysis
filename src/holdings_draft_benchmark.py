@@ -38,6 +38,20 @@ class Comparison:
     filing: dict
     previous: ReportedQuarter
     learning: Learning | None = None
+    first_share: Fraction | None = None
+
+
+def _first_share(model):
+    """A failed valuation sensitivity must not erase a qualified sales comparison."""
+    from src.holdings_dcf_rates import stress
+    try:
+        stress(model, 0, 0)
+        first = Fraction(str(model.model["discounted_fcfs"][0]))
+        total = Fraction(str(model.model["enterprise_value"]))
+        if 0 < first < total:
+            return first / total
+    except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError):
+        return None
 
 
 def closer(point, mix):
@@ -126,7 +140,7 @@ def compare(profile, rows, draft, context, state, saves, *, at_lock=False):
                 pass
     if prior or at_lock:
         return Comparison(prior, model.saved, model.snapshot_sha256, target, mix, tuple(reports),
-                          model.filing, previous, learning)
+                          model.filing, previous, learning, _first_share(model) if at_lock else None)
 
 
 def preview(st, profile, rows, draft, context):

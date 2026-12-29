@@ -162,6 +162,8 @@ def render(st, profile, root, context, history, entries, summaries, *, focus=Non
         _exposure(st, sets, calls, values)
         from src.holdings_guidance_edge import render as guidance_edge
         guidance_edge(st, root, {k: (c.entry, c.case.mix, None) for k, c in calls.items()}, sets, values, token)
+        from src.holdings_sales_exposure import render as exposure
+        exposure(st, sets, values, token, calls=calls)
         if groups:
             from src.holdings_open_growth import render as check_growth
             check_growth(st, groups, calls, history, context, token)
