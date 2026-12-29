@@ -165,7 +165,8 @@ def render(st, prior, current, records, companies, checks, profile, now, prefix)
         return
     pair = prior[-1].pair
     histories = [series(k, r, now) for k, r in zip(pair, records, strict=True)]
-    intervals = replay(prior, current, matched(*histories), now)
+    verified = matched(*histories)
+    intervals = replay(prior, current, verified, now)
     closed = [i for i in intervals if i.following and i.test.earlier.focus == pair[1][0]]
     switched = [i for i in closed if i.action == "Switched"]
     tested = [i for i in switched if not i.test.issue and i.test.main != "Missing measure"]
@@ -188,7 +189,7 @@ def render(st, prior, current, records, companies, checks, profile, now, prefix)
                "This history also rechecks the saved values and sources against up to three consecutive periods. "
                "A saved comparison can remain readable when its earlier filings can no longer be verified. "
                "Conditions are reasons to revisit a question. They are independent of the company chosen.")
-    token = _scope(prefix, intervals)
+    token = _scope(prefix, intervals, verified)
     index = st.selectbox("Inspect a research decision", range(len(rows)), index=max(0, len(rows)-2),
                          format_func=lambda n: f"{intervals[n].test.earlier.saved_at} · {rows[n][1]}", key=token)
     item = intervals[index]
@@ -202,6 +203,11 @@ def render(st, prior, current, records, companies, checks, profile, now, prefix)
         st.caption(item.test.issue)
     else:
         from src.holdings_research_priority_ui import _table
-        _table(st, [("Original", (old.candidate, old.holding)), ("Next" if later else "Now", item.test.current)],
-               _scope(token, index), title="Reports behind the selected research decision")
+        from src.holdings_priority_path import render_path
+        snapshots = [("Original", (old.candidate, old.holding))]
+        middle = render_path(st, item, verified, _scope(token, index, "path"))
+        if middle:
+            snapshots.append(("Between", middle))
+        snapshots.append(("Next" if later else "Now", item.test.current))
+        _table(st, snapshots, _scope(token, index), title="Reports behind the selected research decision")
     _show_moves(st, item, companies, checks, profile, now, _scope(token, index))

@@ -67,7 +67,8 @@ def _observation(pair, metrics):
                      f"{pair[1].values[i]}{unit} for the holding.")
     if lines:
         day = max(_utc_timestamp(p.accepted) for p in pair).date()
-        return day, f"Quarter from {pair[0].start} to {pair[0].end}. " + " ".join(lines), ""
+        period = "Quarter" if pair[0].form == "10-Q" else "Fiscal year"
+        return day, f"{period} from {pair[0].start} to {pair[0].end}. " + " ".join(lines), ""
 
 
 def render(st, priority, records, companies, checks, profile, now, prefix):
