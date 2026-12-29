@@ -87,7 +87,7 @@ def score(entry, model, q, pair, current, now):
     return sales_mix(entry, model.saved, model.filing, pair.prior, q, base, target, revision=revision)
 
 
-def _company(key, entries, saves, context, state, revision):
+def _company(key, entries, saves, context, state, revision, *, operating=None):
     checked = _checked_inventory(context["issuers"][key], context["inventories"].get(key),
                                  context["checks"].get(key, {}), context["coverage"].get(key), context["now"])
     anchor = checked and checked["latest"].get("annual")
@@ -121,6 +121,9 @@ def _company(key, entries, saves, context, state, revision):
             if q.period.end == entry.end:
                 row = score(entry, model, q, pair, current, context["now"])
                 if row:
+                    if operating is not None:
+                        from src.holdings_filing_impact import basis
+                        operating[entry.end] = basis(row, model, case.year)
                     yield row
 
 

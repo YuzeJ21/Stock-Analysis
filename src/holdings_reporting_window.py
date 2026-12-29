@@ -11,6 +11,7 @@ from src.holdings_draft_benchmark import Comparison, closer, compare
 from src.holdings_drivers import reviewed_business_groups
 from src.holdings_estimate_benchmark import Score, _company, _detail, _pp
 from src.holdings_expectations import Expectation
+from src.holdings_filing_impact import Basis
 from src.holdings_forecast_offsets import _money
 from src.holdings_linked_sales import memberships
 from src.holdings_scenarios import scenario_weight
@@ -34,6 +35,7 @@ class Reading:
     stamp: datetime
     result: Score | None = None
     pending: Comparison | None = None
+    operating: Basis | None = None
 
     @property
     def status(self):
@@ -61,9 +63,11 @@ def readings(profile, entries, period, context, history, state):
             if case:
                 results[key] = Reading(entry, _utc_timestamp(checked["observed_at"]), pending=case)
         else:
-            scores = tuple(_company(key, [entry], history[key], context, state, profile.revision))
+            paths = {}
+            scores = tuple(_company(key, [entry], history[key], context, state, profile.revision, operating=paths))
             if len(scores) == 1:
-                results[key] = Reading(entry, scores[0].report.accepted_at, result=scores[0])
+                results[key] = Reading(entry, scores[0].report.accepted_at, result=scores[0],
+                                       operating=paths.get(entry.end))
     return results
 
 
@@ -169,7 +173,12 @@ def show(st, profile, root, context, locks, summaries, period, results):
                                       inputs=(token, values, day), explanation="Count only estimates locked after "
                                       "the reviewed business link. The holding table covers the full portfolio.")
     if groups is not None:
-        _summary(st, memberships(groups) if groups else {"Portfolio": portfolio}, results, values)
+        sets = memberships(groups) if groups else {"Portfolio": portfolio}
+        _summary(st, sets, results, values)
+        if any(r.result for r in results.values()) and st.checkbox(
+                "Compare reported sales with valuation and price changes", key=token+"-impact"):
+            from src.holdings_filing_impact import render as impact
+            impact(st, profile, root, context, results, sets, values, _scope(token, sets, values, day))
     choices = {k[0]: item for k, item in results.items()}
     name = st.selectbox("Trace a reported or pending forecast", tuple(choices), key=token+"-choice")
     item = choices[name]
