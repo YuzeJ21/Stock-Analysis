@@ -184,3 +184,5 @@ def render(st, profile, root, context, results, sets, values, token, history):
             f"Model enterprise value {_money(model.enterprise)} · First discounted cash flow {_money(model.first_cash)}\n"
             f"Change in enterprise value · Year one only {_money(model.temporary, True)} · "
             f"Lasting {_money(model.lasting, True)}", width="stretch")
+    from src.holdings_revision_preview import render as preview
+    preview(st, profile, context, key, item, history, token)
