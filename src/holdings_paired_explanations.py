@@ -90,6 +90,9 @@ def render(st, root, profile, plan, plans, readings, context, revision, prefix, 
         st.warning("The paired filing evidence changed. Check the current comparisons before trying another case.")
         return
     verdict = _fit(plan, results)
+    if cue or verdict:
+        from src.holdings_margin_readthrough import render as compare_margins
+        compare_margins(st, root, plan, results, context, prefix)
     if not verdict:
         st.caption("Paired conclusion open. Both companies need a verified reading on their original definition.")
         if cue:
