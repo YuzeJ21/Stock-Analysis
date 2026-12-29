@@ -216,7 +216,7 @@ def _detail(st, ticker, item):
 
 
 def render(st, issuers, history, inventories, checks, coverage, now, revision, *, project_root=None,
-           profile=None, incomplete=None):
+           profile=None, incomplete=None, summaries=None):
     if not any(len(v) >= 2 for v in history.values()) or not st.checkbox(
             "Did reported sales meet my saved DCF assumptions?", key="hp-dcf-outcomes"):
         return
@@ -245,7 +245,7 @@ def render(st, issuers, history, inventories, checks, coverage, now, revision, *
         from src.holdings_repeat_scenario import render as replay_errors
         context = dict(issuers={(i.ticker, i.sec_cik): i for i in issuers}, checks=checks, inventories=inventories,
                        coverage=coverage, incomplete=incomplete or set(), now=now)
-        replay_errors(st, profile, history, outcomes, context)
+        replay_errors(st, profile, history, outcomes, context, root=project_root, summaries=summaries)
     if revisions is not None:
         from src.holdings_annual_learning import summary
         summary(st, revisions, outcomes)

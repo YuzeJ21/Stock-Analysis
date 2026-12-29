@@ -110,9 +110,10 @@ def _weights(st, results, profile, context):
                               scenario_weight(stock_exposure(values, possible)[1])))
             st.html(view._wrap(view._table("Exposure if the miss lasts", ("Sales change", "Flagged", "Known weight",
                                            "Including all unmeasured"), lines)))
+            return values, day, limit
 
 
-def render(st, profile, history, outcomes, context):
+def render(st, profile, history, outcomes, context, *, root=None, summaries=None):
     if set(context["issuers"]) != {p.identity for p in profile.positions}:
         st.caption("Confirm this set of holdings before replaying prior errors.")
         return
@@ -145,7 +146,11 @@ def render(st, profile, history, outcomes, context):
                "Targets are rounded to cents. One year changes only the first discounted cash flow. Lasting keeps "
                "the sales level shift through all forecast years and terminal value. Both hold margins and discount "
                "assumptions fixed. One observation is a stress test, not evidence of a recurring bias.")
-    _weights(st, results, profile, context)
+    exposure = _weights(st, results, profile, context)
+    if exposure and root and summaries and st.checkbox(
+            "Which shared assumptions amplify the risk to common equity?", key="hp-repeat-common"):
+        from src.holdings_repeat_links import render as links
+        links(st, profile, root, summaries, context["now"], cases, results, outcomes, *exposure)
     name = st.selectbox("Trace the repeated sales error", list(results), key="hp-repeat-trace")
     if name not in results:
         return

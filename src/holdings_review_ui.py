@@ -861,7 +861,8 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                          bands=settings[1] if settings else None, checks=checks)
                 from src.holdings_dcf_outcomes import render as render_dcf_outcomes
                 render_dcf_outcomes(st, issuers, history, inventories, checks, coverage, now, profile.revision,
-                                    project_root=project_root, profile=profile, incomplete=incomplete)
+                                    project_root=project_root, profile=profile, incomplete=incomplete,
+                                    summaries={key: row for key, row in summaries.items() if key not in incomplete})
                 if profile.confirmed and not profile.unmatched and history and st.checkbox(
                         "Stress discount rates across saved DCF models", key="hp-dcf-rates"):
                     from src.holdings_dcf_rates import render_rates
