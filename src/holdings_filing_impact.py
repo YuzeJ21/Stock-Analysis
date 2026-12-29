@@ -162,7 +162,10 @@ def render(st, profile, root, context, results, sets, values, token, history, *,
     cases = profit.overview(st, filed, sets, values)
     if groups:
         from src.holdings_shared_profit import render as shared_profit
-        shared_profit(st, groups, filed, cases, token)
+        paired = shared_profit(st, groups, filed, cases, token)
+        if paired:
+            from src.holdings_margin_investigation import render as investigate
+            investigate(st, profile, root, context, history, *paired)
     from src.holdings_filing_equity import render as equity
     equity(st, root, context, filed, moves, token)
     from src.holdings_filing_revisions import render as revisions

@@ -156,11 +156,13 @@ def render(st, groups, filed, cases, token):
         for tag, (day, text, source) in observations.items():
             st.text(f"{tag} · Accepted {day} UTC · {text}", width="stretch")
             st.link_button(labels[tag]+" · Original filing", source, key=scope+"-source-"+tag)
-    follow(st, filed[left].result, filed[right].result, scope)
+    scores = filed[left].result, filed[right].result
+    follow(st, *scores, scope)
     if not st.checkbox(ASK, key=scope+"-ask"):
-        return
+        return group, scores, scope
     st.caption(f"First company · {left[0]}. Second company · {right[0]}. Only the editable explanations and "
                "the four dated statements above go to the on-device model when asked. It can choose a question "
                "or abstain. The comparisons and calculations stay fixed.")
     ask_about_results(st, scope, observations, labels, "My explanation for both profit outcomes",
                       BUTTON, "hp-shared-profit-question", drafts=(group.event, ""))
+    return group, scores, scope
