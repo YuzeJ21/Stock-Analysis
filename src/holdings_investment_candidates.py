@@ -85,10 +85,13 @@ def compare(st, profile, results, watchlist, context, values, day, limit, token)
             st.text(f"{choice} · {item.observation}", width="stretch")
             st.link_button(f"{choice} · Investment filing · {item.period.end}", item.period.source_url,
                            key=_scope(token, key, item.period))
+    held = {k: _current(pair, context["inventories"].get(k)) for k, pair in results.items()}
+    if all(candidate):
+        from src.holdings_candidate_conversion import render as conversion
+        conversion(st, key, watchlist[key][0], checked, candidate, held, context, values, day, token)
     if issue := difference(candidate, candidate):
         st.caption(f"{choice} · {issue}. Need two checked, comparable periods with positive operating cash.")
         return
-    held = {k: _current(pair, context["inventories"].get(k)) for k, pair in results.items()}
     references, rows = {}, []
     for k, pair in held.items():
         if issue := difference(pair, candidate):
