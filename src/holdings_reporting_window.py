@@ -134,7 +134,7 @@ def render(st, profile, root, context, history, entries, summaries):
     show(st, profile, root, context, locks, summaries, period, results, history)
 
 
-def show(st, profile, root, context, locks, summaries, period, results, history):
+def show(st, profile, root, context, locks, summaries, period, results, history, *, focus=None):
     keys = tuple(p.identity for p in profile.positions)
     now = context["now"]
     portfolio = dict.fromkeys(keys)
@@ -180,7 +180,9 @@ def show(st, profile, root, context, locks, summaries, period, results, history)
             from src.holdings_filing_impact import render as impact
             impact(st, profile, root, context, results, sets, values, _scope(token, sets, values, day), history)
     choices = {k[0]: item for k, item in results.items()}
-    name = st.selectbox("Trace a reported or pending forecast", tuple(choices), key=token+"-choice")
+    index = tuple(choices).index(focus) if focus in choices else 0
+    name = st.selectbox("Trace a reported or pending forecast", tuple(choices), index=index,
+                        key=_scope(token, focus, "choice"))
     item = choices[name]
     if item.result:
         _detail(st, item.result, _scope(token, name))

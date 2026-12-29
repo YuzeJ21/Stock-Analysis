@@ -73,8 +73,10 @@ def _exposure(st, sets, calls, values):
                "Equal estimates are outside both directions.")
 
 
-def _trace(st, calls, token):
-    name = st.selectbox("Inspect an open estimate", sorted(k[0] for k in calls), key=token+"-trace")
+def _trace(st, calls, token, focus):
+    choices = sorted(k[0] for k in calls)
+    index = choices.index(focus.name) if focus else 0
+    name = st.selectbox("Inspect an open estimate", choices, index=index, key=token+"-trace")
     call = next(v for k, v in calls.items() if k[0] == name)
     entry, case = call.entry, call.case
     st.text(f"{name} · Model saved {case.saved} · Forecast locked {entry.saved_at}\n"
@@ -105,17 +107,20 @@ def _trace(st, calls, token):
             st.link_button("Quarter · "+q.period.end, q.period.source_url, key=token+q.period.end)
 
 
-def render(st, profile, root, context, history, entries, summaries):
+def render(st, profile, root, context, history, entries, summaries, *, focus=None):
     now = context["now"]
     keys = tuple(p.identity for p in profile.positions)
     pending = [e for e in entries if (e.ticker, e.sec_cik) in keys and e.basis in guidance._REVENUE
                and _utc_timestamp(e.saved_at) <= now and e.end > now.date().isoformat()]
     windows = sorted({(e.start, e.end) for e in pending})
+    if focus and (not profile.confirmed or profile.unmatched or focus.period not in windows):
+        st.warning("This open forecast changed. Check the current portfolio in Overview.")
+        return
     if not windows:
         st.caption("No locked sales estimates for an open quarter. Start one in Financials.")
         return
-    period = st.selectbox("Open fiscal window", windows, format_func=lambda dates: " to ".join(dates),
-                          key="hp-open-sales-window")
+    period = focus.period if focus else st.selectbox(
+        "Open fiscal window", windows, format_func=lambda dates: " to ".join(dates), key="hp-open-sales-window")
     rows, calls = [], {}
     for key in keys:
         matches = [e for e in pending if (e.ticker, e.sec_cik) == key and (e.start, e.end) == period]
@@ -129,6 +134,12 @@ def render(st, profile, root, context, history, entries, summaries):
         point = Fraction(call.entry.usd)
         rows.append((key[0], call.direction, _money(point), _money(case.mix), closer(point, case.mix),
                      call.trigger, call.repeated()))
+    if focus:
+        if not any(key[0] == focus.name and _scope(profile.revision, key, c.entry, c.case) == focus.receipt
+                   for key, c in calls.items()):
+            st.warning("This open forecast changed. Check the current portfolio in Overview.")
+            return
+        st.subheader(f"{focus.name} · Open forecast ending {period[1]}")
     fields = ("Holding", "Vs model", "My estimate", "Model mix", "Sales to beat model", "Rule at mix", "Same side YoY")
     st.html(view._wrap(view._table(DETAIL, fields, rows)))
     st.caption("Only the next direct quarter qualifies. Check for a verified DCF saved before lock and "
@@ -136,7 +147,7 @@ def render(st, profile, root, context, history, entries, summaries):
                "The test uses unrounded amounts and excludes ties. A quiet rule or missing rule gives no trigger.")
     if not calls:
         return
-    token = _scope("open-sales", profile.revision, calls)
+    token = _scope("open-sales", profile.revision, calls, focus)
     values, day = _prices(profile, context["checks"], now)
     if values:
         st.caption(f"Weights use all confirmed stocks at the {day} close. They measure current exposure, "
@@ -152,4 +163,4 @@ def render(st, profile, root, context, history, entries, summaries):
         if groups:
             from src.holdings_open_growth import render as check_growth
             check_growth(st, groups, calls, history, context, token)
-    _trace(st, calls, token)
+    _trace(st, calls, token, focus)

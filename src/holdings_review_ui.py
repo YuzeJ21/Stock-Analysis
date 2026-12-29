@@ -777,6 +777,9 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                     render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable,
                                      coverage=coverage, profile=profile, window=windows.get("1"), now=now,
                                      history=history)
+                    if not result["historical"] and not result.get("history_unverified"):
+                        from src.holdings_reporting_board import render as reporting_board
+                        reporting_board(st, profile, estimates, versions, evidence)
             st.caption("The private download includes positions, benchmark attribution, verified drawdown and recovery "
                        "when available, a −20% stress test and "
                        "available transcribed disclosures. Journal entries and unsaved scenarios stay out.")
