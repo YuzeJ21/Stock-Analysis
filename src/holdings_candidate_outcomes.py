@@ -137,7 +137,7 @@ def render(st, root, profile, watchlist, selected, checks, now, scope, summaries
              if eligible((a, p.identity), profile, watchlist)]
     if not pairs:
         return
-    candidates, outcomes = {}, {}
+    candidates, outcomes, records = {}, {}, dict(selected)
     for a in dict.fromkeys(a for a, _ in pairs):
         result = annual(watchlist[a][0], selected[a], checks.get(a, {}), now, st.session_state, profile.revision)
         if result:
@@ -146,7 +146,7 @@ def render(st, root, profile, watchlist, selected, checks, now, scope, summaries
             st.caption(f"{a[0]} · Need comparable USD sales in the latest checked 10-K and preceding year.")
     for b in dict.fromkeys(b for _, b in pairs):
         issuer, _, load = watchlist[b]
-        record = load()
+        record = records[b] = load()
         item, issue = review(issuer, record.saves, record.inventory, checks.get(b, {}), record.coverage, now,
                              state=st.session_state, revision=profile.revision)
         if item:
@@ -176,6 +176,9 @@ def render(st, root, profile, watchlist, selected, checks, now, scope, summaries
     token = _scope(scope, results, [(k, v.windows, v.accepted) for k, v in candidates.items()],
                    [(k, v.saved, v.current) for k, v in outcomes.items()])
     _links(st, root, profile, summaries, now, checks, results, token)
+    if st.checkbox("Did the growth advantage hold up after the annual results?", key=token+"-follow"):
+        from src.holdings_candidate_followthrough import render as follow
+        follow(st, records, valid, results, candidates, outcomes, now, token)
     a, b = st.selectbox("Check the annual growth comparison", valid, format_func=lambda p: f"{p[0][0]} vs {p[1][0]}",
                         key=token+"-trace")
     business, item = candidates[a], outcomes[b]
