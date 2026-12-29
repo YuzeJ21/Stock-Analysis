@@ -186,7 +186,7 @@ def show(st, profile, root, context, locks, summaries, period, results, history,
                 "Compare reported sales with valuation and price changes", value=direct, key=_scope(token, focus, "impact")):
             from src.holdings_filing_impact import render as impact
             impact(st, profile, root, context, results, sets, values, _scope(token, sets, values, day, focus), history,
-                   focus=focus)
+                   focus=focus, groups=groups)
     choices = {k[0]: item for k, item in results.items()}
     index = tuple(choices).index(focus) if focus in choices else 0
     name = st.selectbox("Trace a reported or pending forecast", tuple(choices), index=index,

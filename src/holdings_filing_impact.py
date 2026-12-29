@@ -135,7 +135,7 @@ def _exposure(st, sets, results, moves, values):
                "portfolio return. Pending reports, ineligible links and missing evidence stay unmeasured.")
 
 
-def render(st, profile, root, context, results, sets, values, token, history, *, focus=None):
+def render(st, profile, root, context, results, sets, values, token, history, *, focus=None, groups=()):
     positions = {p.identity: p for p in profile.positions}
     filed = {k: item for k, item in results.items() if item.result and k in positions}
     if not filed:
@@ -160,6 +160,9 @@ def render(st, profile, root, context, results, sets, values, token, history, *,
     _exposure(st, sets, results, moves, values)
     from src import holdings_profit_test as profit
     cases = profit.overview(st, filed, sets, values)
+    if groups:
+        from src.holdings_shared_profit import render as shared_profit
+        shared_profit(st, groups, filed, cases, token)
     from src.holdings_filing_equity import render as equity
     equity(st, root, context, filed, moves, token)
     from src.holdings_filing_revisions import render as revisions
