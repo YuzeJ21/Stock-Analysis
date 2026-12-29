@@ -35,6 +35,8 @@ def test_daily_and_guided_session_do_not_reopen_stale_pending_evidence(tmp_path,
     profile = save_positions("local", tracked, before.positions, project_root=tmp_path, as_of=before.as_of, confirmed=True)
     monkeypatch.setattr(season, "NOW", _NOW)
     _, context, versions, entries, capture = _during_season(monkeypatch)
+    third = profile.positions[2]
+    entries.append(replace(entries[-1], ticker=third.ticker, sec_cik=third.sec_cik))
     for key, fields in context["checks"].items():
         checks[key].update(fields, last_split=None, price_status="stale")
 
@@ -51,6 +53,8 @@ def test_daily_and_guided_session_do_not_reopen_stale_pending_evidence(tmp_path,
     assert "Check pending 10-Q" in _daily(app) and "Test demand." not in _daily(app)
     _widget(app.button, label).click().run()
     assert _table(app, window.TITLE)[0][-1] == "My estimate or tie"
+    assert _table(app, window.DETAIL)[2][1] == "Check model and filings"
+    assert _table(app, window.DETAIL)[3][1] == "No matching lock"
     app.radio(key="hp-section").set_value("Overview").run()
     app.button(key="hp-reading-start").click().run()
     _select(app, label)

@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 
 import test_online_research_tools
 import test_reported_earnings
@@ -64,6 +65,21 @@ def test_pending_after_latest_acceptance_and_only_in_scope_of_earlier_links(monk
     assert window.classify(members, results)["Unscored"] == ["FICT"]
     context["checks"][b]["filing_comparison_incomplete"] = True
     assert b not in window.readings(profile, entries, PERIOD, context, history, {})
+
+
+def test_pending_exact_ties_cannot_change_the_lead_but_rounded_ties_can(monkeypatch):
+    profile, context, history, entries, _ = _during_season(monkeypatch)
+    entries[-1] = replace(entries[-1], usd="108.80")
+    results = window.readings(profile, entries, PERIOD, context, history, {})
+    a, b = (p.identity for p in profile.positions[:2])
+    members = {a: None, b: None}
+    groups = window.classify(members, results)
+    assert groups["Pending"] == ["MOCK"] and not groups["Tied"]
+    assert window.limits(groups) == "My estimate stays ahead"
+    assert window.limits(window.classify({b: None}, results)) == "Tied"
+    nearer = replace(results[b].pending, mix=Fraction("108.801"))
+    results[b] = replace(results[b], pending=nearer)
+    assert window.limits(window.classify(members, results)) == "My estimate or tie"
 
 
 def test_partial_portfolio_becomes_tied_when_second_report_arrives(tmp_path, monkeypatch):

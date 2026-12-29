@@ -1,11 +1,10 @@
 """Open a staggered portfolio reporting window while the outstanding filings can still be checked."""
 from dataclasses import dataclass
 
-from src import holdings_expectations as forecasts, holdings_guidance as guidance
-from src.company_sec_online_preview import _utc_timestamp
+from src import holdings_expectations as forecasts
 from src.holdings_business_history import _scope
 from src.holdings_daily_session import Question
-from src.holdings_reporting_window import Window, classify, readings, show
+from src.holdings_reporting_window import Window, classify, closed_locks, readings, show
 from src.holdings_staggered_results import waiting_inventory
 
 
@@ -54,20 +53,15 @@ def _cue(profile, period, results):
     return Cue(period, filed, pending, _scope(facts), _scope("daily-window", profile.revision, period, results))
 
 
-def _locks(profile, entries, versions, context):
-    keys = {p.identity for p in profile.positions}
-    return [e for e in entries if (e.ticker, e.sec_cik) in keys and e.basis in guidance._REVENUE
-            and versions.get((e.ticker, e.sec_cik)) and (e.ticker, e.sec_cik) not in context["incomplete"]
-            and _utc_timestamp(e.saved_at) <= context["now"] and e.end < context["now"].date().isoformat()]
-
-
 def discover(profile, entries, versions, context, state):
     if not profile.confirmed or profile.unmatched:
         return ()
-    locks = _locks(profile, entries, versions, context)
+    locks = closed_locks(profile, entries, context["now"])
     by_period, latest = {}, {}
     for lock in locks:
         key = lock.ticker, lock.sec_cik
+        if not versions.get(key) or key in context["incomplete"]:
+            continue
         by_period.setdefault((lock.start, lock.end), set()).add(key)
         inventory = context["inventories"].get(key) or {}
         report = (inventory.get("latest") or {}).get("quarterly")
@@ -91,7 +85,7 @@ def render(st, target, profile, root, versions, context, summaries):
               args=("hp-reporting-review", None))
     try:
         entries, _ = forecasts.expectations(root)
-        locks = _locks(profile, entries, versions, context)
+        locks = closed_locks(profile, entries, context["now"])
         results = readings(profile, locks, target.period, context, versions, st.session_state)
         valid = profile.confirmed and not profile.unmatched and _cue(profile, target.period, results) == target
     except (ValueError, OSError, RecursionError):
