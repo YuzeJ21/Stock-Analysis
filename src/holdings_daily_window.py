@@ -94,4 +94,4 @@ def render(st, target, profile, root, versions, context, summaries):
         st.warning("This reporting window changed. Reopen Daily Research or check the latest results in Valuation.")
         return
     st.subheader(target.title)
-    show(st, profile, root, context, locks, summaries, target.period, results)
+    show(st, profile, root, context, locks, summaries, target.period, results, versions)

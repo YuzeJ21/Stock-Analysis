@@ -1,5 +1,6 @@
 """Separate observed closes around a 10-Q from a change to one sales assumption in the frozen DCF."""
 from dataclasses import dataclass
+from datetime import datetime
 from fractions import Fraction
 
 from src import holdings_review as view
@@ -27,6 +28,11 @@ class Basis:
     first_cash: Fraction
     surprise: Fraction
     years: int
+    annual_start: str
+    annual_sales: Fraction
+    earlier_sales: Fraction
+    previous_acceptance: datetime | None
+    next_acceptance: datetime | None
 
     @property
     def temporary(self):
@@ -45,26 +51,39 @@ class Basis:
 def basis(score, model, year):
     """Reproduce the rounded first-year target and the exact, unrounded quarterly share at lock."""
     try:
+        if (model.saved != score.saved
+                or score.report not in year.reports or score.report.figures[score.entry.basis] != score.actual):
+            return
+        index = year.reports.index(score.report)
+        earlier = year.reports[:index]
+        before = sum((Fraction(q.figures[score.entry.basis]) for q in earlier), Fraction())
+        result = sales_case(score, model, before, earlier[-1].accepted_at if earlier else None,
+                            year.reports[index+1].accepted_at if index+1 < len(year.reports) else None)
+        if result and result.surprise == Fraction(score.actual) - score.original:
+            return result
+    except (KeyError, ValueError, ArithmeticError, TypeError, AttributeError, IndexError):
+        return
+
+
+def sales_case(score, model, before, previous, following):
+    """Replace one seasonal allocation while leaving earlier filed quarters intact."""
+    try:
         stress(model, 0, 0)
         base, target, rates = year_one(model)
         target = Fraction(target)
-        fact = model.annual.facts["revenue"]
-        if (min(base, target, score.previous) <= 0 or model.saved != score.saved or model.filing != score.filing
-                or score.report.period.facts["revenue"].definition != fact.definition
-                or score.original != target * Fraction(score.previous) / Fraction(base)
-                or score.report not in year.reports or score.report.figures[score.entry.basis] != score.actual):
+        if (min(base, target, score.previous) <= 0 or model.filing != score.filing
+                or score.report.period.facts["revenue"].definition != model.annual.facts["revenue"].definition):
             return
-        before = sum(Fraction(q.figures[score.entry.basis]) for q in year.reports
-                     if q.accepted_at < score.report.accepted_at)
-        surprise = Fraction(score.actual) - score.original
-        if before + score.original > target or target + surprise <= 0:
+        allocation = target * Fraction(score.previous) / Fraction(base)
+        surprise = Fraction(score.actual) - allocation
+        if before + allocation > target or target + surprise <= 0:
             return
         ev = Fraction(str(model.model["enterprise_value"]))
         first = Fraction(str(model.model["discounted_fcfs"][0]))
         if not 0 < first < ev:
             return
         return Basis(model.saved, model.snapshot_id, model.snapshot_sha256, model.filing, target, ev, first,
-                     surprise, len(rates))
+                     surprise, len(rates), model.annual.start, Fraction(base), before, previous, following)
     except (KeyError, ValueError, ArithmeticError, TypeError, AttributeError, IndexError):
         return
 
@@ -115,7 +134,7 @@ def _exposure(st, sets, results, moves, values):
                "portfolio return. Pending reports, ineligible links and missing evidence stay unmeasured.")
 
 
-def render(st, profile, root, context, results, sets, values, token):
+def render(st, profile, root, context, results, sets, values, token, history):
     positions = {p.identity: p for p in profile.positions}
     filed = {k: item for k, item in results.items() if item.result and k in positions}
     if not filed:
@@ -140,6 +159,8 @@ def render(st, profile, root, context, results, sets, values, token):
     _exposure(st, sets, results, moves, values)
     from src.holdings_filing_equity import render as equity
     equity(st, root, context, filed, moves, token)
+    from src.holdings_filing_revisions import render as revisions
+    revisions(st, profile, root, context, filed, history, token)
     key = st.selectbox("Inspect a filing and its model", tuple(filed), format_func=lambda k: k[0], key=token+"-trace")
     item, move = filed[key], moves[key]
     row, model = item.result, item.operating

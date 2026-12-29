@@ -131,10 +131,10 @@ def render(st, profile, root, context, history, entries, summaries):
     period = st.selectbox("Closed fiscal window", windows, format_func=lambda d: " to ".join(d),
                           key="hp-reporting-window")
     results = readings(profile, locks, period, context, history, st.session_state)
-    show(st, profile, root, context, locks, summaries, period, results)
+    show(st, profile, root, context, locks, summaries, period, results, history)
 
 
-def show(st, profile, root, context, locks, summaries, period, results):
+def show(st, profile, root, context, locks, summaries, period, results, history):
     keys = tuple(p.identity for p in profile.positions)
     now = context["now"]
     portfolio = dict.fromkeys(keys)
@@ -178,7 +178,7 @@ def show(st, profile, root, context, locks, summaries, period, results):
         if any(r.result for r in results.values()) and st.checkbox(
                 "Compare reported sales with valuation and price changes", key=token+"-impact"):
             from src.holdings_filing_impact import render as impact
-            impact(st, profile, root, context, results, sets, values, _scope(token, sets, values, day))
+            impact(st, profile, root, context, results, sets, values, _scope(token, sets, values, day), history)
     choices = {k[0]: item for k, item in results.items()}
     name = st.selectbox("Trace a reported or pending forecast", tuple(choices), key=token+"-choice")
     item = choices[name]
