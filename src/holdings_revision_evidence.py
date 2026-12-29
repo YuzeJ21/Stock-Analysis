@@ -113,6 +113,8 @@ def render(st, cases, filed, sets, values, token, *, direct=False):
                "remaining sales to those quarters. Positive error saved means closer to their combined reported sales. "
                "Timing shifts can offset each other. The closing 10-K will determine full-year accuracy.")
     _exposures(st, sets, values, measured, filed, cases)
+    from src.holdings_revision_cohorts import render as aligned
+    aligned(st, cases, filed, measured, sets, values, token)
     key = st.selectbox("Check the follow-up filings", tuple(measured), format_func=lambda k: k[0], key=token+"-later-name")
     trial = measured[key]
     scope = _scope(token, key, trial)

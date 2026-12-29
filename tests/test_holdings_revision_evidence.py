@@ -9,21 +9,25 @@ from datetime import datetime, timezone
 
 import test_online_research_tools
 import test_reported_earnings
-from test_holdings_completed_forecasts import _context, _filing, _reports, _research
+from test_holdings_completed_forecasts import _context, _filing, _reports, _research, _capture_dcf, _stamp
 from test_holdings_filing_revisions import _revised, KEY, PERIOD, revisions, window
 
 
-def _follow_up(monkeypatch, values, *, now=None):
+def _follow_up(monkeypatch, values, *, now=None, peer=()):
     data, _ = _revised(monkeypatch)
-    profile, context, history, entries, _ = data
+    profile, context, history, entries, capture = data
+    other = profile.positions[1].identity
+    if peer:
+        capture(other, 117)
+        history[other].insert(0, _stamp(_capture_dcf(history[other][0]["context"], .18), "2026-05-04T17:40:00Z"))
     now = now or datetime(2026, 11 if len(values) == 2 else 8, 5, 18, tzinfo=timezone.utc)
     for module in (test_online_research_tools, test_reported_earnings):
         monkeypatch.setattr(module, "NOW", now)
 
-    def facts(raw, filings):
+    def facts(raw, filings, amounts=values, first="2026-05-01"):
         _reports(raw, filings)
-        for i, value in enumerate((117, *values)):
-            stamp = ("2026-05-01", "2026-08-03", "2026-11-03")[i]
+        for i, value in enumerate((117, *amounts)):
+            stamp = (first, "2026-08-03", "2026-11-03")[i]
             end = ("2026-03-31", "2026-06-30", "2026-09-30")[i]
             accession = f"0000001234-26-{19+i:06d}"
             for name, amount in (("Revenues", value), ("OperatingIncomeLoss", 8)):
@@ -37,6 +41,12 @@ def _follow_up(monkeypatch, values, *, now=None):
     history[KEY].insert(0, latest)
     context["checks"][KEY]["filing_success_at"] = checked["observed_at"]
     context["inventories"][KEY] = checked
+    if peer:
+        raw = _context(lambda f, i: facts(f, i, peer, "2026-05-04"))
+        later, inv = _research(other, raw, now.isoformat())
+        history[other].insert(0, later)
+        context["checks"][other]["filing_success_at"] = inv["observed_at"]
+        context["inventories"][other] = inv
     item = window.readings(profile, entries, PERIOD, context, history, {})[KEY]
     case = revisions.compare(KEY, item, history[KEY], context, {}, profile.revision)
     return data, case, item
