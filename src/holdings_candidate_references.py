@@ -241,6 +241,8 @@ def render(st, root, profile, watchlist, selected, checks, now, prefix, choices,
     st.caption("Business gaps are candidate minus holding in percentage points on matching filings. "
                "Growth and exposure are separate tests. A dash means the check is off or unavailable.")
     screen.show_sources(st, sources, token)
+    from src.holdings_candidate_operations import render as operations
+    operations(st, profile, watchlist, key, records, checks, now, token)
     from src.holdings_candidate_rates import render as compare_rates
     compare_rates(st, profile, watchlist, key, records, checks, now, token, pair=pair)
     from src.holdings_candidate_history import render as render_history
