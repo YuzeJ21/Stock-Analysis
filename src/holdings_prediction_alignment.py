@@ -21,17 +21,19 @@ def _matching(plans, entry):
                 yield ref, plan, pair
 
 
-def _receipt(profile, levels, fixed, firsts, entry):
+def _receipt(profile, levels, fixed, firsts, entry, margins):
     return (profile.revision, tuple(levels), tuple(journal.reference(row) for row in fixed.values()),
-            tuple(journal.reference(f) for f in firsts if initial._same(f, entry)))
+            tuple(journal.reference(f) for f in firsts if initial._same(f, entry)), margins)
 
 
 def still_matches(fd, profile, entry, now, receipt, locks):
     from src.holdings_forecast_feasibility import context
+    from src import holdings_margin_distinction as profit
     plans, _, _ = journal.read_tests(fd, profile, now)
     firsts, _ = initial._read(fd, now)
     levels, _, fixed = context(plans, tuple(_matching(plans, entry)), entry, locks, now)
-    return _receipt(profile, levels, fixed, firsts, entry) == receipt
+    margins = profit.receipt(profit.cases(plans, locks, now, entry), entry)
+    return _receipt(profile, levels, fixed, firsts, entry, margins) == receipt
 
 
 def _point(pair, row):
@@ -69,9 +71,13 @@ def preview(st, root, profile, draft, firsts, cutoff, locks):
     except (OSError, ValueError, RecursionError):
         st.caption("Private investigation ranges unavailable. The forecast stays independent.")
         return ()
+    from src import holdings_margin_distinction as profit
+    cases = tuple(profit.cases(plans, locks, cutoff, draft))
+    profit.render(st, cases, draft)
+    margins = profit.receipt(cases, draft)
     matches = tuple(_matching(plans, draft))
     if not matches:
-        return ()
+        return _receipt(profile, {}, {}, firsts, draft, margins) if margins else ()
     first = next((f for f in firsts if initial._same(f, draft)), None)
     st.markdown("**Does this draft fit my explanations?**")
     st.caption(f"{draft.ticker} · {draft.start} to {draft.end} · Match the exact issuer, quarter and definition. "
@@ -104,7 +110,7 @@ def preview(st, root, profile, draft, firsts, cutoff, locks):
         from src.holdings_joint_rule_review import render as compare_rules
         compare_rules(st, levels, plans, {**fixed, target: draft}, [r for r, _, _ in matches],
                       "draft", draft=target)
-    return _receipt(profile, levels, fixed, firsts, draft)
+    return _receipt(profile, levels, fixed, firsts, draft, margins)
 
 
 def review(st, root, plan, readings, prefix, plans, context):
@@ -118,7 +124,9 @@ def review(st, root, plan, readings, prefix, plans, context):
         st.caption("Cannot verify the forecast history. The filing comparison is still available.")
         return
     from src.holdings_margin_outcomes import render as profit_scenarios
+    from src import holdings_margin_distinction as distinction
     profit_scenarios(st, plan, readings, locks, firsts, context, prefix)
+    distinction.render(st, distinction.cases({journal.reference(plan): plan}, locks, now))
     rows = []
     for link, pair in zip(plan.links, plan.predictions, strict=True):
         result = readings[link.ticker][0]
