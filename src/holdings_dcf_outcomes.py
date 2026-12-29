@@ -215,7 +215,8 @@ def _detail(st, ticker, item):
             st.link_button(f"{label} 10-K · {filing['period_end']}", filing["source_url"])
 
 
-def render(st, issuers, history, inventories, checks, coverage, now, revision, *, project_root=None):
+def render(st, issuers, history, inventories, checks, coverage, now, revision, *, project_root=None,
+           profile=None, incomplete=None):
     if not any(len(v) >= 2 for v in history.values()) or not st.checkbox(
             "Did reported sales meet my saved DCF assumptions?", key="hp-dcf-outcomes"):
         return
@@ -239,6 +240,12 @@ def render(st, issuers, history, inventories, checks, coverage, now, revision, *
     columns = ("Holding", "Fiscal end", "Applied", "Reported growth", "Expected sales", "Reported sales",
                "Sales gap", "Remaining CAGR")
     st.html(view._wrap(view._table("Sales vs saved DCF", columns, rows)))
+    if profile and profile.confirmed and not profile.unmatched and st.checkbox(
+            "What if my last annual sales errors repeat across holdings?", key="hp-dcf-repeat"):
+        from src.holdings_repeat_scenario import render as replay_errors
+        context = dict(issuers={(i.ticker, i.sec_cik): i for i in issuers}, checks=checks, inventories=inventories,
+                       coverage=coverage, incomplete=incomplete or set(), now=now)
+        replay_errors(st, profile, history, outcomes, context)
     if revisions is not None:
         from src.holdings_annual_learning import summary
         summary(st, revisions, outcomes)
