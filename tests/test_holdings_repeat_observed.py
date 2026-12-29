@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from streamlit.testing.v1 import AppTest
 
 from src import holdings_passage_review as local, holdings_repeat_next as watch
-from src.holdings_repeat_observed import TITLE, evaluate
+from src.holdings_repeat_observed import TITLE, coverage, evaluate
 from src.holdings_sales_pace import compare
 from test_holdings_business_review import _table, _widget
 from test_holdings_repeat_next import _panel, _records
@@ -47,6 +47,21 @@ def test_only_models_and_preceding_filings_known_strictly_before_lock_can_be_sco
     withdrawn = replace(guides[1], high="", low="", withdrawn=True)
     assert read(versions=(guides[0], withdrawn)).before_close == "Ranges missing"
     assert read(replace(case, target=Decimal(560))).locked == "Inside · tied"
+
+
+def test_missing_at_lock_ranges_and_rules_do_not_dilute_the_observed_count():
+    case, *rest = _example(target="600")
+    pace = compare(case, *rest)
+    entry, guides = _inputs()
+
+    def read(row, versions=guides):
+        return evaluate(case, pace, Decimal(480), 2, [row], versions)
+
+    incomplete = [read(entry, guides[1:]), read(replace(entry, review_when="", review_usd="")),
+                  read(replace(entry, low_usd="", high_usd=""))]
+    assert coverage(incomplete) == "No result had both ranges and a rule at lock. Excluded 3."
+    summary = coverage([*incomplete, read(entry), read(replace(entry, review_usd="131"))])
+    assert "Of 2 results with both ranges and a rule at lock, 1" in summary and "Excluded 3" in summary
 
 
 def test_closed_quarter_reopens_the_immutable_rule_and_challenges_only_the_original_reasons(tmp_path, monkeypatch):

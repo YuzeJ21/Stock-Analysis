@@ -89,6 +89,17 @@ def _challenge(st, item, token):
                       drafts=(entry.reason, entry.alternative))
 
 
+def coverage(items):
+    rows = tuple(items)
+    eligible = [item for item in rows if item.test.entry.review_when and item.locked != "Ranges missing"]
+    missing = len(rows) - len(eligible)
+    if not eligible:
+        return f"No result had both ranges and a rule at lock. Excluded {missing}."
+    count = sum(item.locked == "Inside · unflagged" for item in eligible)
+    return (f"Of {len(eligible)} results with both ranges and a rule at lock, {count} were closer to the lower "
+            f"path, inside both ranges and outside the rule. Excluded {missing} missing a range or rule.")
+
+
 def render(st, matches, results, estimates, outlooks, revision):
     items, rows = {}, []
     for key, (case, pace) in matches.items():
@@ -107,9 +118,8 @@ def render(st, matches, results, estimates, outlooks, revision):
     fields = ("Stock", "Quarter end", "Actual", "Nearer", "Possible at lock", "Actual vs lock",
               "Possible before close", "Actual vs final ranges")
     st.html(view._wrap(view._table(TITLE, fields, rows)))
-    count = sum(i.locked == "Inside · unflagged" for i in items.values())
-    st.caption(f"{count} of {len(items)} eligible results were closer to the lower path, inside both ranges at "
-               "lock and outside the rule. The final comparison uses guidance recorded before the quarter-end date. "
+    st.caption(coverage(items.values()) +
+               " The final comparison uses guidance recorded before the quarter-end date. "
                "This reconstructs what was calculable. It cannot show whether you saw or acted on a result.")
     token = _scope("reported-replay", revision, items)
     selected = st.selectbox("Inspect a reported sales test", tuple(items), key=token+"-choice")
