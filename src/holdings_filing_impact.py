@@ -158,6 +158,8 @@ def render(st, profile, root, context, results, sets, values, token, history, *,
                "the same proportional change through all later cash flows and terminal value. Margins, later growth "
                "rates and discount rates stay fixed. These are scenarios. The filing does not establish what moved the stock.")
     _exposure(st, sets, results, moves, values)
+    from src import holdings_profit_test as profit
+    cases = profit.overview(st, filed, sets, values)
     from src.holdings_filing_equity import render as equity
     equity(st, root, context, filed, moves, token)
     from src.holdings_filing_revisions import render as revisions
@@ -169,6 +171,7 @@ def render(st, profile, root, context, results, sets, values, token, history, *,
     from src.holdings_filing_decision import render as decision
     token = token+"-"+key[0]
     decision(st, root, item, token)
+    profit.detail(st, item.result, cases.get(key), token)
     row, model = item.result, item.operating
     day, session = _acceptance_session(row.report.accepted_at)
     st.text(f"{key[0]} · Estimate locked {row.entry.saved_at} · DCF saved {row.saved}\n"
