@@ -233,7 +233,14 @@ class QuarterSources:
         reader = _quarter_fields if period.kind == "quarterly" else _earnings
         current = reader(context, period)
         for saved, other, inventory, earnings in self.observations.get((period.kind, period.end), ()):
-            if saved > cutoff or not _source_retained(other, inventory, checked):
+            if saved > cutoff:
+                continue
+            # An independently verified copy can contradict the same quarterly accession
+            # even if the current filing inventory points at a different document.
+            same_quarter = (period.kind == "quarterly" and period.accession == other.accession
+                            and period.form == other.form)
+            if not _source_retained(other, inventory, checked) and not (
+                    same_quarter and _source_retained(other, inventory, inventory)):
                 continue
             conflicts.update(_operating_disputes(period, other))
             if other.accession != period.accession:

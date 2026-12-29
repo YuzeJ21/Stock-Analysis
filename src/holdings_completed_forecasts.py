@@ -7,7 +7,7 @@ from src.company_operating_metrics import _same_year_interval
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holding_disclosures import original_period_filing
 from src.holdings_dcf_outcomes import review
-from src.holdings_estimate_benchmark import sales_mix
+from src.holdings_estimate_benchmark import ClosedYear, sales_mix
 from src.holdings_expectations import _direct_quarter
 from src.holdings_fundamentals import quarter_sources
 
@@ -82,8 +82,9 @@ def completed_scores(key, entries, saves, context, state, revision):
             if (not model or model.amount <= 0 or Decimal(entry.usd) < 0 or lock >= q.accepted_at
                     or old.accepted_at >= _utc_timestamp(model.saved)):
                 continue
+            closing = ClosedYear(outcome.current, model.amount, progress.current_usd, tuple(reports))
             rows.append(sales_mix(entry, model.saved, outcome.old, old, q, progress.prior_usd, model.amount,
-                                  revision=(series[-1].amount, series[-1].saved), closing=outcome.current))
+                                  revision=(series[-1].amount, series[-1].saved), closing=closing))
         return tuple(rows), "" if rows else "No matching sales lock after a verified model and before the 10-Q."
     except (ValueError, KeyError, AttributeError, TypeError, ArithmeticError, IndexError, RecursionError):
         return (), "Check both years for missing, disputed or noncomparable original 10-Q sales."

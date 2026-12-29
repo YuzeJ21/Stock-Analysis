@@ -106,3 +106,22 @@ def test_single_model_is_enough_but_a_late_model_or_unverified_quarter_cannot_sc
     missing, _ = _research(KEY, _context(lambda f, i: _reports(f, i, skip=True)), _NOW.isoformat())
     rows, issue = result(_stamp(missing, later_save), current, first)
     assert not rows and "10-Q" in issue
+
+
+def test_alternate_document_path_cannot_hide_a_conflict_on_the_same_quarterly_accession(monkeypatch):
+    context, (current, _, first), entry = _case(monkeypatch)
+
+    def check(correction):
+        def changed(facts, filings):
+            _reports(facts, filings, correction=correction)
+            for filing in filings:
+                if filing["reportDate"] == entry.end:
+                    filing["primaryDocument"] = "other.htm"
+
+        copy, _ = _research(KEY, _context(changed), _NOW.isoformat())
+        saves = [_stamp(current, "2026-10-31T00:00:00Z"), copy, first]
+        return completed_scores(KEY, [entry], saves, context, {}, "test")
+
+    assert check(False)[0]
+    rows, issue = check(True)
+    assert not rows and "10-Q" in issue

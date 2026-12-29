@@ -22,6 +22,14 @@ def _amount(value):
 
 
 @dataclass(frozen=True)
+class ClosedYear:
+    filing: dict
+    target: Decimal
+    actual: Decimal
+    reports: tuple[forecasts.ReportedQuarter, ...]
+
+
+@dataclass(frozen=True)
 class Score:
     entry: forecasts.Expectation
     saved: str
@@ -33,7 +41,7 @@ class Score:
     original: Fraction
     revised: Fraction | None
     revised_at: str
-    closing: dict | None = None
+    closing: ClosedYear | None = None
 
     def gain(self, reference):
         return abs(reference - Fraction(self.actual)) - abs(Fraction(self.entry.usd) - Fraction(self.actual))
@@ -129,7 +137,8 @@ def _detail(st, row, token):
     with st.container(horizontal=True):
         st.link_button("Annual sales base · "+row.filing["period_end"], row.filing["source_url"], key=token+"-year")
         if row.closing:
-            st.link_button("Closing 10-K · "+row.closing["period_end"], row.closing["source_url"], key=token+"-closing")
+            filing = row.closing.filing
+            st.link_button("Closing 10-K · "+filing["period_end"], filing["source_url"], key=token+"-closing")
         for report in (row.prior, row.report):
             st.link_button("10-Q · "+report.period.end, report.period.source_url, key=token+report.period.end)
     if row.revised is not None:
@@ -161,7 +170,8 @@ def render(st, profile, root, history, context, *, summaries=None):
     if completed:
         st.caption("Recheck the last completed fiscal year against its preceding 10-K and the sales repeated in "
                    "the closing 10-K. Later models stop before fiscal year end. Both years need all three original "
-                   "10-Qs. No fourth quarter is inferred. Older saves can dispute a figure but cannot fill a gap.")
+                   "10-Qs. A later comparative cannot stand in for an original report. No fourth quarter is "
+                   "inferred. Older saves can dispute a figure but cannot fill a gap.")
     for position in profile.positions:
         key = position.identity
         candidates = [e for e in entries if (e.ticker, e.sec_cik) == key and e.basis in guidance._REVENUE
@@ -202,3 +212,6 @@ def render(st, profile, root, history, context, *, summaries=None):
         linked(st, profile, root, context, summaries, tuple(scores.values()), token)
     label = st.selectbox("Trace a quarterly forecast comparison", tuple(scores), key=token+"-trace")
     _detail(st, scores[label], _scope(token, label))
+    if scores[label].closing:
+        from src.holdings_forecast_offsets import render as offsets
+        offsets(st, scores[label], tuple(scores.values()), _scope(token, label, "offsets"))
