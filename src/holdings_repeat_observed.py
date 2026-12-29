@@ -123,8 +123,10 @@ def render(st, matches, results, estimates, outlooks, revision):
                "This reconstructs what was calculable. It cannot show whether you saw or acted on a result.")
     token = _scope("reported-replay", revision, items)
     selected = st.selectbox("Inspect a reported sales test", tuple(items), key=token+"-choice")
-    item = items[selected]
-    token = _scope(token, selected)
+    detail(st, items[selected], _scope(token, selected))
+
+
+def detail(st, item, token):
     test, result = item.test, item.result
     q, p = result.pairs[0]
     st.text(f"Model saved {item.model_saved} · Preceding filing accepted {item.previous.accepted_at.isoformat()}\n"

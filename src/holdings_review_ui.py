@@ -525,6 +525,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
         if section != "Financials" or unverified:
             st.session_state.pop("hp-pair-evidence", None)
         if section != "Valuation" or unverified:
+            st.session_state.pop("hp-repeat-review", None)
             st.session_state.pop("hp-capital-review", None)
             st.session_state.pop("hp-capital-saved", None)
         if section != "Business review":
@@ -845,6 +846,12 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             hurdle_for = None
             if history is not None:
                 history = {k: v for k, v in history.items() if k not in unavailable}
+                if "hp-repeat-review" in st.session_state:
+                    from src.holdings_daily_repeat import render as review_rule
+                    context = dict(issuers=index, checks=checks, inventories=inventories, coverage=coverage,
+                                   incomplete=incomplete, now=now)
+                    review_rule(st, st.session_state["hp-repeat-review"], profile, project_root, history, context)
+                    return
                 if "hp-capital-review" in st.session_state:
                     from src.holdings_capital_review import render as review_capital
                     context = dict(issuers=index, checks=checks, inventories=inventories, coverage=coverage,
