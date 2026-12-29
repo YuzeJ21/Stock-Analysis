@@ -93,6 +93,9 @@ def _trace(st, calls, token):
                 width="stretch")
         if row.entry.reason:
             st.text("Year-ago reasoning · "+row.entry.reason, width="stretch")
+    if case.learning:
+        from src.holdings_revision_rehearsal import render as rehearsal
+        rehearsal(st, entry, case, _scope(token, name))
     filings = [case.filing] + ([case.prior.filing] if case.prior else [])
     reports = [case.previous, *case.filed] + ([case.prior.prior] if case.prior else [])
     with st.expander("Verify the sales model inputs"):

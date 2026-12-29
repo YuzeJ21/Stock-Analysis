@@ -20,6 +20,7 @@ from src.holdings_hurdle_store import anniversary
 from src.holdings_hypothesis_ui import _monitor_revision
 from src.holdings_repeat_evidence import matched_sales
 from src.holdings_repeat_scenario import _interim
+from src.holdings_revision_learning import Learning
 from src.online_research_context_store import MAX_SNAPSHOTS_PER_SCOPE, list_research_contexts
 from src.personal_refresh_store import monitor_cache_revision
 
@@ -36,6 +37,7 @@ class Comparison:
     filed: tuple
     filing: dict
     previous: ReportedQuarter
+    learning: Learning | None = None
 
 
 def closer(point, mix):
@@ -109,15 +111,22 @@ def compare(profile, rows, draft, context, state, saves, *, at_lock=False):
     mix = Fraction(target) * Fraction(previous.figures[draft.basis]) / Fraction(base)
     if year and Fraction(year.filed) + mix > target:
         return
-    prior = None
+    prior, learning = None, None
     if len(earlier) == 1:
-        scores, _ = completed_scores(key, earlier, saves, context, state, profile.revision)
+        paths = {}
+        scores, _ = completed_scores(key, earlier, saves, context, state, profile.revision, paths=paths)
         if (len(scores) == 1 and scores[0].closing.filing == model.filing and scores[0].closing.actual == base
                 and scores[0].closing.reports[index] == scores[0].report == previous):
             prior = scores[0]
+            from src.holdings_revision_learning import assess
+            try:
+                learning = assess(prior, paths[key], saves, context)
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError, RecursionError):
+                # A valid quarter comparison does not require adjacent DCF revisions.
+                pass
     if prior or at_lock:
         return Comparison(prior, model.saved, model.snapshot_sha256, target, mix, tuple(reports),
-                          model.filing, previous)
+                          model.filing, previous, learning)
 
 
 def preview(st, profile, rows, draft, context):
@@ -152,6 +161,9 @@ def preview(st, profile, rows, draft, context):
         if saved <= 0 and mine.annual < model.annual:
             st.caption("Last year the annual replay looked better only because errors cancelled. "
                        "What evidence supports the difference in this draft?")
+    if result.learning:
+        from src.holdings_revision_rehearsal import render as rehearsal
+        rehearsal(st, draft, result, token)
     with st.expander("Check the two models and original reports"):
         st.text(f"Earlier model · {prior.saved} · Annual target {_money(prior.closing.target)}\n"
                 f"Current model · {result.saved} · Annual target {_money(result.target)}", width="stretch")

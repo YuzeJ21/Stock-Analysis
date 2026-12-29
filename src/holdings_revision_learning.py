@@ -27,6 +27,7 @@ class Learning:
     mix: Fraction
     lock: Fraction
     annual: Fraction
+    snapshots: tuple[str, str]
 
     @property
     def actual(self):
@@ -81,7 +82,7 @@ def assess(score, path, saves, context):
     known = sum((Fraction(q.figures[tag]) for q in earlier), Fraction())
     mix = targets[a] * Fraction(score.previous) / Fraction(prior_sales)
     result = Learning(a, b, targets[a], targets[b], known, Fraction(score.actual), mix,
-                      Fraction(score.entry.usd), Fraction(year.actual))
+                      Fraction(score.entry.usd), Fraction(year.actual), (first["snapshot_sha256"], last["snapshot_sha256"]))
     if min(result.unchanged(mix), result.unchanged(result.lock), result.updated, result.actual) < 0:
         raise Unverified("A target cannot cover the earlier sales and the selected quarter.")
     return result
