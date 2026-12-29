@@ -27,6 +27,7 @@ class Point:
     bp: int
     sales: Decimal
     rates: tuple
+    first: float
     cash: float
     ev: Fraction
 
@@ -53,7 +54,8 @@ def solve(case, snapshot, desired, filed):
         if trial["status"] != "calculated" or not trial["enterprise_value"] > 0:
             raise ValueError("Cannot verify a growth path.")
         _, sales, rates = year_one(replace(case, model=trial))
-        return Point(bp, sales, rates, trial["projected_fcfs"][-1], Fraction(str(trial["enterprise_value"])))
+        flows = trial["projected_fcfs"]
+        return Point(bp, sales, rates, flows[0], flows[-1], Fraction(str(trial["enterprise_value"])))
 
     def target(bp):
         return point(bp).sales
@@ -146,3 +148,5 @@ def render(st, profile, context, key, item, history, token):
                f"WACC {case.inputs['wacc']:.2%} · Terminal growth {case.inputs['terminal_growth']:.2%}. "
                "Only growth varies from −50% through 40% in 0.01 percentage point steps. Matching runs show their "
                "endpoints on either side of WACC. Annual sales round to cents. This preview saves nothing.")
+    from src.holdings_revision_requirements import render as requirements
+    requirements(st, case, points, item, desired, _scope(scope, desired))
