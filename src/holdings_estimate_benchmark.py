@@ -167,7 +167,7 @@ def render(st, profile, root, history, context, *, summaries=None):
     except (ValueError, OSError, RecursionError):
         st.caption("Check the private forecast record before comparing locked estimates.")
         return
-    scores, summary = {}, []
+    scores, summary, paths = {}, [], {}
     selection = st.radio("Sales forecast comparison", ("Current", "Latest completed 10-K", "Open forecasts",
                                                       "Reporting window"),
                          horizontal=True, key="hp-benchmark-year")
@@ -193,7 +193,8 @@ def render(st, profile, root, history, context, *, summaries=None):
         if candidates and key in context["issuers"] and key not in context["incomplete"] and history.get(key):
             if completed:
                 from src.holdings_completed_forecasts import completed_scores
-                rows, issue = completed_scores(key, candidates, history[key], context, st.session_state, profile.revision)
+                rows, issue = completed_scores(key, candidates, history[key], context, st.session_state,
+                                               profile.revision, paths=paths)
                 if issue:
                     st.caption(f"{key[0]} · {issue}")
             else:
@@ -219,6 +220,9 @@ def render(st, profile, root, history, context, *, summaries=None):
                "Positive error saved means your estimate reduced absolute error, in percentage points of year-over-year "
                "sales growth. Comparisons use unrounded amounts. The last column changes only the model.")
     token = _scope("model-benchmark", profile.revision, scores)
+    if completed:
+        from src.holdings_revision_learning import render as learn
+        learn(st, root, context, scores, paths, history, token)
     if summaries and len(scores) > 1 and st.checkbox(
             "Do I repeat the same forecast error across linked businesses?", key=token+"-links"):
         from src.holdings_linked_forecast_errors import render as linked

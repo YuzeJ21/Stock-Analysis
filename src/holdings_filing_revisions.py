@@ -43,14 +43,19 @@ def adjacent(saves, accepted, through, following):
 
 
 def has_result(issuer, save, inventory, now, score):
-    receipt, _ = _direct_quarter(issuer, save, inventory, now, end=score.entry.end)
-    report, tag = score.report, score.entry.basis
-    return (receipt and receipt.matches(score.entry) and receipt.accepted_at == report.accepted_at
+    return (score.report.matches(score.entry) and score.report.figures[score.entry.basis] == score.actual
+            and carries(issuer, save, inventory, now, score.report, score.entry.basis))
+
+
+def carries(issuer, save, inventory, now, report, tag):
+    receipt, _ = _direct_quarter(issuer, save, inventory, now, end=report.period.end)
+    return (receipt and receipt.identity == report.identity and receipt.period.start == report.period.start
+            and receipt.period.end == report.period.end and receipt.accepted_at == report.accepted_at
             and report.accepted_at <= _utc_timestamp(save["observed_at"]) <= _utc_timestamp(save["saved_at"])
             and receipt.period.accession == report.period.accession
             and receipt.period.source_url == report.period.source_url and tag not in receipt.conflicts
             and receipt.period.facts["revenue"].definition == report.period.facts["revenue"].definition
-            and receipt.figures.get(tag) == score.actual)
+            and tag not in report.conflicts and receipt.figures.get(tag) == report.figures[tag])
 
 
 @dataclass(frozen=True)

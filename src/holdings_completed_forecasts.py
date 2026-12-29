@@ -47,7 +47,7 @@ def _quarters(issuer, source, inventory, now, window, filing, total, definition,
     return reports
 
 
-def completed_scores(key, entries, saves, context, state, revision):
+def completed_scores(key, entries, saves, context, state, revision, *, paths=None):
     issuer = context["issuers"][key]
     inventory = context["inventories"].get(key)
     now, versions = context["now"], {}
@@ -85,6 +85,8 @@ def completed_scores(key, entries, saves, context, state, revision):
             closing = ClosedYear(outcome.current, model.amount, progress.current_usd, tuple(reports))
             rows.append(sales_mix(entry, model.saved, outcome.old, old, q, progress.prior_usd, model.amount,
                                   revision=(series[-1].amount, series[-1].saved), closing=closing))
+        if rows and paths is not None:
+            paths[key] = (series, progress.prior_usd)
         return tuple(rows), "" if rows else "No matching sales lock after a verified model and before the 10-Q."
     except (ValueError, KeyError, AttributeError, TypeError, ArithmeticError, IndexError, RecursionError):
         return (), "Check both years for missing, disputed or noncomparable original 10-Q sales."
