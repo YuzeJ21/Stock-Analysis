@@ -220,6 +220,8 @@ def render(st, profile, root, history, context, *, summaries=None):
                "Positive error saved means your estimate reduced absolute error, in percentage points of year-over-year "
                "sales growth. Comparisons use unrounded amounts. The last column changes only the model.")
     token = _scope("model-benchmark", profile.revision, scores)
+    from src.holdings_guidance_learning import render as guidance_history
+    guidance_history(st, root, scores, token)
     if completed:
         from src.holdings_revision_learning import render as learn
         learn(st, root, context, scores, paths, history, token)
