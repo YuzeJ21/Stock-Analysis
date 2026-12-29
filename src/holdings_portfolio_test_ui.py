@@ -203,7 +203,7 @@ def _review(st, plan, latest, root, profile, revision, context, focus, plans, sp
             split = None
         compare_investigations(st, profile, plan, plans, latest, readings, context, prefix)
         render_combination(st, plan, plans, latest, profile, context, prefix)
-        review(st, root, plan, readings, prefix, plans, context["now"])
+        review(st, root, plan, readings, prefix, plans, context)
         first = isinstance(split, Awaiting)
         render_guidance(st, root, plan, readings, context, prefix, focus=None if first else split)
         render(st, root, profile, plan, plans, readings, context, revision, prefix, focus=split if first else None)

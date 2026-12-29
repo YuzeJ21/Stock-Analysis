@@ -107,7 +107,8 @@ def preview(st, root, profile, draft, firsts, cutoff, locks):
     return _receipt(profile, levels, fixed, firsts, draft)
 
 
-def review(st, root, plan, readings, prefix, plans, now):
+def review(st, root, plan, readings, prefix, plans, context):
+    now = context["now"]
     if not st.checkbox("Which explanation did my forecasts fit?", key=prefix+"-fit"):
         return
     try:
@@ -116,12 +117,13 @@ def review(st, root, plan, readings, prefix, plans, now):
     except (OSError, ValueError, RecursionError):
         st.caption("Cannot verify the forecast history. The filing comparison is still available.")
         return
+    from src.holdings_margin_outcomes import render as profit_scenarios
+    profit_scenarios(st, plan, readings, locks, firsts, context, prefix)
     rows = []
     for link, pair in zip(plan.links, plan.predictions, strict=True):
         result = readings[link.ticker][0]
         actual, verdict = pair.assess(link, result.test if result else None)
         if link.test.startswith("Operating margin "):
-            st.caption(f"{link.ticker} · A dollar estimate cannot test an operating margin.")
             continue
         first = next((r for r in firsts if _same(link, pair, r)), None)
         lock = next((r for r in locks if _same(link, pair, r)), None)
