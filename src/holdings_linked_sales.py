@@ -126,3 +126,7 @@ def render(st, groups, matches, results, operating, equity, values, day, limit, 
                     for report in (prior, q):
                         st.link_button(f"{name} · 10-Q · {report.period.end}", report.period.source_url,
                                        key=_scope(token, label, name, report.period.end))
+    if len(windows) > 1:
+        from src.holdings_linked_sales_trend import render as trend
+        trend(st, groups, label, sets[label], signals[label], window, matches, results, operating, equity, values,
+              _scope(token, label, window, operating, equity))
