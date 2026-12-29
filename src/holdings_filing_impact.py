@@ -135,7 +135,7 @@ def _exposure(st, sets, results, moves, values):
                "portfolio return. Pending reports, ineligible links and missing evidence stay unmeasured.")
 
 
-def render(st, profile, root, context, results, sets, values, token, history):
+def render(st, profile, root, context, results, sets, values, token, history, *, focus=None):
     positions = {p.identity: p for p in profile.positions}
     filed = {k: item for k, item in results.items() if item.result and k in positions}
     if not filed:
@@ -162,8 +162,13 @@ def render(st, profile, root, context, results, sets, values, token, history):
     equity(st, root, context, filed, moves, token)
     from src.holdings_filing_revisions import render as revisions
     revisions(st, profile, root, context, filed, history, token, sets, values)
-    key = st.selectbox("Inspect a filing and its model", tuple(filed), format_func=lambda k: k[0], key=token+"-trace")
+    start = next((i for i, k in enumerate(filed) if k[0] == focus), 0)
+    key = st.selectbox("Inspect a filing and its model", tuple(filed), index=start, format_func=lambda k: k[0],
+                       key=token+"-trace")
     item, move = filed[key], moves[key]
+    from src.holdings_filing_decision import render as decision
+    token = token+"-"+key[0]
+    decision(st, root, item, token)
     row, model = item.result, item.operating
     day, session = _acceptance_session(row.report.accepted_at)
     st.text(f"{key[0]} · Estimate locked {row.entry.saved_at} · DCF saved {row.saved}\n"

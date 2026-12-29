@@ -175,10 +175,12 @@ def show(st, profile, root, context, locks, summaries, period, results, history,
     if groups is not None:
         sets = memberships(groups) if groups else {"Portfolio": portfolio}
         _summary(st, sets, results, values)
+        direct = any(k[0] == focus and row.result for k, row in results.items())
         if any(r.result for r in results.values()) and st.checkbox(
-                "Compare reported sales with valuation and price changes", key=token+"-impact"):
+                "Compare reported sales with valuation and price changes", value=direct, key=_scope(token, focus, "impact")):
             from src.holdings_filing_impact import render as impact
-            impact(st, profile, root, context, results, sets, values, _scope(token, sets, values, day), history)
+            impact(st, profile, root, context, results, sets, values, _scope(token, sets, values, day, focus), history,
+                   focus=focus)
     choices = {k[0]: item for k, item in results.items()}
     index = tuple(choices).index(focus) if focus in choices else 0
     name = st.selectbox("Trace a reported or pending forecast", tuple(choices), index=index,
