@@ -871,7 +871,8 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                     from src.holdings_estimate_benchmark import render as compare_locks
                     context = dict(issuers=index, checks=checks, inventories=inventories, coverage=coverage,
                                    incomplete=incomplete, now=now)
-                    compare_locks(st, profile, project_root, history, context)
+                    compare_locks(st, profile, project_root, history, context,
+                                  summaries={key: row for key, row in summaries.items() if key not in incomplete})
                 from src.holdings_dcf_outcomes import render as render_dcf_outcomes
                 render_dcf_outcomes(st, issuers, history, inventories, checks, coverage, now, profile.revision,
                                     project_root=project_root, profile=profile, incomplete=incomplete,

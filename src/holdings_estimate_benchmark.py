@@ -139,7 +139,7 @@ def _detail(st, row, token):
                        "the forecast changed.")
 
 
-def render(st, profile, root, history, context):
+def render(st, profile, root, history, context, *, summaries=None):
     try:
         entries, _ = forecasts.expectations(root)
     except (ValueError, OSError, RecursionError):
@@ -174,5 +174,9 @@ def render(st, profile, root, history, context):
                "Positive error saved means your estimate reduced absolute error, in percentage points of year-over-year "
                "sales growth. Comparisons use unrounded amounts. The last column changes only the model.")
     token = _scope("model-benchmark", profile.revision, scores)
+    if summaries and len(scores) > 1 and st.checkbox(
+            "Do I repeat the same forecast error across linked businesses?", key=token+"-links"):
+        from src.holdings_linked_forecast_errors import render as linked
+        linked(st, profile, root, context, summaries, tuple(scores.values()), token)
     label = st.selectbox("Trace a quarterly forecast comparison", tuple(scores), key=token+"-trace")
     _detail(st, scores[label], _scope(token, label))
