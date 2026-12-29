@@ -146,4 +146,7 @@ def render(st, profile, root, context, history, entries, summaries):
     if groups is not None:
         sets = memberships(groups) if groups else {"Portfolio": dict.fromkeys(keys)}
         _exposure(st, sets, calls, values)
+        if groups:
+            from src.holdings_open_growth import render as check_growth
+            check_growth(st, groups, calls, history, context, token)
     _trace(st, calls, token)
