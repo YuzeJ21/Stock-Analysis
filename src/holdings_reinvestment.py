@@ -46,6 +46,7 @@ class Comparison:
     current: Year
     awards: Awards | None = None
     award_issue: str = ""
+    growth_conflicts: frozenset | None = None
 
     @property
     def prompt(self):
@@ -138,7 +139,7 @@ def _pair(source, checked, issuer, now):
                                   annual_comparatives=True, independent_copies=True)
     if any(field in _CASH for _, field in conflicts):
         return None, "Saved statements disagree about cash or spending."
-    return (old, new), ""
+    return (old, new, {field for _, field in conflicts}), ""
 
 
 def compare(state, issuer, source, inventory, check, coverage, revision, now):
@@ -149,7 +150,8 @@ def compare(state, issuer, source, inventory, check, coverage, revision, now):
         periods, issue = _pair(source, checked, issuer, now)
         if issue:
             return None, issue
-        old, new = periods
+        old, new, blocked = periods
+        periods = old, new
         subject = dict(ticker=issuer.ticker, sec_cik=issuer.sec_cik, form=new.form, filed=new.filed,
                        period_start=new.start, period_end=new.end, accession=new.accession, filing_ref=new.source_url)
         drivers = checked_annual_drivers(state, issuer, subject, checked, revision, now)
@@ -162,7 +164,10 @@ def compare(state, issuer, source, inventory, check, coverage, revision, now):
             years.append(Year(period, *amounts, Decimal(str(fact.value)) if fact else None,
                               fact.fact_id if fact else ""))
         awards, issue = checked_awards(drivers, periods, source, issuer, now)
-        return Comparison(*years, awards, issue), ""
+        from src.holdings_sales_progress import _inspection_conflicts
+        blocked.update(_inspection_conflicts(drivers, old, comparative_of=new))
+        blocked.update(_inspection_conflicts(drivers, new))
+        return Comparison(*years, awards, issue, frozenset(blocked)), ""
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return None, _ANNUAL
 
@@ -252,6 +257,9 @@ def render_reinvestment(st, selected, profile, context, history):
     st.html(view._wrap(view._table("Annual cash allocation across holdings", fields, rows)))
     st.caption("USD changes from the preceding fiscal year. Later filings can restate earlier figures. "
                "Select a business above for the source dates and spending test.")
+    if available:
+        from src.holdings_incremental_cash import annual
+        annual(st, profile, context, available, selected)
     if selected in available:
         _detail(st, selected, available[selected], profile.revision)
     if available:
