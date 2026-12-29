@@ -33,6 +33,7 @@ class Score:
     original: Fraction
     revised: Fraction | None
     revised_at: str
+    closing: dict | None = None
 
     def gain(self, reference):
         return abs(reference - Fraction(self.actual)) - abs(Fraction(self.entry.usd) - Fraction(self.actual))
@@ -48,6 +49,16 @@ class Score:
         return 100 * self.gain(self.original) / Fraction(self.previous)
 
 
+def sales_mix(entry, saved, filing, prior, q, base, target, *, revision=None, closing=None):
+    previous = prior.figures[entry.basis]
+    share = Fraction(previous) / Fraction(base)
+    revised, stamp = None, ""
+    if revision and revision[0] > 0 and _utc_timestamp(entry.saved_at) < _utc_timestamp(revision[1]):
+        revised, stamp = share * Fraction(revision[0]), revision[1]
+    return Score(entry, saved, filing, prior, q, previous, q.figures[entry.basis],
+                 share * Fraction(target), revised, stamp, closing)
+
+
 def score(entry, model, q, pair, current, now):
     lock = _utc_timestamp(entry.saved_at)
     key = entry.ticker, entry.sec_cik
@@ -60,15 +71,12 @@ def score(entry, model, q, pair, current, now):
             or pair.prior.figures.get(entry.basis) != pair.previous
             or not pair.prior.accepted_at < _utc_timestamp(model.saved) < lock < q.accepted_at <= now):
         return
-    share = Fraction(pair.previous) / Fraction(base)
-    revised, stamp = None, ""
+    revision = None
     if (current and current.filing == model.filing and current.annual.facts["revenue"] == model.annual.facts["revenue"]
             and lock < _utc_timestamp(current.saved) <= now):
         _, changed, _ = year_one(current)
-        if changed > 0:
-            revised, stamp = share * Fraction(changed), current.saved
-    return Score(entry, model.saved, model.filing, pair.prior, q, pair.previous, pair.current,
-                 share * Fraction(target), revised, stamp)
+        revision = changed, current.saved
+    return sales_mix(entry, model.saved, model.filing, pair.prior, q, base, target, revision=revision)
 
 
 def _company(key, entries, saves, context, state, revision):
@@ -120,6 +128,8 @@ def _detail(st, row, token):
             width="stretch")
     with st.container(horizontal=True):
         st.link_button("Annual sales base · "+row.filing["period_end"], row.filing["source_url"], key=token+"-year")
+        if row.closing:
+            st.link_button("Closing 10-K · "+row.closing["period_end"], row.closing["source_url"], key=token+"-closing")
         for report in (row.prior, row.report):
             st.link_button("10-Q · "+report.period.end, report.period.source_url, key=token+report.period.end)
     if row.revised is not None:
@@ -146,13 +156,25 @@ def render(st, profile, root, history, context, *, summaries=None):
         st.caption("Check the private forecast record before comparing locked estimates.")
         return
     scores, summary = {}, []
+    completed = st.radio("Sales model year", ("Current", "Latest completed 10-K"), horizontal=True,
+                         key="hp-benchmark-year") != "Current"
+    if completed:
+        st.caption("Recheck the last completed fiscal year against its preceding 10-K and the sales repeated in "
+                   "the closing 10-K. Later models stop before fiscal year end. Both years need all three original "
+                   "10-Qs. No fourth quarter is inferred. Older saves can dispute a figure but cannot fill a gap.")
     for position in profile.positions:
         key = position.identity
         candidates = [e for e in entries if (e.ticker, e.sec_cik) == key and e.basis in guidance._REVENUE
                       and _utc_timestamp(e.saved_at) <= context["now"]]
         rows = ()
         if candidates and key in context["issuers"] and key not in context["incomplete"] and history.get(key):
-            rows = tuple(_company(key, candidates, history[key], context, st.session_state, profile.revision))
+            if completed:
+                from src.holdings_completed_forecasts import completed_scores
+                rows, issue = completed_scores(key, candidates, history[key], context, st.session_state, profile.revision)
+                if issue:
+                    st.caption(f"{key[0]} · {issue}")
+            else:
+                rows = tuple(_company(key, candidates, history[key], context, st.session_state, profile.revision))
         scores.update({f"{key[0]} · {r.entry.end}": r for r in rows})
         names = [r.winner(r.original) for r in rows]
         changed = sum(r.revised is not None and r.winner(r.original) != r.winner(r.revised) for r in rows)
@@ -160,7 +182,7 @@ def render(st, profile, root, history, context, *, summaries=None):
                         changed, len(candidates)-len(rows)))
     fields = ("Holding", "Scored", "My estimate closer", "Model closer", "Tied", "Changed with later model", "Unscored")
     st.html(view._wrap(view._table("Sales forecast comparison by holding", fields, summary)))
-    st.caption("Only comparable direct quarters in the current model year count. Unscored includes open and older "
+    st.caption("Only comparable direct quarters in the selected model year count. Unscored includes open and other "
                "sales estimates, missing statements and quarters without a verified model saved before lock. "
                "No market price is needed.")
     if not scores:

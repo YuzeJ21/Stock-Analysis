@@ -20,9 +20,9 @@ class Estimate:
     margin: Decimal
 
 
-def trajectory(candidates, annual, outcome, checked):
+def trajectory(candidates, annual, outcome, checked, *, allow_single=False):
     """Exclude a whole comparison if ordering or a retained version's applied path cannot be reproduced."""
-    if len(candidates) < 2:
+    if not candidates or (len(candidates) < 2 and not allow_single):
         return ()
     rows = []
     try:

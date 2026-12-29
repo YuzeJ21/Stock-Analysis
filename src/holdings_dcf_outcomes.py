@@ -119,7 +119,8 @@ def _latest(options):
     return next(iter(matches.values())) if len(matches) == 1 else None
 
 
-def review(issuer, saves, inventory, check, status, now, *, state=None, revision=None, revisions=None):
+def review(issuer, saves, inventory, check, status, now, *, state=None, revision=None, revisions=None,
+           allow_single=False):
     """Choose by save time, before looking at the sign or size of the miss."""
     try:
         checked = _checked_inventory(issuer, inventory, check, status, now)
@@ -175,8 +176,9 @@ def review(issuer, saves, inventory, check, status, now, *, state=None, revision
         outcome = replace(outcome, windows=(first["annual"].duration, latest["annual"].duration))
         if revisions is not None:
             from src.holdings_annual_learning import trajectory
-            revisions[issuer.ticker] = trajectory(candidates, first["annual"], outcome, checked)
-            if revisions[issuer.ticker]:
+            revisions[issuer.ticker] = trajectory(candidates, first["annual"], outcome, checked,
+                                                 allow_single=allow_single)
+            if revisions[issuer.ticker] and not allow_single:
                 outcome = replace(outcome, cash=cash_basis(latest["annual"], inspected, saves, checked, now))
         return outcome, ""
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError, RecursionError):
