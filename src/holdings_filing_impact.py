@@ -138,6 +138,8 @@ def render(st, profile, root, context, results, sets, values, token):
                "the same proportional change through all later cash flows and terminal value. Margins, later growth "
                "rates and discount rates stay fixed. These are scenarios. The filing does not establish what moved the stock.")
     _exposure(st, sets, results, moves, values)
+    from src.holdings_filing_equity import render as equity
+    equity(st, root, context, filed, moves, token)
     key = st.selectbox("Inspect a filing and its model", tuple(filed), format_func=lambda k: k[0], key=token+"-trace")
     item, move = filed[key], moves[key]
     row, model = item.result, item.operating
