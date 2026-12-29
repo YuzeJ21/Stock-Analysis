@@ -22,6 +22,7 @@ from src.holdings_valuation_history import _replay
 class Progress:
     saved: str
     filing: dict
+    base_start: str
     base: Decimal
     year: PartialYear
     target: Decimal
@@ -139,7 +140,7 @@ def progress(company, saves, context, state, revision):
         if not _matching_quarters(year, case.inventory):
             return None, "Verify all direct quarters through the latest 10-Q."
         base, target, rates = year_one(case)
-        return Progress(case.saved, case.filing, base, year, target, rates, inputs["fcf_margin"], inputs["wacc"],
+        return Progress(case.saved, case.filing, annual.start, base, year, target, rates, inputs["fcf_margin"], inputs["wacc"],
                         inputs["terminal_growth"], model["enterprise_value"]), ""
     except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError, RecursionError):
         return None, "Could not reconcile the annual model with the quarterly evidence."
@@ -202,6 +203,10 @@ def render_progress(st, companies, selected, history, root, revision, context, *
     st.html(view._wrap(view._table("Sales progress against saved DCF", cols, rows)))
     st.caption("Only consecutive original 10-Qs on the annual sales definition are added. No quarter is annualized. "
                "Select a company under Inspect a business to compare its next quarter with the remaining amount.")
+    if st.checkbox("Compare sales pace with the same point last year", key=_scope("sales-pace", revision)):
+        from src.holdings_sales_pace import render
+        render(st, available, selected, history, context, profile, root, revision)
+        return
     if st.checkbox("Can cash generation still support my saved DCF?", key=_scope("cash-progress", revision)):
         from src.holdings_dcf_cash import render as cash_progress
         cash_progress(st, companies, available, context, profile, revision)
