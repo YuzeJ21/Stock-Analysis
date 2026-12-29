@@ -94,7 +94,8 @@ def _disagrees(drivers, period, comparative):
     return False
 
 
-def _pair(source, checked, issuer, now):
+def annual_pair(source, checked, issuer, now):
+    """Verify the direct latest annual period and its adjacent comparative before checking any measure."""
     snapshot = latest_snapshot(source)
     scope = dict(ticker=issuer.ticker, sec_cik=issuer.sec_cik, profile_key="local")
     context = _validate_snapshot(snapshot, scope=scope)["context"]
@@ -122,6 +123,14 @@ def _pair(source, checked, issuer, now):
                             or _utc_timestamp(earlier["accepted_at"]) >= _utc_timestamp(anchor["accepted_at"]))
             or not earlier and old.accession != new.accession):
         return None, _PRIOR
+    return (old, new), ""
+
+
+def _pair(source, checked, issuer, now):
+    periods, issue = annual_pair(source, checked, issuer, now)
+    if issue:
+        return None, issue
+    old, new = periods
     metrics = [_metrics((p,)).get("cash_generation") for p in (old, new)]
     if not all(metrics) or metrics[0].definitions != metrics[1].definitions:
         return None, "Operating cash and PP&E need matching annual definitions."

@@ -42,6 +42,7 @@ class Outcome:
     required: float | None
     rejoin: Path | None
     cash: CashBasis | None = None
+    windows: tuple = ()
 
     @property
     def base(self):
@@ -171,6 +172,7 @@ def review(issuer, saves, inventory, check, status, now, *, state=None, revision
             return None, "Check annual sales, the repeated prior figure and other retained evidence."
         target = first["inputs"].get("assumed_enterprise_value")
         outcome = _outcome(before["saved_at"], original, current, progress, replay, target)
+        outcome = replace(outcome, windows=(first["annual"].duration, latest["annual"].duration))
         if revisions is not None:
             from src.holdings_annual_learning import trajectory
             revisions[issuer.ticker] = trajectory(candidates, first["annual"], outcome, checked)

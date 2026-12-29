@@ -149,6 +149,9 @@ def screen(st, root, profile, watchlist, selected, checks, now, prefix, choices,
     from src.holdings_priority_inbox import render_priorities
     render_priorities(st, root, profile, watchlist, selected, now, prefix)
     scope = _scope(prefix, "criteria", tuple(selected))
+    if st.checkbox("Which candidates cleared a sales target my holdings missed?", key=scope+"-annual"):
+        from src.holdings_candidate_outcomes import render as compare_outcomes
+        compare_outcomes(st, root, profile, watchlist, selected, checks, now, scope, summaries)
     if st.checkbox("How did candidates move when my portfolio fell short?", key=scope+"-shortfalls"):
         from src.holdings_candidate_shortfalls import render as render_shortfalls
         render_shortfalls(st, root, profile, [watchlist[key][0] for key in selected], checks, now, scope)
