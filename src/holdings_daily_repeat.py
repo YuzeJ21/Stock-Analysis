@@ -105,7 +105,7 @@ def _reviews(profile, root, versions, context, state, entries, *, only=None):
                 or "Inside · unflagged" not in (observed.locked, observed.before_close)):
             continue
         evidence = _scope(key, item.old, item.current, item.saved, result, case.saved, case.snapshot_sha256, observed)
-        yield Cue(key, lock.end, evidence, _scope(evidence, profile.revision)), observed, result, item
+        yield Cue(key, lock.end, evidence, _scope(evidence, profile.revision)), observed, result, item, case
 
 
 def discover(profile, root, versions, context, state, entries):
@@ -124,7 +124,7 @@ def render(st, target, profile, root, versions, context):
     if not found:
         st.warning("The holding, sales model, rule or filing evidence changed. Reopen this review from Daily.")
         return
-    cue, observed, result, item = found
+    cue, observed, result, item, case = found
     st.subheader(cue.title)
     st.text(f"At lock · {observed.locked}\nLast guidance recorded before quarter end · {observed.before_close}",
             width="stretch")
@@ -138,3 +138,5 @@ def render(st, target, profile, root, versions, context):
         for filing in (item.old, item.current):
             st.link_button(f"10-K · {filing['period_end']}", filing["source_url"], key=cue.receipt+filing["period_end"])
     detail(st, observed, cue.receipt)
+    from src.holdings_repeat_versions import render as revisions
+    revisions(st, cue, observed, result, item, case, versions[cue.key], context, profile.revision)
