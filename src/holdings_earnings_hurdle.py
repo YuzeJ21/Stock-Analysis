@@ -181,12 +181,20 @@ def _plan_bound(value, prefix="", suffix="", *, rounding=ROUND_CEILING):
 
 def _operating_requirements(cases, revenue, margin, shares):
     """Revenue and the diluted share count are both in millions. EPS is USD per share."""
-    revenue, margin, shares = _numbers(revenue, margin, shares)
+    return _operating_decimals(cases, *_numbers(revenue, margin, shares))
+
+
+def _operating_decimals(cases, revenue, margin, shares, *, earnings=None):
+    """Keep computed scenario inputs in Decimal through the half-cent comparison."""
+    if any(not v.is_finite() or abs(v) > Decimal("1e20") for v in (revenue, margin, shares)):
+        raise ValueError("Use finite numbers in the supported range.")
     if revenue <= 0 or shares <= 0:
         raise ValueError("Enter positive annual revenue and a positive weighted average diluted share count.")
     with localcontext() as context:
         context.prec = 60
-        earnings = revenue * margin / 100
+        # A demand shock supplies earnings directly. Reversing its repeating margin can change a half-cent tie.
+        if earnings is None:
+            earnings = revenue * margin / 100
         eps = earnings / shares
         rows = []
         for multiple, required, _ in cases:

@@ -73,11 +73,16 @@ def _beta_change(trend, day, limit):
 
 def risk_readings(rules, result, checks, benchmarks, *, now, confirmed, history=()):
     """Return a hit, miss or evidence gap for each enabled rule. No fallback thresholds."""
+    return risk_review(rules, result, checks, benchmarks, now=now, confirmed=confirmed, history=history)[0]
+
+
+def risk_review(rules, result, checks, benchmarks, *, now, confirmed, history=()):
+    """Return readings and the exact confirmed opening basket used to explain concentration."""
     if not rules:
-        return {}
+        return {}, None
     series, problem = current_mix_prices(result, checks, now, confirmed)
     if problem:
-        return {k: _reading(k, limit, None, problem) for k, limit in rules.items()}
+        return {k: _reading(k, limit, None, problem) for k, limit in rules.items()}, None
 
     values = stock_values(result["positions"])
     prior = previous_mix(history, result, checks, now) if {"largest", "top_two"} & rules.keys() else None
@@ -108,4 +113,4 @@ def risk_readings(rules, result, checks, benchmarks, *, now, confirmed, history=
             else:
                 value, context = None, next((issue for issue in issues if issue.startswith(fund)), issues[0])
             readings[key] = _reading(key, rules[key], value, context)
-    return readings
+    return readings, prior

@@ -194,7 +194,7 @@ def _joint_declines(st, profile, checks, now, names, as_of):
             st.html(view._wrap(view._table("Sessions behind the averages", headers, sessions)))
 
 
-def reviewed_business_groups(st, root, profile, summaries, keys, now, *, prefix, inputs, explanation):
+def reviewed_business_groups(st, root, profile, summaries, keys, now, *, prefix, inputs, explanation, exact=None):
     """Return selected versions, an empty tuple for all holdings or None while awaiting review."""
     from src.holdings_hypothesis_store import load_hypotheses
     from src.holdings_hypothesis_ui import _current_groups, _show_links
@@ -204,11 +204,12 @@ def reviewed_business_groups(st, root, profile, summaries, keys, now, *, prefix,
     try:
         rows, revision = load_hypotheses(root)
     except (OSError, ValueError, RecursionError):
-        st.caption("Shared assumptions unavailable. Showing all holdings.")
+        if exact is None:
+            st.caption("Shared assumptions unavailable. Showing all holdings.")
         return ()
     groups = _current_groups(rows, lambda q: _displayed_evidence(q, keys, summaries))
     available = {row.saved_at: row for row, _, matching in groups
-                 if row == matching and _utc_timestamp(row.saved_at) <= now}
+                 if row == matching and _utc_timestamp(row.saved_at) <= now and (exact is None or row == exact)}
     if not available:
         return ()
 
@@ -219,8 +220,9 @@ def reviewed_business_groups(st, root, profile, summaries, keys, now, *, prefix,
         return f"{names} · {row.question} · {when} UTC"
 
     scope = sha256(repr((revision, profile.revision, tuple(available))).encode()).hexdigest()[:24]
-    selected = st.multiselect("Focus on a shared business assumption", tuple(available), format_func=describe,
-                              placeholder="All holdings", key=prefix + "-groups-" + scope)
+    selected = tuple(available) if exact else st.multiselect(
+        "Focus on a shared business assumption", tuple(available), format_func=describe,
+        placeholder="All holdings", key=prefix + "-groups-" + scope)
     if not selected:
         return ()
     chosen = [available[stamp] for stamp in selected]

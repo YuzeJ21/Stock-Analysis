@@ -927,6 +927,191 @@ def test_portfolio_limits_stay_separate_and_failed_checks_do_not_look_clear(tmp_
     app.run()
     assert not app.exception and "42.84%" not in _daily(app)
     assert "Unavailable" in _daily(app) and "Top two weights" in _daily(app)
+    assert not any(b.key == "hp-daily-risk" for b in app.button)
+
+
+def _risk_review(app):
+    assert not app.exception
+    return next((node.proto.body for node in app.get("html")
+                 if 'aria-label="Limits opened from Daily research"' in node.proto.body), "")
+
+
+def test_daily_risk_rechecks_the_actual_limit_across_stress_changes_and_navigation(tmp_path, sheet, portfolio):
+    tracked, checks = portfolio
+    profile = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    holdings_alert_rules.save_rules(tmp_path, profile.revision, None, {"largest": "40", "top_two": "90"},
+                                    {KEY: (None, "25")})
+    saved = holdings_alert_rules.load_rules(tmp_path)
+    app = _open(tmp_path)
+    app.button(key="hp-daily-risk").click().run()
+    table = _risk_review(app)
+    assert app.radio(key="hp-section").value == "Stress test"
+    assert "Still above" in table and "TEST" in table and "42.84%" in table
+    assert "Top two" not in table and "P/E" not in table
+    app.slider(key="hp-shock").set_value(-80).run()
+    assert _risk_review(app) == table
+    # A lower verified close for the leading holding puts the same limit back in range.
+    last = checks[sheet.positions[-1].identity]
+    last["close"] = last["closes"][-1][1] * 0.75
+    last["closes"][-1] = (last["close_date"], last["close"])
+    app.run()
+    assert "Now within limit" in _risk_review(app) and "42.84%" not in _risk_review(app)
+    app.radio(key="hp-section").set_value("Overview").run()
+    assert not any(b.key == "hp-daily-risk" for b in app.button)
+    app.radio(key="hp-section").set_value("Stress test").run()
+    assert not _risk_review(app)
+    assert holdings_alert_rules.load_rules(tmp_path) == saved
+    assert load_position_profile("local", tracked, project_root=tmp_path) == profile
+
+
+def test_daily_concentration_reranks_prices_alone_before_using_recorded_shares(tmp_path, sheet, portfolio):
+    from test_holdings_risk_mix import _weight_rows
+
+    tracked, checks = portfolio
+    old = sheet.positions
+    for p in old:
+        price = 200 if p == old[2] else 100
+        checks[p.identity].update(closes=[("2026-12-14", 100), ("2026-12-15", price)], close=price)
+    save_positions("local", tracked, old, as_of="2026-12-14", project_root=tmp_path)
+    latest = save_positions("local", tracked, (*old[:-1], replace(old[-1], shares=8)), as_of="2026-12-15",
+                            project_root=tmp_path)
+    holdings_alert_rules.save_rules(tmp_path, latest.revision, None, {"largest": "46.15", "top_two": "75"}, {})
+    app = _open(tmp_path)
+    app.button(key="hp-daily-risk").click().run()
+    assert "Still above" in _risk_review(app)
+    label = "Concentration at the last two closes"
+    rows = _weight_rows(_html(app), label)
+    assert rows == [
+        ["Largest · 46.15%", "TEST · 40.00% · Within", "SAMP · 46.15% · Within", "TEST · 47.06% · Above"],
+        ["Top two · 75%", "TEST + SAMP · 70.00% · Within", "SAMP + TEST · 76.92% · Above",
+         "TEST + SAMP · 82.35% · Above"]]
+    moves = _weight_rows(_html(app), "Stock weight changes since the prior close")
+    assert len(moves) == 4
+    assert ["TEST", "More", "40.00%", "−9.23 pp", "+16.29 pp", "47.06%", "+7.06 pp"] in moves
+    assert ["SAMP", "Unchanged", "30.00%", "+16.15 pp", "−10.86 pp", "35.29%", "+5.29 pp"] in moves
+    checks[old[0].identity]["closes"].pop(0)
+    app.run()
+    assert "Still above" in _risk_review(app) and not _weight_rows(_html(app), label)
+    assert not _weight_rows(_html(app), "Stock weight changes since the prior close")
+    assert any("prior close" in c.value and "unavailable" in c.value for c in app.caption)
+    assert load_position_profile("local", tracked, project_root=tmp_path) == latest
+
+
+def test_risk_review_applies_only_rechecked_business_links_and_counts_shared_names_once(
+        tmp_path, sheet, portfolio, monkeypatch):
+    from src import holdings_hypothesis_store as store
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_risk_mix import _weight_rows
+
+    tracked, checks = portfolio
+    profile = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    first, second, third, fourth = [p.identity for p in profile.positions]
+    for key, check in checks.items():
+        price = 200 if key == third else 100
+        check.update(closes=[("2026-12-14", 100), ("2026-12-15", price)], close=price)
+    holdings_alert_rules.save_rules(tmp_path, profile.revision, None, {"largest": "45"}, {})
+    notes = {k: _summary("Data center demand grew.") for k in checks}
+    reads = []
+
+    def disclosures(*args, **kwargs):
+        reads.append(1)
+        return notes, []
+
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", disclosures)
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes.keys(), notes)
+    for n, keys in enumerate(((first, third), (second, third))):
+        stamp = _NOW - timedelta(days=3 - n)
+        monkeypatch.setattr(store, "_now", lambda stamp=stamp: stamp)
+        links = tuple(store.HypothesisLink(*k, "Private role", "Sales fall.", evidence[k]) for k in keys)
+        store.save_hypothesis(tmp_path, question, f"Demand case {n}", links, profile_revision=profile.revision,
+                              revision=store.load_hypotheses(tmp_path)[1])
+    monkeypatch.setattr(store, "_now", lambda: _NOW)
+    saved = store.load_hypotheses(tmp_path)
+    app = _open(tmp_path)
+    reads.clear()
+    app.button(key="hp-daily-risk").click().run()
+    assert _risk_review(app) and not reads
+    next(c for c in app.checkbox if c.label == "Check shared assumptions behind these weights").check().run()
+    assert not app.exception and reads and not any("Private role" in t.value for t in app.text)
+    chooser = next(m for m in app.multiselect if m.label == "Focus on a shared business assumption")
+    chooser.set_value([r.saved_at for r in saved[0]]).run()
+
+    def rows():
+        assert not app.exception
+        return _weight_rows(_html(app), "Weight of reviewed business links")
+
+    assert not rows() and any("Private role" in t.value for t in app.text)
+    next(c for c in app.checkbox if c.label.startswith("I reviewed the business links")).check().run()
+    assert len(rows()) == 4
+    assert rows()[-2] == ["All selected", "FICT, MOCK, SAMP", "60.00%", "+9.23 pp", "0.00 pp", "69.23%"]
+    assert rows()[-1] == ["Other stocks", "TEST", "40.00%", "−9.23 pp", "0.00 pp", "30.77%"]
+    checks[fourth]["closes"][0] = ("2026-12-14", 105)
+    app.run()
+    assert not rows() and "Still above" in _risk_review(app)
+    next(c for c in app.checkbox if c.label.startswith("I reviewed the business links")).check().run()
+    assert rows()[-2][2] == "58.82%"
+    checks[third]["filing_comparison_incomplete"] = True
+    app.run()
+    assert not rows() and "Still above" in _risk_review(app)
+    assert not any("Private role" in t.value for t in app.text)
+    checks[third]["filing_comparison_incomplete"] = False
+    app.run()
+    assert not rows()
+    next(m for m in app.multiselect if m.label == "Focus on a shared business assumption").set_value(
+        [r.saved_at for r in saved[0]]).run()
+    assert not rows()
+    next(c for c in app.checkbox if c.label.startswith("I reviewed the business links")).check().run()
+    assert rows()[-2][2] == "58.82%"
+    notes[third] = _summary("Data center demand fell.")
+    app.run()
+    assert not rows() and not any("Private role" in t.value for t in app.text)
+    assert store.load_hypotheses(tmp_path) == saved
+
+
+def test_risk_handoff_rejects_changed_rules_positions_and_unavailable_closes(tmp_path, sheet, portfolio):
+    tracked, checks = portfolio
+    profile = save_positions("local", tracked, sheet.positions, as_of="2026-12-14", project_root=tmp_path)
+    holdings_alert_rules.save_rules(tmp_path, profile.revision, None, {"largest": "30"}, {})
+    app = _open(tmp_path)
+    checks[KEY]["last_split"] = str(_NOW.date())
+    app.button(key="hp-daily-risk").click().run()
+    assert "Unavailable" in _risk_review(app) and "42.84%" not in _risk_review(app)
+    checks[KEY]["last_split"] = None
+    app.radio(key="hp-section").set_value("Overview").run()
+    revision = holdings_alert_rules.load_rules(tmp_path)[2]
+    holdings_alert_rules.save_rules(tmp_path, profile.revision, revision, {"largest": "35"}, {})
+    app.button(key="hp-daily-risk").click().run()
+    assert not _risk_review(app) and any("limit changed" in w.value for w in app.warning)
+    app.radio(key="hp-section").set_value("Overview").run()
+    save_positions("local", tracked, sheet.positions[1:], as_of="2026-12-14", project_root=tmp_path)
+    app.button(key="hp-daily-risk").click().run()
+    assert not _risk_review(app) and any("limit changed" in w.value for w in app.warning)
+    app.run()
+    assert not _risk_review(app) and not any("limit changed" in w.value for w in app.warning)
+
+
+def test_risk_handoff_opens_only_current_beta_and_respects_manual_collapse(tmp_path, sheet, portfolio, monkeypatch):
+    from test_holdings_beta import HISTORY
+
+    tracked, checks = portfolio
+    funds = {"SPY": [(d, 100 + i % 5) for i, d in enumerate(HISTORY)]}
+    monkeypatch.setattr(holdings_review_ui, "benchmark_review", lambda **kw: (funds, ()))
+    for p in sheet.positions:
+        checks[p.identity].update(closes=funds["SPY"].copy(), close=funds["SPY"][-1][1])
+    profile = save_positions("local", tracked, sheet.positions, as_of=HISTORY[-1], project_root=tmp_path)
+    holdings_alert_rules.save_rules(tmp_path, profile.revision, None, {"spy_beta": "0.75", "qqq_beta": "1"}, {})
+    app = _open(tmp_path)
+    app.button(key="hp-daily-risk").click().run()
+    assert "beta vs SPY" in _risk_review(app) and "QQQ" not in _risk_review(app)
+    assert app.checkbox(key="hp-beta").value
+    app.checkbox(key="hp-beta").uncheck().run()
+    assert _risk_review(app) and not app.checkbox(key="hp-beta").value
+    app.radio(key="hp-section").set_value("Overview").run()
+    funds.clear()
+    app.button(key="hp-daily-risk").click().run()
+    assert "Unavailable" in _risk_review(app) and not app.checkbox(key="hp-beta").value
 
 
 def test_rollover_and_missing_calendar_do_not_turn_old_events_into_new_ones(tmp_path, sheet, portfolio, monkeypatch):

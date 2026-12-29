@@ -92,7 +92,7 @@ def _quantity_change(name, opening, latest):
     return "Unchanged" if old == new else "More" if new > old else "Fewer"
 
 
-def _weight_changes(opening, latest, repriced, closing):
+def _weight_changes(opening, latest, repriced, closing, *, window="over 21 sessions"):
     """Reprice the entire opening basket first. Each step has its own stock-value denominator."""
     baskets = (_values_at(opening, 0), repriced, closing)
     rows = [(name, _quantity_change(name, opening, latest), *_weight_steps(baskets, {name}))
@@ -102,7 +102,7 @@ def _weight_changes(opening, latest, repriced, closing):
             '<small>First apply closing prices to the opening shares. Then switch to the latest share counts '
             'at those prices. Even a stock with unchanged shares can lose weight when other positions grow. '
             'The effects add to the change in percentage points before rounding.</small>'
-            '<div class="hp-trend">' + view._table("Stock weight changes over 21 sessions", columns, rows)
+            '<div class="hp-trend">' + view._table(f"Stock weight changes {window}", columns, rows)
             + '</div></details>')
 
 
@@ -1365,3 +1365,8 @@ def render_holdings_risk(st, result, *, confirmed, sources=(), opening_window=No
 
             render_beta(st, result, checks, benchmarks, now=now, label=label, sources=sources,
                         opening_window=opening_window, confirmed=confirmed)
+        if (benchmarks is not None and len(rows) > 1
+                and st.checkbox("Which holdings fell short together after adjusting for a fund?", key="hp-adjusted")):
+            from src.holdings_adjusted_moves import render_adjusted
+
+            return render_adjusted(st, result, checks, benchmarks, now=now, label=label, sources=sources)

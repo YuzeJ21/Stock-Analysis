@@ -233,7 +233,7 @@ def _portfolio_share_counts(st, changes, values, widget_key):
                            key=f"{widget_key}-diluted-{cik}")
 
 
-def render_operating_plan_review(st, changes, selected, values, *, widget_key):
+def render_operating_plan_review(st, changes, selected, values, *, widget_key, pre_filing=False):
     """Keep exit sales, margin and diluted shares fixed as the EPS hurdle changes."""
     eligible = {key: c for key, c in changes.items() if isinstance(c.plan, OperatingHurdle)}
     if not eligible or not st.checkbox("Compare my operating plans with both EPS targets", key=widget_key):
@@ -263,8 +263,9 @@ def render_operating_plan_review(st, changes, selected, values, *, widget_key):
             rows.append((key[0], change.end, _multiple(multiple), scenario_dollars(eps), scenario_dollars(target),
                          initial, latest, f"{start} → {end}",
                          margin, scenario_rate(needed - Decimal(str(inputs[1])), " pp")))
-    st.caption(f"Comparable operating plans for {len(shortfalls)} of {len(selected)} selected holdings. "
-               "Only the latest saved version of each plan qualifies.")
+    scope = ("Using the last plan saved before SEC acceptance." if pre_filing
+             else "Only the latest saved version of each plan qualifies.")
+    st.caption(f"Comparable operating plans for {len(shortfalls)} of {len(selected)} selected holdings. {scope}")
     if not rows:
         return {}
     for count, label in ((2, "Below both EPS targets"), (1, "Below one EPS target")):
@@ -806,8 +807,8 @@ def _operating_drivers(st, pairs):
                        "Effects add to the change in modeled EPS before rounding.")
 
 
-def _operating_revisions(st, pairs, values):
-    """For verified consecutive plans, change the business first and the EPS requirement second."""
+def _operating_revisions(st, pairs, values, *, pre_filing=False):
+    """For two verified plans, change the business first and the EPS requirement second."""
     rows, above, below, target_only = [], {}, {}, {}
     changed = []
     for earlier, latest in pairs:
@@ -836,7 +837,9 @@ def _operating_revisions(st, pairs, values):
         return
     columns = ("Holding", "Exit P/E", "Plan EPS", "Required EPS", "Earlier gap", "New business inputs only",
                "Revised gap", "Plan vs target")
-    st.html(view._wrap(view._table("EPS gaps under consecutive operating plans", columns, rows)))
+    title = ("EPS gaps under the pre-filing and selected later plans" if pre_filing
+             else "EPS gaps under consecutive operating plans")
+    st.html(view._wrap(view._table(title, columns, rows)))
     st.caption("Both plans use the same checked close and exit date. Gap is modeled EPS minus required EPS. "
                "First change sales, margin and diluted shares at the earlier target. Then apply the revised target. "
                "Gaps under half a cent in magnitude are Near. These are changes to your assumptions.")
@@ -886,7 +889,7 @@ def _revision_review(st, displayed, previous, issuers, history, inventories, che
     render_revision_pairs(st, verified, selected, values)
 
 
-def render_revision_pairs(st, verified, selected, values):
+def render_revision_pairs(st, verified, selected, values, *, pre_filing=False):
     """Replay two verified plans against a single close, EPS basis and remaining horizon."""
     rows, effects, removed = [], [], {}
     operating = []
@@ -914,12 +917,14 @@ def render_revision_pairs(st, verified, selected, values):
             st.caption(f"{plan.ticker} · Only the combined revision is shown. The first step exceeds the supported range.")
     if verified:
         st.caption(f"Comparable revisions for {len(verified)} of {len(selected)} selected holdings.")
-    _operating_revisions(st, operating, values)
+    _operating_revisions(st, operating, values, pre_filing=pre_filing)
     if rows:
         _revision_summary(st, {key[0]: cases for key, cases in removed.items()}, values)
         columns = ("Holding", "Exit P/E", "Earlier at save", "Earlier now", "Revised now", "Revision alone",
                    "Net change", "vs earlier save")
-        st.html(view._wrap(view._table("Required growth under consecutive valuation plans", columns, rows)))
+        title = ("Required growth under the pre-filing and selected later plans" if pre_filing
+                 else "Required growth under consecutive valuation plans")
+        st.html(view._wrap(view._table(title, columns, rows)))
         st.caption("Both plans use the same latest close, annual EPS and time remaining. Revision alone compares "
                    "the two plans today. Net change compares the revised requirement with the earlier one at save. "
                    "Lower and higher exit multiples are paired separately. Changes are in percentage points.")

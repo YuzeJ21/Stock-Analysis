@@ -1676,6 +1676,182 @@ def test_challenge_handles_prior_losses_equalities_and_no_sales():
     assert not _margin_test(loss, MatchedEstimate(replace(ENTRY, basis="Revenues"), Decimal(0)), Decimal(-2))
 
 
+def test_due_question_rechecks_the_exact_shared_test_and_preserves_missing_evidence(
+        tmp_path, portfolio, review, monkeypatch):
+    from datetime import datetime
+    from src import holdings_filing_followups as tasks, holdings_intelligence, holdings_test_review_store as memory
+    from src import holdings_hypothesis_store as store
+    from src.holdings_drivers import _displayed_evidence
+    from test_holdings_drivers import _summary
+    from test_holdings_expectations import _linked_filing_forecast
+    from test_holdings_risk_mix import _weight_rows
+    from test_online_research_tools import reseal_inventory
+
+    tracked, checks = portfolio
+    previous = load_position_profile("local", tracked, project_root=tmp_path)
+    profile = save_positions("local", tracked, previous.positions, as_of=previous.as_of, project_root=tmp_path)
+    first, second, _, fourth = [p.identity for p in profile.positions]
+    for check in checks.values():
+        check["close"] = 100
+        check["closes"][-1] = (check["close_date"], 100)
+    notes = {k: _summary("Data center demand grew.") for k in checks}
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: (notes, []))
+    question = "Infrastructure spending across holdings"
+    evidence = _displayed_evidence(question, notes.keys(), notes)
+    entry, old, _, _, _ = _linked_filing_forecast(monkeypatch)
+    monkeypatch.setattr(store, "_now", lambda: datetime.fromisoformat("2025-06-15T00:00:00+00:00"))
+    links = tuple(store.HypothesisLink(*k, "Supplier.", "Revenue falls YoY.", evidence[k]) for k in (first, second))
+    hypothesis = store.save_hypothesis(tmp_path, question, "Orders fell.", links, profile_revision=profile.revision,
+                                       revision=None)
+    monkeypatch.setattr(store, "_now", lambda: _NOW)
+    dated = memory.ScheduledFilingReview(**{**vars(old), "hypothesis_at": hypothesis.saved_at}, review_by="2025-11-15")
+    ref = memory.filing_reference(dated, hypothesis)
+    item = tasks.FilingTask(ref, dated, hypothesis, (), None)
+    monkeypatch.setattr(tasks, "filing_tasks", lambda *a: (item,))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations",
+                        lambda *a: (replace(entry, filing_review_ref=ref),))
+    raw = review[1][first]
+    stamp = checks[first]["filing_success_at"]
+    review[1][first] = reseal_inventory(json.loads(json.dumps(raw).replace(raw["observed_at"], stamp)))
+    app = _open(tmp_path)
+
+    def choose(label):
+        next(c for c in app.checkbox if c.label.startswith(label)).check().run()
+        assert not app.exception
+
+    def rows(title="Holdings linked to this filing question"):
+        assert not app.exception
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), title)
+
+    choose("Review FICT filing follow-up")
+    assert rows("First linked forecast quarter") and not rows()
+    choose("Review holdings linked to this question")
+    assert not rows()
+    choose("I reviewed the business links")
+    assert rows() == [["Reviewed company", "FICT", "10.00%"], ["Other linked stocks", "MOCK", "20.00%"],
+                      ["Outside this link", "SAMP, TEST", "70.00%"]]
+    assert rows("Evidence by shared assumption")[0][1:] == ["—", "FICT · 10.00%", "—", "MOCK · 20.00%"]
+    assert any("Revenue rose YoY" in t.value and "2025-09-30" in t.value for t in app.text)
+    assert not any("MOCK" in b.label and "10-Q" in b.label for b in app.get("link_button"))
+    checks[fourth]["close"] = 150
+    checks[fourth]["closes"][-1] = (checks[fourth]["close_date"], 150)
+    app.run()
+    assert not rows() and rows("First linked forecast quarter")
+    choose("I reviewed the business links")
+    assert rows()[1][-1] == "16.67%"
+    checks[second]["filing_comparison_incomplete"] = True
+    app.run()
+    assert not rows() and rows("First linked forecast quarter")
+    assert not any(c.label.startswith("I reviewed the business links") for c in app.checkbox)
+    checks[second]["filing_comparison_incomplete"] = False
+    notes[second] = _summary("Data center demand declined.")
+    app.run()
+    assert not rows() and not any(c.label.startswith("I reviewed the business links") for c in app.checkbox)
+    notes[second] = notes[first]
+    checks[fourth]["price_status"] = "stale"
+    app.run()
+    choose("I reviewed the business links")
+    assert not rows() and rows("Evidence by shared assumption")[0][1:] == ["—", "FICT", "—", "MOCK"]
+    revised = (links[0], replace(links[1], test="Revenue rises YoY."))
+    store.save_hypothesis(tmp_path, question, hypothesis.event, revised, profile_revision=profile.revision,
+                          revision=store.load_hypotheses(tmp_path)[1])
+    app.run()
+    assert not rows("Evidence by shared assumption") and rows("First linked forecast quarter")
+    assert not any(c.label.startswith("I reviewed the business links") for c in app.checkbox)
+
+
+def test_due_review_checks_the_first_linked_forecast_and_resets_approval_if_evidence_changes(
+        tmp_path, portfolio, review, monkeypatch):
+    from src import holdings_filing_followups as tasks, holdings_intelligence, holdings_test_review_store as memory
+    from src import holdings_operating_test
+    from src.holdings_measure_guidance import measure_reference
+    from test_holdings_business_store import READING, _outlook
+    from test_holdings_expectations import _linked_filing_forecast
+    from test_holdings_risk_mix import _weight_rows
+    from test_online_research_tools import reseal_inventory
+
+    entry, old, _, _, hypothesis = _linked_filing_forecast(monkeypatch)
+    dated = memory.ScheduledFilingReview(**vars(old), review_by="2025-11-15")
+    ref = memory.filing_reference(dated, hypothesis)
+    item = tasks.FilingTask(ref, dated, hypothesis, (), None)
+    guide = replace(_outlook(), start=entry.start, end=entry.end, published="2025-07-15",
+                    saved_at="2025-07-16T15:00:00Z")
+    readings = [replace(READING, start=entry.start, end=entry.end, amount="2.5", published="2025-11-04",
+                        saved_at="2025-11-05T12:00:00Z", excerpt="Net deposits totaled 2.5 million USD.")]
+    monkeypatch.setattr(holdings_operating_test, "operating_evidence", lambda *a, **kw: ((guide,), tuple(readings)))
+    entry = replace(entry, filing_review_ref=ref, measure_ref=measure_reference(guide), measure_rule="range",
+                    low_usd="9", high_usd="14", reason="Net deposits remain near zero.")
+    later = replace(entry, start="2026-01-01", end="2026-03-31", saved_at="2025-11-05T13:00:00Z",
+                    filing_change="Later estimate.", review_by="2026-05-01")
+    saved = [later, replace(entry, filing_review_ref="e"*64, filing_change="Different review."),
+             replace(entry, saved_at="2025-07-01T13:00:00Z", filing_change="Predates review."),
+             replace(entry, sec_cik="0000005678", filing_change="Different issuer."), entry]
+    monkeypatch.setattr(tasks, "filing_tasks", lambda *a: (item,))
+    monkeypatch.setattr(holdings_intelligence, "overview_expectations", lambda *a: tuple(saved))
+    tracked, checks = portfolio
+    previous = load_position_profile("local", tracked, project_root=tmp_path)
+    save_positions("local", tracked, previous.positions, as_of=previous.as_of, project_root=tmp_path)
+    for check in checks.values():
+        check["price_status"] = "stale"
+    app = _open(tmp_path)
+
+    def control(group, label):
+        assert not app.exception
+        return next(c for c in group if c.label.startswith(label))
+
+    def rows():
+        assert not app.exception
+        return _weight_rows("".join(h.proto.body for h in app.get("html")), "First linked forecast quarter")
+
+    assert not rows() and not any(old.next_test in t.value for t in app.text)
+    control(app.checkbox, "Review FICT filing follow-up").check().run()
+    assert not rows() and any("current matching 10-Q" in c.value for c in app.caption)
+    assert not any("My operating test" in t.value for t in app.text)
+    raw = review[1][KEY]
+    stamp = checks[KEY]["filing_success_at"]
+    review[1][KEY] = reseal_inventory(json.loads(json.dumps(raw).replace(raw["observed_at"], stamp)))
+    app.run()
+    assert rows() == [["FICT", "2025-09-30", "Net income", "$8.00", "$10.00", "$13.00", "$5.00", "$3.00",
+                       "$2.00 closer"]]
+    assert any("Review condition met" in c.value and "2025-11-03" in c.value for c in app.caption)
+    assert any(entry.filing_change in t.value for t in app.text)
+    assert not any(e.filing_change in t.value for t in app.text for e in saved[:-1])
+    assert any(b.label.startswith("FICT · Follow-up 10-Q") and "000000123425000003" in b.proto.url
+               for b in app.get("link_button"))
+    assert not any("valuation saved before" in c.label for c in app.checkbox)
+    assert any("My operating test · Net deposits" in t.value and "Condition missed" in t.value for t in app.text)
+    assert any("inside your range even though" in c.value for c in app.caption)
+    assert any("Inspect FICT source · 2025-11-04" in b.label and b.proto.url == readings[0].source
+               for b in app.get("link_button"))
+    control(app.text_input, "What did you learn about FICT?").input("Volume still unclear.").run()
+    control(app.selectbox, "Next step for FICT").select("Finish follow-up").run()
+    control(app.checkbox, "I reviewed this FICT follow-up").check().run()
+    assert not control(app.button, "Save FICT follow-up").disabled
+    readings.append(replace(readings[0], amount="-2", excerpt="Correction to negative two million.",
+                            saved_at="2025-11-06T12:00:00Z"))
+    app.run()
+    assert rows() and control(app.button, "Save FICT follow-up").disabled
+    assert any("Latest correction · Missed → Met" in c.value for c in app.caption)
+    assert not any("inside your range even though" in c.value for c in app.caption)
+    control(app.checkbox, "I reviewed this FICT follow-up").check().run()
+    readings.append(replace(readings[-1], unit="USD", saved_at="2025-11-07T12:00:00Z"))
+    app.run()
+    assert rows() and control(app.button, "Save FICT follow-up").disabled
+    assert any("My operating test" in t.value and "Basis changed" in t.value for t in app.text)
+    control(app.checkbox, "I reviewed this FICT follow-up").check().run()
+    checks[KEY]["filing_comparison_incomplete"] = True
+    app.run()
+    assert not rows() and control(app.button, "Save FICT follow-up").disabled
+    assert not any("My operating test" in t.value for t in app.text)
+    assert not any(b.label.startswith("FICT · Follow-up 10-Q") for b in app.get("link_button"))
+    assert any(old.next_test in t.value for t in app.text)
+    checks[KEY]["filing_comparison_incomplete"] = False
+    saved.pop()
+    app.run()
+    assert not rows() and any(later.filing_change in t.value for t in app.text)
+    assert not any("Review condition met" in c.value for c in app.caption)
+
+
 def test_filing_review_feedback_follows_only_the_selected_verified_result(tmp_path, portfolio, review, monkeypatch):
     from src import holdings_intelligence
     from test_holdings_expectations import _linked_filing_forecast

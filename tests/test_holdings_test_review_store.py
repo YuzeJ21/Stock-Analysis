@@ -35,6 +35,115 @@ def owner(tmp_path, monkeypatch):
     return tracked, profile, row, options, _path(tmp_path).with_name(store._FILE)
 
 
+def test_dated_filing_reviews_preserve_prior_forecast_links_and_validate_the_eastern_day(tmp_path, owner):
+    from dataclasses import asdict
+
+    _, _, row, _, path = owner
+    args = (row.saved_at, *A.identity, "a"*64, NOTE, "2026-06-03T01:00:00Z", "2026-05-14T12:00:00Z",
+            "First pair.", "Check bookings.")
+    original = store.FilingReview(*args)
+    reference = sha256(_json((asdict(original), asdict(row)))).hexdigest()
+    assert "review_by" not in asdict(original)
+    path = path.with_name("local.business-filing-reviews.json")
+
+    def packet(schema, entries):
+        body = dict(schema=schema, entries=entries)
+        path.write_bytes(_json(dict(body, sha256=sha256(_json(body)).hexdigest())) + b"\n")
+        path.chmod(0o600)
+
+    packet("business-filing-reviews-v1", [asdict(original)])
+    assert store.filing_review_index(tmp_path)[reference] == (original, row)
+    dated = store.ScheduledFilingReview(*args, "2026-06-02")
+    assert store.filing_reference(dated, row) != reference
+    for invalid in ("2026-06-01", "2026-02-29", "20260604", "", None):
+        with pytest.raises(ValueError):
+            replace(dated, review_by=invalid)
+    with pytest.raises(ValueError):
+        replace(dated, next_test="")
+    later = replace(dated, evidence_sha256="b"*64, saved_at="2026-06-03T02:00:00Z")
+    entries = [asdict(original), asdict(later)]
+    packet("business-filing-reviews-v2", entries)
+    assert store.load_filing_reviews(tmp_path)[0] == (original, later)
+    assert store.filing_review_index(tmp_path)[reference] == (original, row)
+    packet("business-filing-reviews-v1", entries)
+    with pytest.raises(ValueError):
+        store.load_filing_reviews(tmp_path)
+
+
+def test_filing_follow_up_requires_a_current_owner_and_open_due_parent_at_write_and_recovery(
+        tmp_path, owner, monkeypatch):
+    from dataclasses import asdict
+    from src import holdings_filing_followups as tasks
+    from src.local_profile_recovery import _verify_positions
+
+    tracked, profile, row, _, path = owner
+    review = store.ScheduledFilingReview(row.saved_at, *A.identity, "a"*64, NOTE, "2026-05-22T16:00:00Z",
+                                         "2026-05-14T12:00:00Z", "First pair.", "Check bookings.", "2026-06-04")
+    filing = path.with_name(store._FILINGS[0])
+    body = dict(schema="business-filing-reviews-v2", entries=[asdict(review)])
+    filing.write_bytes(_json(dict(body, sha256=sha256(_json(body)).hexdigest())) + b"\n")
+    filing.chmod(0o600)
+    original = filing.read_bytes()
+    action = path.with_name(tasks._FILE)
+    task, = tasks.filing_tasks(tmp_path, profile, NOW)
+    clock = [NOW]
+    monkeypatch.setattr(store, "_now", lambda: clock[0])
+
+    def commit(item=task, note="Check again.", due="2026-06-06", revision=profile.revision):
+        return tasks.save_follow_up(tmp_path, item, revision, note, due)
+
+    clock[0] = NOW - timedelta(hours=9)
+    with pytest.raises(ValueError):
+        commit()
+    clock[0] = NOW
+    for change in (dict(due="2026-06-04"), dict(due="invalid"), dict(note=""), dict(revision=None),
+                   dict(item=replace(task, reference="f"*64)),
+                   dict(item=replace(task, review=replace(review, next_test="Changed.")))):
+        with pytest.raises(ValueError):
+            commit(**change)
+    assert not action.exists()
+    from src import holdings_operating_test
+    from test_holdings_expectations import ENTRY
+    entry = replace(ENTRY, ticker=A.ticker, sec_cik=A.sec_cik, filing_review_ref=task.reference,
+                    filing_change="Check volumes.", measure_ref="e"*64, measure_rule="floor", reason="Volumes fell.")
+    with monkeypatch.context() as patch:
+        def corrected(entries, root, *, now, directory):
+            assert tuple(entries) == (entry,) and directory is not None and now == NOW
+            return {entry: object()}
+
+        patch.setattr(holdings_operating_test, "operating_tests", corrected)
+        with pytest.raises(ValueError):
+            tasks.save_follow_up(tmp_path, task, profile.revision, "Needs more work.", "", operating={entry: None})
+    assert not action.exists()
+    commit()
+    before = action.read_bytes()
+    assert action.stat().st_mode & 0o777 == 0o600
+    clock[0] += timedelta(days=2)
+    with pytest.raises(ValueError):
+        commit(due="")
+    assert action.read_bytes() == before
+    current, = tasks.filing_tasks(tmp_path, profile, clock[0])
+    assert current.due == "2026-06-06" and current.history[0].note == "Check again."
+    commit(item=current, note="No longer comparable.", due="")
+    finished, = tasks.filing_tasks(tmp_path, profile, clock[0])
+    assert not finished.due and len(finished.history) == 2
+    clock[0] += timedelta(seconds=1)
+    with pytest.raises(ValueError):
+        commit(item=finished, due="")
+    assert filing.read_bytes() == original and _load(tmp_path, tracked) == profile
+    _verify_positions(tmp_path)
+    packet = json.loads(action.read_bytes())
+    del packet["sha256"]
+    earlier, last = packet["entries"]
+    for entries in ([earlier, dict(last, reference="b"*64)],
+                    [earlier, last, dict(last, saved_at=clock[0].isoformat())],
+                    [earlier, dict(last, saved_at=(NOW + timedelta(hours=1)).isoformat())]):
+        packet["entries"] = entries
+        action.write_bytes(_json(dict(packet, sha256=sha256(_json(packet)).hexdigest())) + b"\n")
+        with pytest.raises(ValueError):
+            _verify_positions(tmp_path)
+
+
 def test_kpi_review_checks_the_rule_time_and_version_and_never_clears_a_wording_review(
         tmp_path, owner, monkeypatch):
     from src import holdings_kpi_review as kpis

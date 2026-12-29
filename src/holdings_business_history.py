@@ -433,6 +433,7 @@ def _show_unit_bridge(st, sources, scope, annual, previous, *, replays=()):
     with localcontext() as ctx:
         ctx.prec = 80
         _unit_tables(st, result, prior, replays)
+    return result
 
 
 def _flat_dollars(bridge):
@@ -523,7 +524,7 @@ def _unit_tables(st, result, prior, replays):
     st.caption("The two comparisons can share a quarter. Read each change separately.")
 
 
-def _compare(st, company, key, metric, names, scope):
+def _compare(st, company, key, metric, names, scope, *, root, guides, now):
     if len(names) < 2:
         return
     second = st.selectbox("Compare with another measure", [m for m in names if m != metric], index=None,
@@ -550,7 +551,11 @@ def _compare(st, company, key, metric, names, scope):
         readings = {(r.metric, r.end): r for r in company if r.metric in (metric, second) and r.end <= end}
         _show_balance_change(st, readings.values(), end, scope)
     _show_margin_bridge(st, pairs[index][1], scope, annual, history=history)
-    _show_unit_bridge(st, pairs[index][1], scope, annual, history[0] if history else ())
+    sources = pairs[index][1]
+    bridge = _show_unit_bridge(st, sources, scope, annual, history[0] if history else ())
+    if bridge and index == 0 and bridge.periods[-1].dollars > 0:
+        from src.holdings_unit_targets import render_targets
+        render_targets(st, root, bridge, sources, guides, now, _scope(scope, sources, annual))
 
 
 def _show_source(st, row, version):
@@ -1074,7 +1079,7 @@ def render_business_history(st, issuers, profile, root, now):
         metric = chosen
         scope = _scope(scope, metric)
         if active:
-            _compare(st, company, key, metric, actual_names, scope)
+            _compare(st, company, key, metric, actual_names, scope, root=root, guides=guides, now=now)
             selected = _history(st, active, scope)
     versions = [g for g in guides if g.metric == metric]
     if versions:

@@ -23,7 +23,7 @@ from src.online_research_context_store import MAX_SNAPSHOTS_PER_SCOPE, list_rese
 from src.personal_research_list import _workbench_query, latest_saved_filing_inventory
 
 
-_SECTIONS = ("Overview", "Performance", "Stress test", "Financials", "Valuation", "Thesis", "Setup")
+_SECTIONS = ("Overview", "Business review", "Performance", "Stress test", "Financials", "Valuation", "Thesis", "Setup")
 _METHOD = ("USD stocks only. Historical changes assume the displayed quantities throughout each period. "
            "Cash, transactions, dividends, taxes, fees and FX are excluded. Monitor uses completed Yahoo "
            "closes with unverified adjustment basis. Benchmark histories can include externally imported closes.")
@@ -138,7 +138,7 @@ def _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions
                 comparison = None
             if linked:
                 link_test, comparison = comparison, None
-        return WatchlistResearch(statement, issue, saves, packets.get(key), comparison, link_test)
+        return WatchlistResearch(statement, issue, saves, packets.get(key), comparison, link_test, status)
 
     return {(i.ticker, i.sec_cik): (i, follow, partial(load, i, evidence, follow))
             for i, evidence, follow in rows if i == evidence.issuer}
@@ -344,7 +344,7 @@ def _performance(st, result, checks, benchmarks, windows):
     render_price_path(st, result, checks, benchmarks, window=period)
 
 
-def _analysis(st, profile, checks, scope, today, section, *, history_unverified=False, limits=None):
+def _analysis(st, profile, checks, scope, today, section, *, history_unverified=False, limits=None, risk_focus=None):
     prior = historical_close_day(profile.positions, checks, today=today, positions_as_of=profile.as_of)
     historical = False
     if prior and profile.as_of and profile.as_of <= prior.isoformat():
@@ -354,7 +354,10 @@ def _analysis(st, profile, checks, scope, today, section, *, history_unverified=
             st.warning(f"Historical prices only · {prior}. These closes have expired. "
                        "Results use the displayed position sheet and exclude subsequent company disclosures.")
     shock = -20
+    risk_links = {}
     if section == "Stress test":
+        if risk_focus:
+            actual = st.container()
         shock = st.slider("Hypothetical price change (%)", -100, 100, -20, 5, key="hp-shock")
     path = Path(scope["project_root"]) / "config.yaml"
     try:
@@ -390,10 +393,25 @@ def _analysis(st, profile, checks, scope, today, section, *, history_unverified=
     if section == "Stress test":
         from src.holdings_risk import render_holdings_risk, scenario_baskets
         from src.holdings_scenarios import render_portfolio_scenarios
-        render_holdings_risk(st, result, confirmed=profile.confirmed, sources=sources,
-                             opening_window=windows.get("21"), checks=checks, today=today,
-                             benchmarks=benchmarks, now=datetime.now(timezone.utc),
-                             drawdown_limit=(limits or {}).get("drawdown"))
+        if risk_focus:
+            from src.holdings_alerts import render_risk_focus
+            with actual:
+                focus = render_risk_focus(st, risk_focus, profile, result, limits, checks, benchmarks,
+                                          datetime.now(timezone.utc))
+                if focus:
+                    risk_links["limits"] = focus
+        adjusted = render_holdings_risk(st, result, confirmed=profile.confirmed, sources=sources,
+                                        opening_window=windows.get("21"), checks=checks, today=today,
+                                        benchmarks=benchmarks, now=datetime.now(timezone.utc),
+                                        drawdown_limit=(limits or {}).get("drawdown"))
+        if adjusted and profile.confirmed and not profile.unmatched and not historical and not history_unverified:
+            from src.holdings_gap_trends import render as render_trends
+            fund, fits = adjusted
+            render_trends(st, profile, result, checks, benchmarks, fund, fits[fund], datetime.now(timezone.utc))
+            if st.checkbox("Which recurring shortfalls lack a shared business test?", key="hp-gap-discover"):
+                risk_links["discover"] = st.container(), adjusted
+            if st.checkbox("Did my shared business concerns show up in these shortfalls?", key="hp-gap-links"):
+                risk_links["gaps"] = st.container(), adjusted
         if not history_unverified and (result["unknown_splits"] or result["horizons"]["21"]["reason"]):
             st.button("Open price refresh in Overview", key="hp-risk-refresh-options",
                       help="Review the available checks. Opening Overview makes no requests.",
@@ -421,7 +439,7 @@ def _analysis(st, profile, checks, scope, today, section, *, history_unverified=
     if section == "Performance" and not historical and not history_unverified:
         from src.holdings_cash_flows import render_cash_flows
         render_cash_flows(st, profile, checks, today=today)
-    return result, sources, windows, benchmarks
+    return result, sources, windows, benchmarks, risk_links or None
 
 
 def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
@@ -430,10 +448,15 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
     estimate_focus = st.session_state.pop("hp-expectation-focus", None)
     valuation_focus = st.session_state.pop("hp-valuation-focus", None)
     research_focus = st.session_state.pop("hp-research-focus", None)
+    business_focus = st.session_state.pop("hp-business-focus", None)
     release_focus = st.session_state.pop("hp-release-focus", None)
     result_focus = st.session_state.pop("hp-result-focus", None)
     thesis_focus = st.session_state.pop("hp-thesis-focus", None)
+    shared_focus = st.session_state.pop("hp-shared-focus", None)
     hypothesis_focus = st.session_state.pop("hp-hypothesis-focus", None)
+    risk_focus = st.session_state.pop("hp-risk-focus", None)
+    gap_question = st.session_state.pop("hp-gap-question", None)
+    gap_focus = st.session_state.pop("hp-gap-focus", None)
     with st.expander("Portfolio review", key="holdings-review", on_change="rerun") as panel:
         if not panel.open:
             return
@@ -474,6 +497,15 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
         index = {(issuer.ticker, issuer.sec_cik): issuer for issuer in tracked}
         issuers = tuple(index[row.identity] for row in profile.positions)
         selected_issuer = None
+        if business_focus is not None:
+            revision, identity = business_focus
+            if not unverified and profile.confirmed and revision == profile.revision and index.get(identity) in issuers:
+                from src.holdings_business_history import _scope
+                st.session_state.update({"hp-section": "Financials", "hp-drivers": True,
+                                         "hp-business-measures": True, _scope(profile.revision, "company"): identity})
+            else:
+                st.session_state["hp-section"] = "Business review"
+                st.warning("The position sheet or Monitor history changed. Reopen the business before editing.")
         if research_focus is not None:
             revision, identity = research_focus
             if not unverified and revision == profile.revision and index.get(identity) in issuers:
@@ -488,12 +520,27 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             else:
                 st.warning("Recheck the holding and Monitor history before opening this valuation.")
         section = st.radio("Portfolio view", _SECTIONS, horizontal=True, key="hp-section", label_visibility="collapsed")
+        if section != "Stress test":
+            st.session_state.pop("hp-paired-check", None)
+        if section != "Financials" or unverified:
+            st.session_state.pop("hp-pair-evidence", None)
+        if section != "Valuation" or unverified:
+            st.session_state.pop("hp-capital-review", None)
+            st.session_state.pop("hp-capital-saved", None)
+        if section != "Business review":
+            st.session_state.pop("hp-next-business", None)
+            st.session_state.pop("hp-sales-conflict", None)
+        if "hp-reading-return" in st.session_state:
+            from src.holdings_daily_session import return_to_session
+            return_to_session(st, profile, not unverified)
         st.caption(_status(profile) + (" · Edit in Setup." if not profile.confirmed else ""))
         if section == "Setup":
+            from src.holdings_challenge_trial import render_trial
             render_positions_editor(st, tracked, checks=checks, today=today, **scope)
             render_benchmarks(st, today=today, **scope)
             st.caption("Update company closes in Monitor → Latest filings and prices. "
                        "Update Workbench statements and peers in Financials.")
+            render_trial(st)
             return
         settings = None
         if not unverified and (section in ("Overview", "Valuation")
@@ -507,12 +554,22 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             render_price_refresh(st, tracked, **scope, today=today, now=now, issuers=issuers,
                                  position_revision=profile.revision, alert_settings=settings)
             inbox_panel = st.container()
+        risk_links = None
         if section in ("Overview", "Performance", "Stress test"):
-            analysis = _analysis(st, profile, checks, scope, today, section, history_unverified=unverified, limits=limits)
-            if not analysis or section != "Overview":
+            analysis = _analysis(st, profile, checks, scope, today, section, history_unverified=unverified,
+                                 limits=limits, risk_focus=risk_focus)
+            if not analysis:
                 return
-            result, sources, windows, benchmarks = analysis
-            followups = _follow_ups(st, result, rows, updates, checks, confirmed=profile.confirmed)
+            result, sources, windows, benchmarks, risk_links = analysis
+            if "hp-paired-check" in st.session_state and "gaps" not in (risk_links or {}):
+                st.session_state.pop("hp-paired-check")
+                st.caption("The fixed comparison is closed. Reopen it from Daily research when prices are available.")
+            if gap_focus and "discover" not in (risk_links or {}):
+                st.warning("The joint price comparison is unavailable. Reopen Daily research.")
+            if section == "Overview":
+                followups = _follow_ups(st, result, rows, updates, checks, confirmed=profile.confirmed)
+            elif risk_links is None:
+                return
         if section == "Financials":
             from src.holdings_refresh import render_holdings_refresh
             render_holdings_refresh(st, issuers, focus=selected_issuer, **scope)
@@ -545,10 +602,62 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             notice = (f"Latest Monitor filing check incomplete for {dates}. The listed dates are the last verified "
                       "checks. Previously superseded figures remain withheld.")
             warn(notice)
+        if section == "Business review":
+            from src.holdings_business_review import render_business_review
+            from src.holdings_dashboard import filing_coverage
+
+            if unverified or not profile.confirmed:
+                st.info("Confirm holdings in Setup and verify Monitor history to compare businesses.")
+                return
+            coverage = filing_coverage(profile.positions, rows, checks, updates=updates, incomplete=incomplete, now=now)
+
+            def review_sources(*, disclosures=True):
+                # Reading a judgment alone should not load disclosures or an unheld company's history.
+                summaries = {}
+                if disclosures:
+                    summaries, warnings = load_disclosures(issuers, **scope, today=today, inventories=inventories,
+                                                           unavailable=unavailable, versions=versions)
+                    for warning in warnings:
+                        warn(warning)
+                verified = {k: v for k, v in snapshots.items() if k not in unavailable}
+                eligible = {k: v for k, v in inventories.items() if k not in prior and k not in unavailable}
+                research = _watchlist(st, rows, updates, checks, {p.identity for p in profile.positions},
+                                      verified, eligible, versions, incomplete, scope, now)
+                return {k: v for k, v in summaries.items() if k not in incomplete}, research
+
+            render_business_review(st, issuers, profile, project_root, now, checks=checks, inventories=inventories,
+                                   snapshots=quarter_sources(snapshots, versions), coverage=coverage, history=versions,
+                                   incomplete=incomplete, review_sources=review_sources, journal_rows=rows)
+            return
         summaries, warnings = load_disclosures(issuers, **scope, today=today, inventories=inventories,
                                               unavailable=unavailable, versions=versions)
         for message in warnings:
             warn(message)
+        if risk_links is not None:
+            eligible = {k: v for k, v in summaries.items() if k not in incomplete}
+            if "limits" in risk_links:
+                from src.holdings_alerts import render_limit_links
+                panel, baskets = risk_links["limits"]
+                with panel:
+                    render_limit_links(st, profile, project_root, eligible, now, result, baskets)
+            if "discover" in risk_links:
+                from src.holdings_dashboard import filing_coverage
+                from src.holdings_gap_questions import render as render_questions
+                panel, (fund, fits) = risk_links["discover"]
+                status = filing_coverage(profile.positions, rows, checks, updates=updates, incomplete=incomplete, now=now)
+                held = {p.identity for p in profile.positions}
+                research = _watchlist(st, rows, updates, checks, held, snapshots, inventories, versions, incomplete,
+                                      scope, now)
+                with panel:
+                    render_questions(st, profile, project_root, eligible, checks, benchmarks, now, fund, fits,
+                                     inventories, status, research, focus=gap_focus)
+            if "gaps" in risk_links:
+                from src.holdings_linked_shortfalls import render
+                panel, (fund, fits) = risk_links["gaps"]
+                with panel:
+                    render(st, profile, project_root, eligible, now, fund, fits[fund],
+                           price_inputs=(result, checks, benchmarks))
+            return
         if history is not None or section in ("Thesis", "Financials"):
             from src.holdings_dashboard import filing_coverage
             coverage = filing_coverage(profile.positions, rows, checks, updates=updates, incomplete=incomplete, now=now)
@@ -576,25 +685,35 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                 note = searches[key].key if key in searches and searches[key].ranked else ""
                 if note or filing:
                     thesis_targets[key] = ThesisTarget(profile.revision, note, filing)
+        shared = {}
+        if (not unverified and profile.confirmed and not profile.unmatched and not thesis_focus
+                and section in ("Overview", "Thesis")):
+            from src.holdings_shared_theses import shared_conditions
+            shared = shared_conditions(profile, rows, comparisons, inventories, now)
         if section == "Overview":
             if not unverified:
                 from src.holdings_daily import render_daily
                 from src.holdings_dashboard import render_dashboard
                 from src.holdings_drivers import hypothesis_targets
                 from src.holdings_events_ui import render_earnings_exposure
+                from src.holdings_filing_feedback import render_first_forecast
+                from src.holdings_filing_links import render_filing_links
+                from src.holdings_filing_valuation import render_filing_valuation
                 from src.holdings_intelligence import overview_expectations, render_intelligence
-                from src.holdings_post_earnings import prepare_daily_results, render_post_earnings
+                from src.holdings_post_earnings import checked_figure_tests, prepare_daily_results, render_post_earnings
                 from src.holdings_review_inbox import render_review_inbox
+                from src.holdings_shared_theses import findings
                 if followups:
                     incomplete.update(followups["incomplete_checks"])
                 with inbox_panel:
                     alerts = render_alerts(st, result, profile, issuers, checks, benchmarks, history, inventories,
                                            settings=settings, coverage=coverage, now=now, **scope)
                     estimates = overview_expectations(st, project_root)
+                    agenda_dates = {}
                     calendar = render_earnings_exposure(
                         st, issuers, result, profile, inventories, checks=checks, benchmarks=benchmarks,
-                        summaries=summaries, incomplete=incomplete, entries=estimates or (), snapshots=quarter_inputs,
-                        limits=limits, release_focus=release_focus, **scope)
+                        summaries=summaries, incomplete=incomplete, entries=estimates, snapshots=quarter_inputs,
+                        limits=limits, release_focus=release_focus, agenda_dates=agenda_dates, **scope)
                     reports = render_intelligence(
                         st, issuers, rows, inventories, result, now=now, confirmed=profile.confirmed,
                         checks=checks, benchmarks=benchmarks,
@@ -625,16 +744,32 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                     inbox = render_review_inbox(st, issuers, rows, updates, checks, profile=profile,
                                                 today=today, inventories=inventories, **scope)
                 with coverage_panel:
+                    valuation = partial(render_filing_valuation, st, profile=profile, result=result, history=versions,
+                                        project_root=project_root)
+                    evidence = dict(issuers=index, snapshots=quarter_inputs, inventories=inventories,
+                                    checks=checks, coverage=coverage, incomplete=incomplete, now=now)
+                    linked = partial(render_filing_links, st, profile=profile, result=result, root=project_root,
+                                     summaries=summaries, **evidence)
+                    tests_for = partial(checked_figure_tests, profile=profile, root=project_root, now=now,
+                                        prior=daily_tests)
+                    forecast = partial(render_first_forecast, st, entries=estimates, valuation=valuation, tests_for=tests_for,
+                                       linked_review=linked, **evidence)
+                    research = _watchlist(st, rows, updates, checks, {p.identity for p in profile.positions},
+                                          verified, inventories, versions, incomplete, scope, now)
+                    current_notes = {k: v for k, v in summaries.items() if k not in incomplete}
                     render_daily(st, result, alerts=alerts, calendar=calendar, reports=reports,
                                  followups=followups, coverage=coverage, inbox=inbox,
+                                 profile=profile, project_root=project_root, follow_up_forecast=forecast,
+                                 portfolio_context=evidence, agenda_dates=agenda_dates, searches=searches, locks=estimates,
+                                 comparisons=comparisons, shared=tuple(findings(shared, profile.revision)),
+                                 model_history=versions, gap_inputs=(benchmarks, current_notes),
+                                 note_inputs=(current_notes, research),
                                  confirmed=profile.confirmed, now=now, result_targets=targets,
                                  rising=rising, can_compare=bool(versions) and not profile.unmatched,
                                  thesis_targets={k: t for k, t in thesis_targets.items() if k not in incomplete},
                                  assumptions=hypothesis_targets(
                                      project_root, profile, summaries, now,
-                                     watchlist=_watchlist(st, rows, updates, checks,
-                                                          {p.identity for p in profile.positions}, verified,
-                                                          inventories, versions, incomplete, scope, now),
+                                     watchlist=research,
                                      thresholds={item.threshold.identity: item.threshold
                                                  for _, item, _ in reports or () if item.threshold}))
                     render_dashboard(st, result, rows, checks, snapshots, inventories, unavailable,
@@ -661,8 +796,24 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                 eligible = {k: v for k, v in inventories.items() if k not in prior and k not in unavailable}
                 verified = {k: v for k, v in snapshots.items() if k not in unavailable}
                 quarter_inputs = {k: v for k, v in all_quarters.items() if k in verified}
+                if gap_question:
+                    from src.holdings_gap_questions import reopen
+                    funds, _ = benchmark_review(**scope, today=today)
+                    reopen(st, gap_question, profile, project_root,
+                           {k: v for k, v in summaries.items() if k not in incomplete}, checks, funds, now)
+                target = st.session_state.get("hp-pair-evidence")
+                if not (estimate_focus or hypothesis_focus or selected_issuer or gap_question or target):
+                    from src.holdings_forecast_rehearsal import render as rehearse
+                    if rehearse(st, project_root, issuers, quarter_inputs, inventories, checks, coverage,
+                                incomplete, now, profile):
+                        return
                 research = _watchlist(st, rows, updates, checks, {p.identity for p in profile.positions},
                                       verified, eligible, versions, incomplete, scope, now)
+                if target is not None:
+                    from src.holdings_daily_notes import render_focus
+                    render_focus(st, target, profile, project_root,
+                                 {k: v for k, v in summaries.items() if k not in incomplete}, research, now)
+                    return
                 render_operating_metrics(st, issuers, summaries, eligible, **scope,
                                          profile=profile, checks=checks, focus=hypothesis_focus, limits=limits,
                                          coverage=coverage, watchlist=research,
@@ -674,7 +825,8 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                     focus=estimate_focus, incomplete=incomplete, checks=checks,
                                     confirmed=profile.confirmed and not profile.unmatched, profile=profile,
                                     coverage=coverage, summaries=summaries, watchlist=research, **scope)
-                render_guidance(st, issuers, profile, quarter_inputs, eligible, checks, project_root=project_root, now=now)
+                render_guidance(st, issuers, profile, quarter_inputs, eligible, checks, project_root=project_root,
+                                now=now, coverage=coverage, incomplete=incomplete)
                 render_kpi_review(st, issuers, all_quarters, today=today, inventories=inventories, **scope)
             render_source_search(st, issuers, rows, summaries, inventories, today=today,
                                  profile_key=profile_key, prior_checks=prior)
@@ -683,7 +835,6 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             if summaries:
                 st.html(view.disclosures(summaries))
         elif section == "Valuation":
-            from functools import partial
             from src.holdings_alerts import valuation_alert
             from src.holdings_earnings_hurdle import render_hurdle
             from src.holdings_growth_review import render_growth_review
@@ -694,12 +845,29 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             hurdle_for = None
             if history is not None:
                 history = {k: v for k, v in history.items() if k not in unavailable}
+                if "hp-capital-review" in st.session_state:
+                    from src.holdings_capital_review import render as review_capital
+                    context = dict(issuers=index, checks=checks, inventories=inventories, coverage=coverage,
+                                   incomplete=incomplete, now=now)
+                    review_capital(st, st.session_state["hp-capital-review"], profile, project_root, history, context)
+                    return
+                if saved := st.session_state.pop("hp-capital-saved", None):
+                    st.success(f"{saved[0]} · Capital basis saved privately on this model.")
                 if settings and settings[1]:
                     alert_for = partial(valuation_alert, bands=settings[1], profile=profile, checks=checks,
                                         history=history, inventories=inventories, coverage=coverage, now=now)
                 render_valuation_monitor(st, issuers, history, inventories=inventories,
                                          today=today, profile_key=profile_key, coverage=coverage,
                                          bands=settings[1] if settings else None, checks=checks)
+                from src.holdings_dcf_outcomes import render as render_dcf_outcomes
+                render_dcf_outcomes(st, issuers, history, inventories, checks, coverage, now, profile.revision,
+                                    project_root=project_root)
+                if profile.confirmed and not profile.unmatched and history and st.checkbox(
+                        "Stress discount rates across saved DCF models", key="hp-dcf-rates"):
+                    from src.holdings_dcf_rates import render_rates
+                    eligible = {k: v for k, v in summaries.items() if k not in incomplete}
+                    render_rates(st, issuers, profile, history, checks, inventories, coverage, incomplete, now,
+                                 root=project_root, summaries=eligible)
                 selection = render_growth_review(st, issuers, profile, checks, history, inventories=inventories,
                                                  coverage=coverage, now=now, summaries=summaries, **scope)
                 hurdle_for = partial(render_hurdle, st, history=history, inventories=inventories,
@@ -713,5 +881,8 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
             if summaries:
                 st.html(view.disclosures(summaries, details=False))
         else:
+            if shared or shared_focus is not None:
+                from src.holdings_shared_theses import render_shared
+                render_shared(st, profile, shared, checks, now, shared_focus)
             _thesis(st, issuers, rows, updates, summaries, snapshots, today, searches=searches,
                     comparisons=comparisons, targets=thesis_targets, focus=thesis_focus)

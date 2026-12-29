@@ -11,7 +11,7 @@ from itertools import pairwise
 import os
 import re
 
-from src import holdings_review as view
+from src import holdings_range_confidence as confidence, holdings_review as view
 from src.company_operating_metrics import _same_year_interval
 from src.company_research_notes import CompanyNotesScope, load_company_notes, valid_notes_cik
 from src.company_sec_online_preview import REVENUE_LABELS, _iso_date, _utc_timestamp
@@ -43,6 +43,7 @@ _WITH_LESSONS = "holding-expectations-v4"
 _WITH_TESTS = "holding-expectations-v5"
 _WITH_OPERATING_TESTS = "holding-expectations-v6"
 _WITH_FILING_REVIEWS = "holding-expectations-v7"
+_WITH_CONFIDENCE = "holding-expectations-v8"
 _USD = re.compile(r"-?[0-9]{1,16}(?:\.[0-9]{1,2})?")
 _LIMIT = 1024 * 1024
 _BAD = "Cannot verify private expectations"
@@ -96,6 +97,7 @@ class Expectation:
     filing_review_ref: str = ""
     filing_change: str = ""
     before_review_usd: str = ""
+    range_confidence: str = ""
 
     def __post_init__(self):
         start, end, saved = _iso_date(self.start), _iso_date(self.end), _utc_timestamp(self.saved_at)
@@ -105,6 +107,7 @@ class Expectation:
                 or not low <= (end - start).days <= high or self.basis not in _BASES
                 or not isinstance(self.usd, str) or not _USD.fullmatch(self.usd)
                 or not _valid_range(self.low_usd, self.usd, self.high_usd)
+                or not confidence.valid(self.range_confidence, self.low_usd)
                 or not _valid_test(self.review_when, self.review_usd, self.review_by, end)):
             raise ValueError(_BAD)
         for text in (self.reason, self.alternative, self.lesson_change, self.filing_change):
@@ -131,6 +134,8 @@ class Expectation:
     def identity_fields(self):
         """Keep earlier assessment IDs stable when reading a history with newer bounded estimates."""
         item = asdict(self)
+        if not self.range_confidence:
+            item.pop("range_confidence")
         if not self.filing_review_ref:
             for name in ("filing_review_ref", "filing_change", "before_review_usd"):
                 item.pop(name)
@@ -178,7 +183,8 @@ class Expectation:
     def range_label(self):
         if not self.low_usd:
             return ""
-        return f"My range · USD {Decimal(self.low_usd):,f} to {Decimal(self.high_usd):,f}"
+        chance = f" · My confidence {self.range_confidence}%" if self.range_confidence else ""
+        return f"My range · USD {Decimal(self.low_usd):,f} to {Decimal(self.high_usd):,f}{chance}"
 
     def range_distance(self, reported):
         """Signed USD to the closest boundary, or zero anywhere inside the closed interval."""
@@ -216,6 +222,8 @@ def _packet(rows):
         schema = _WITH_OPERATING_TESTS
     if any(row.filing_review_ref for row in rows):
         schema = _WITH_FILING_REVIEWS
+    if any(row.range_confidence for row in rows):
+        schema = _WITH_CONFIDENCE
     return dict(schema=schema, entries=entries)
 
 
@@ -300,7 +308,7 @@ def _read(fd):
     if (len(raw) != info.st_size or packet.pop("sha256", None) != sha256(_json(packet)).hexdigest()
             or set(packet) != {"schema", "entries"}
             or packet["schema"] not in (_SCHEMA, _WITH_REASONS, _WITH_RANGES, _WITH_LESSONS, _WITH_TESTS,
-                                        _WITH_OPERATING_TESTS, _WITH_FILING_REVIEWS)
+                                        _WITH_OPERATING_TESTS, _WITH_FILING_REVIEWS, _WITH_CONFIDENCE)
             or not isinstance(packet["entries"], list) or not packet["entries"]):
         raise ValueError(_BAD)
     try:
@@ -357,6 +365,15 @@ class _GuidancePreview:
     prior_year: tuple = ()
     compared: bool = False
     previous_quarter: tuple = ()
+    challenge: tuple = ()
+    calibration: tuple = ()
+    calibrated: bool = False
+    prediction_ranges: tuple = ()
+    prior_measures: tuple = ()
+    analogies: tuple = ()
+    thesis_warning: tuple = ()
+    first_range: tuple = ()
+    pair_warning: tuple = ()
 
 
 def _current_inventory(key, inventory, cutoff, *, coverage=None, checks=None):
@@ -373,7 +390,8 @@ def _current_inventory(key, inventory, cutoff, *, coverage=None, checks=None):
 
 
 def _test_signature(row, *, compared=False):
-    if not (compared or row.measure_ref or row.review_when or row.lesson_ref or row.filing_review_ref):
+    if not (compared or row.measure_ref or row.review_when or row.lesson_ref or row.filing_review_ref
+            or row.range_confidence):
         return ""
     amounts = (row.usd, row.low_usd, row.high_usd, row.review_usd, row.before_lesson_usd)
     cents = [int(Decimal(value) * 100) if value else None for value in amounts]
@@ -382,14 +400,16 @@ def _test_signature(row, *, compared=False):
               row.review_by, row.lesson_ref, row.lesson_change]
     if row.filing_review_ref:
         fields.extend((row.filing_review_ref, row.filing_change, row.before_review_usd))
+    if row.range_confidence:
+        fields.append(row.range_confidence)
     return sha256(_json(fields)).hexdigest()
 
 
 def _save(root, identities, revision, key, start, end, basis, usd, *, reason="", alternative="", thesis_ref="",
           low_usd="", high_usd="", lesson_ref="", lesson_change="", before_lesson_usd="", snapshot=None, inventory=None,
           review_when="", review_usd="", review_by="", guidance_receipt=None, measure_ref="", measure_rule="",
-          history=(), lesson_context=None, kpi_context=None, filing_context=None,
-          filing_review_ref="", filing_change="", before_review_usd=""):
+          history=(), lesson_context=None, kpi_context=None, filing_context=None, judgment=None,
+          filing_review_ref="", filing_change="", before_review_usd="", rule_context=None, range_confidence=""):
     if not positions_enabled("local") or key not in identities:
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
@@ -402,6 +422,12 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
         if (sheet.unmatched or tuple(p.identity for p in sheet.positions) != identities or actual != revision):
             raise ValueError(_BAD)
         now = _now()
+        if judgment:
+            from src.holdings_filing_followups import verify_draft_judgment
+            try:
+                verify_draft_judgment(fd, sheet, key, now, judgment)
+            except (ValueError, OSError, RecursionError) as exc:
+                raise _FilingReviewChanged(_BAD) from exc
         if filing_review_ref and (not filing_context or filing_context.reference != filing_review_ref):
             raise _FilingReviewChanged(_BAD)
         if filing_context:
@@ -420,7 +446,7 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
         row = Expectation(*key, start, end, basis, usd, now.isoformat(), reason, alternative, thesis_ref,
                           low_usd, high_usd, lesson_ref, lesson_change, before_lesson_usd,
                           review_when, review_usd, review_by, measure_ref, measure_rule,
-                          filing_review_ref, filing_change, before_review_usd)
+                          filing_review_ref, filing_change, before_review_usd, range_confidence)
         if lesson_ref or lesson_context or guidance_receipt is not None:
             inventory = _current_inventory(key, inventory, now)
         if guidance_receipt is not None or measure_ref:
@@ -431,6 +457,61 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
                     or (measure_ref and not guidance_receipt.operating)):
                 raise _GuidanceChanged(_BAD)
             revenue, operating = guidance_receipt.revenue, guidance_receipt.operating
+            if guidance_receipt.pair_warning:
+                from src.holdings_pair_draft import still_matches as same_pair
+                try:
+                    if not same_pair(root, fd, sheet, row, rule_context, now, guidance_receipt.pair_warning):
+                        raise _ReplayChanged(_BAD)
+                except (ValueError, OSError, RecursionError, KeyError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+            if guidance_receipt.first_range:
+                from src.holdings_revision_bands import still_matches as same_first
+                try:
+                    if not same_first(fd, sheet, row, now, guidance_receipt.first_range):
+                        raise _ReplayChanged(_BAD)
+                except (ValueError, OSError, RecursionError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+            if guidance_receipt.thesis_warning:
+                from src.holdings_thesis_preview import still_matches as same_warning
+                try:
+                    if not same_warning(root, fd, sheet, row, rule_context, now, guidance_receipt.thesis_warning):
+                        raise _ReplayChanged(_BAD)
+                except (ValueError, OSError, RecursionError, KeyError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+            if guidance_receipt.analogies:
+                from src.holdings_draft_analogies import still_matches as same_analogies
+                try:
+                    valid = same_analogies(root, fd, sheet, rows, row, rule_context, now,
+                                           guidance_receipt.analogies)
+                except (ValueError, OSError, RecursionError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+                if not valid:
+                    raise _ReplayChanged(_BAD)
+            if guidance_receipt.prior_measures:
+                from src.holdings_prior_measures import still_matches as measures_match
+                try:
+                    matched = measures_match(root, fd, sheet, rows, row, rule_context, now,
+                                             guidance_receipt.prior_measures)
+                except (ValueError, OSError, RecursionError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+                if not matched:
+                    raise _ReplayChanged(_BAD)
+            if guidance_receipt.prediction_ranges:
+                from src.holdings_prediction_alignment import still_matches as predictions_match
+                try:
+                    matched = predictions_match(fd, sheet, row, now, guidance_receipt.prediction_ranges, rows)
+                except (ValueError, OSError, RecursionError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+                if not matched:
+                    raise _ReplayChanged(_BAD)
+            if guidance_receipt.calibration:
+                from src.holdings_rule_calibration import still_matches
+                try:
+                    current = still_matches(root, fd, sheet, rows, row, rule_context, now, guidance_receipt.calibration)
+                except (ValueError, OSError, RecursionError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+                if not current:
+                    raise _ReplayChanged(_BAD)
             sequential = bool(guidance_receipt.previous_quarter) or any(sequential_predictions(row))
             if guidance_receipt.margins or guidance_receipt.replay or guidance_receipt.prior_year or sequential:
                 issuer = next(i for i in tracked if (i.ticker, i.sec_cik) == key)
@@ -450,7 +531,7 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
                     prior = prior_year_estimate_basis(issuer, [*pair, row], snapshot, inventory, now)
                     if _prior_receipt(prior, [*pair, row]) != guidance_receipt.prior_year:
                         raise _ReplayChanged(_BAD)
-            if revenue is not None and not guidance_still_matches(fd, row, revenue):
+            if revenue is not None and not guidance_still_matches(fd, row, revenue, confirmed=sheet.confirmed):
                 raise _GuidanceChanged(_BAD)
             if operating is not None and (not sheet.confirmed or not preview_still_matches(fd, row, operating)):
                 raise _GuidanceChanged(_BAD)
@@ -1300,12 +1381,6 @@ def _lesson_at_lock(row, issuer, active, snapshot, inventory, cutoff, root):
         return prior
 
 
-def _revision_source(row, issuer, active, snapshot, inventory, cutoff, root):
-    prior = _lesson_at_lock(row, issuer, active, snapshot, inventory, cutoff, root)
-    if prior:
-        return prior[0], prior[2]
-
-
 def _lesson_repeat(group, old, figure, revision):
     if not similar_quarter_length(old.entry, _iso_date(figure.entry.start), _iso_date(figure.entry.end)):
         return "Different length", "—"
@@ -1888,11 +1963,12 @@ def _recent_prediction(st, entry, reported, prior, *, sequential=False):
     return _prior_receipt(prior, [entry], predictions=predictions)
 
 
-def _draft_feedback(st, issuer, entries, snapshot, inventory, cutoff, start, end, basis, quarters, check, root, lesson):
+def _draft_feedback(st, issuer, entries, snapshot, inventory, cutoff, start, end, basis, quarters, check, root, lesson,
+                    firsts=()):
     key = issuer.ticker, issuer.sec_cik
     recent = _comparable_estimates(entries, key, start, basis, cutoff)[:4]
     if not recent or not inventory:
-        return None, ()
+        return None, (), {}
     # Choose entered periods before checking the results. A held quarter breaks a run of misses.
     results = [_assessment(row, issuer, snapshot, inventory, cutoff, quarters=quarters)
                if similar_quarter_length(row, start, end) else ("Quarter length differs by more than 14 days.", None)
@@ -1903,8 +1979,12 @@ def _draft_feedback(st, issuer, entries, snapshot, inventory, cutoff, start, end
     title = f"Recent estimates · {issuer.ticker} · {_BASES[basis]} · {count} of {len(recent)} verified"
 
     @functools.cache
+    def prior_lesson(row):
+        return _lesson_at_lock(row, issuer, entries, snapshot, inventory, cutoff, root)
+
     def resolve(row):
-        return _revision_source(row, issuer, entries, snapshot, inventory, cutoff, root)
+        if prior := prior_lesson(row):
+            return prior[0], prior[2]
 
     repeat = None
     if (len(gaps) >= 2 and all(gaps[:2]) and (gaps[0] > 0) == (gaps[1] > 0)
@@ -1936,6 +2016,8 @@ def _draft_feedback(st, issuer, entries, snapshot, inventory, cutoff, start, end
                    "Difference is reported minus estimated USD. These periods may have gaps.")
         reported = {row.end: quarters[(*key, row.end)][0].figures[basis]
                     for row, gap in zip(recent, gaps, strict=True) if gap is not None}
+        if check:
+            confidence.recall(st, [(row, reported.get(row.end)) for row in recent])
         sources = _recent_revisions(st, recent, reported, resolve)
         sources.update(_draft_lesson_history(st, lesson, recent, reported, resolve))
         pairs = _recent_income_effects(st, recent, entries, quarters, cutoff, reported)
@@ -1965,9 +2047,13 @@ def _draft_feedback(st, issuer, entries, snapshot, inventory, cutoff, start, end
                 st.markdown(f"{amount} · {source}", unsafe_allow_html=True)
                 st.text(f"What I changed · {row.lesson_change}", width="stretch")
     comparisons = _recent_lesson_use(st, lesson, recent, sources, reported, year_ago, directions)
+    lesson_uses = ()
+    if lesson and firsts:
+        from src.holdings_first_estimates import draft_lessons
+        lesson_uses = draft_lessons(st, firsts, recent, lesson, reported, quarters, prior_lesson)
     # Reuse the verified reports from this render. Guidance additionally needs a current filing check.
     history = []
-    if check and (basis not in _INCOME or any(e.measure_ref for e in recent)):
+    if check and (directions or basis not in _INCOME or any(e.measure_ref for e in recent)):
         from src.holding_disclosures import original_period_filing
         from src.holdings_guidance import _checked_inventory
         checked = _checked_inventory(issuer, inventory, check, cutoff)
@@ -1979,12 +2065,14 @@ def _draft_feedback(st, issuer, entries, snapshot, inventory, cutoff, start, end
                     if anchor and anchor["form"] == "10-Q" and anchor["accession"] == report.period.accession:
                         history.append((entry, report))
     # Bind the next submission to the comparisons the owner actually saw.
-    scope = timing, recent, results, sources, pairs, repeat, comparisons, directions, [entry.end for entry, _ in history]
-    return sha256(repr(scope).encode()).hexdigest(), history
+    scope = timing, recent, results, sources, pairs, repeat, comparisons, directions, lesson_uses, [
+        entry.end for entry, _ in history]
+    from src.holdings_forecast_challenge import alternatives
+    return sha256(repr(scope).encode()).hexdigest(), history, alternatives(history, directions)
 
 
 def _history(st, active, holdings, snapshots, inventories, cutoff, version, focus, incomplete, project_root, quarters,
-             confirmed, profile, checks, coverage):
+             confirmed, profile, checks, coverage, firsts=()):
     groups = {(r.ticker, r.sec_cik, r.end): f"{r.ticker} · {r.end}" for r in reversed(active)}
     selection = "hp-expectation-history-" + version
     if focus:
@@ -2030,6 +2118,18 @@ def _history(st, active, holdings, snapshots, inventories, cutoff, version, focu
         return _lesson_at_lock(row, holdings[key], active, snapshots.get(key), inventories.get(key),
                                cutoff, project_root)
 
+    if confirmed and profile and not profile.unmatched:
+        from src.holdings_forecast_feedback import render as render_consistency
+        from src.holdings_prior_measures import history as measure_history
+        if label == "All held quarters":
+            from src.holdings_reason_history import render as recall_reasons
+            recall_reasons(st, details, _BASES, current, cutoff, selection)
+        render_consistency(st, project_root, profile, active, details, cutoff, current, version)
+        measure_history(st, project_root, profile, details, inventories, current, cutoff)
+    if firsts:
+        from src.holdings_first_estimates import feedback
+        feedback(st, firsts, details, holdings, snapshots, inventories, cutoff, current,
+                 all_periods=label == "All held quarters", resolve=resolve, project_root=project_root)
     _accuracy(st, closed)
     _repeat_history(st, periods, selection, current, resolve)
     baselines = _baseline_history(st, closed, details, holdings, snapshots, inventories, cutoff)
@@ -2041,6 +2141,10 @@ def _history(st, active, holdings, snapshots, inventories, cutoff, version, focu
                     for row, _, _, q in details if row.filing_review_ref)
         render_filing_feedback(st, outcomes, project_root, cutoff)
     _range_history(st, ranges)
+    confidence.history(st, ranges, _BASES, current)
+    if confirmed and profile and profile.confirmed and not profile.unmatched:
+        from src.holdings_range_pairs import render as compare_pairs
+        compare_pairs(st, periods, _BASES, current, selection)
     _condition_history(st, periods, selection, current)
     st.caption("Difference is reported minus expected USD. Percentages require a positive expectation.")
     cache = {}
@@ -2078,6 +2182,21 @@ def _history(st, active, holdings, snapshots, inventories, cutoff, version, focu
                 st.caption("Check the current filing status and original 10-Q before assessing this forecast.")
 
 
+def _calendar_target(root, request, profile, ids, rows, first, incomplete):
+    from src import holdings_events as events
+    sheet, event = request
+    key = event.ticker, event.sec_cik
+    if (not profile or profile.revision != sheet or key not in ids or key in incomplete
+            or _iso_date(event.period) < first
+            or any((r.ticker, r.sec_cik, r.end) == (*key, event.period) for r in rows)):
+        return None
+    try:
+        current, _ = events.announcements(root)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return key if current.get(key) == event else None
+
+
 def render_expectations(st, issuers, snapshots, *, today, inventories, profile_key, project_root, focus=None,
                         incomplete=(), checks=None, confirmed=False, profile=None, coverage=None, summaries=None,
                         watchlist=()):
@@ -2109,16 +2228,32 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             st.success("Expectation saved privately on this Mac.")
         cutoff = min(_now(), datetime.combine(today, time.max, tzinfo=timezone.utc))
         quarters = {}
+        first = max(today, _now().date()) + timedelta(days=1)
+        request = st.session_state.pop("hp-calendar-draft", None)
+        if request:
+            target = _calendar_target(project_root, request, profile, ids, rows, first, incomplete)
+            if not target or focus:
+                st.warning("The calendar or forecast context changed. Reopen earnings exposure before preparing it.")
+                return
+            st.session_state["hp-expectation-issuer"] = target
+        firsts, initial_case = (), None
+        if confirmed and profile and profile.confirmed and not profile.unmatched:
+            from src.holdings_first_estimates import feedback as first_feedback, prepare
+            editing, firsts, initial_case = prepare(st, project_root, ids, profile, rows, revision, first, cutoff)
+            if editing:
+                return
+            if firsts and not active:
+                first_feedback(st, firsts, (), holdings, snapshots, inventories, cutoff, None, all_periods=True)
         if active:
             _history(st, active, holdings, snapshots, inventories, cutoff, version, focus, incomplete, project_root,
-                     quarters, confirmed, profile, checks or {}, coverage or {})
+                     quarters, confirmed, profile, checks or {}, coverage or {}, firsts)
         st.caption("Record your own US GAAP estimate before the quarter's final calendar date in UTC. "
                    "Estimates made before and during a quarter are identified separately. Analyst consensus is "
                    "unavailable. Results require a direct 10-Q with identical dates and accounting basis. "
                    "Check the issuer’s fiscal calendar first. Annual filings cannot supply a fourth quarter.")
-        first = max(today, _now().date()) + timedelta(days=1)
         periods = _entry_coverage(st, rows, ids, first)
-        key = st.selectbox("Holding", ids, format_func=lambda item: item[0], key="hp-expectation-issuer")
+        key = ((initial_case.ticker, initial_case.sec_cik) if initial_case else
+               st.selectbox("Holding", ids, format_func=lambda item: item[0], key="hp-expectation-issuer"))
         reference, _ = _direct_quarter(holdings[key], None if key in incomplete else snapshots.get(key),
                                        inventories.get(key), cutoff)
         if reference and reference.figures:
@@ -2131,30 +2266,49 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             st.caption("No verified 10-Q definition for this holding. Check the original filing before saving.")
         open_dates = {f"{items[0].start} to {end}": items[0] for end, items in sorted(periods[key].items())
                       if len(items) == 1}
-        selected = st.selectbox("Fiscal dates", ["Enter new dates", *open_dates]) if open_dates else None
-        existing = open_dates.get(selected)
+        selected = (st.selectbox("Fiscal dates", ["Enter new dates", *open_dates])
+                    if open_dates and not initial_case else None)
+        existing = initial_case or open_dates.get(selected)
         bases = [b for b in _BASES if not existing or (b in _INCOME) != (existing.basis in _INCOME)]
         try:
             thesis_ref, thesis = _current_thesis(project_root, key, cutoff)
         except (OSError, ValueError, RecursionError):
             thesis_ref, thesis = "", None
             st.caption("Could not check the thesis in Notes. You can still save an estimate without a link.")
-        period_key = existing.end if existing else "new"
+        period_key = ("first-" + initial_case.end) if initial_case else existing.end if existing else "new"
         draft = f"hp-expectation-{version}-{key[0]}-{key[1]}-{period_key}"
-        basis = st.selectbox("US GAAP figure", bases, format_func=_BASES.get, key=draft + "-basis")
+        if initial_case:
+            basis = initial_case.basis
+            st.markdown(f"**Final forecast · {key[0]} · {_BASES[basis]} · {existing.start} to {existing.end}**")
+        else:
+            basis = st.selectbox("US GAAP figure", bases, format_func=_BASES.get, key=draft + "-basis")
         if existing:
             start, end = _iso_date(existing.start), _iso_date(existing.end)
         else:
             left, right = st.columns(2)
+            if request and key == target and draft + "-end" not in st.session_state:
+                st.session_state[draft + "-end"] = _iso_date(request[1].period)
+                st.caption("Period end from your earnings calendar. Verify the fiscal dates and choose the measure.")
             start = left.date_input("Quarter starts", value=None, min_value=first - timedelta(days=105),
                                     key=draft + "-start")
             end = right.date_input("Quarter ends", value=None, min_value=first, key=draft + "-end")
         lesson = lesson_context = feedback = kpi_review = kpi_context = None
         filing_review = None
         history = ()
+        challenges = {}
         inventory = None if key in incomplete else _current_inventory(
             key, inventories.get(key), cutoff, coverage=coverage, checks=checks)
         ready = start and end and 70 <= (end - start).days <= 105 and end >= first
+        judgment = None
+        rule_context = None
+        if ready and confirmed and profile:
+            from src.holdings_filing_followups import render_draft_judgment
+            from src.holdings_portfolio_test_ui import recall_lesson
+            judgment = render_draft_judgment(st, project_root, profile, key, cutoff, start, end, basis)
+            rule_context = dict(issuers=holdings, snapshots=snapshots, inventories=inventories,
+                                checks=checks or {}, coverage=coverage or {}, incomplete=incomplete, now=cutoff)
+            recall_lesson(st, project_root, profile, key, cutoff, start, end, basis, forecasts=active,
+                          context=rule_context)
         if ready and not inventory and snapshots.get(key):
             st.caption("Refresh filings in Overview to use earlier results and lessons for this draft. "
                        "You can still record your own estimate.")
@@ -2164,8 +2318,9 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             lesson_context = render_previous_lesson(st, holdings[key], active, snapshots.get(key), inventory,
                                                     root=project_root, cutoff=cutoff, start=start, end=end, basis=basis)
             lesson = lesson_context[0] if lesson_context else None
-            feedback, history = _draft_feedback(st, holdings[key], active, snapshots.get(key), inventory,
-                                                cutoff, start, end, basis, quarters, check, project_root, lesson)
+            feedback, history, challenges = _draft_feedback(
+                st, holdings[key], active, snapshots.get(key), inventory, cutoff, start, end, basis,
+                quarters, check, project_root, lesson, firsts)
             if confirmed and profile and coverage and check:
                 from src.holdings_hypothesis_ui import render_draft_review, render_filing_lesson
                 from src.holdings_kpi_review import render_draft_kpi
@@ -2197,7 +2352,7 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
         review_changed = old_scope == scope and old_review and old_review != review_key
         st.session_state["hp-draft-kpi-review"] = scope, review_key
         prior_scope, old_filing = st.session_state.get("hp-draft-filing-review", (None, None))
-        filing_key = filing_review[0] if filing_review else None
+        filing_key = (filing_review[0] if filing_review else None, judgment) if filing_review or judgment else None
         filing_changed = prior_scope == scope and old_filing and old_filing != filing_key
         st.session_state["hp-draft-filing-review"] = scope, filing_key
         from src.holdings_measure_guidance import draft_targets, select_test
@@ -2224,6 +2379,10 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
         changed = old_form == form and old_lesson != lesson_context
         if changed:
             st.caption("Earlier assessment evidence changed. Recheck the lesson and any opposing judgment.")
+        pair_options = {}
+        if rule_context and inventory and summaries and watchlist:
+            from src.holdings_pair_draft import options as pair_choices
+            pair_options = pair_choices(project_root, profile, summaries, key, basis, rule_context)
         with st.form(form, enter_to_submit=False):
             amount = st.text_input("My expectation in full USD", max_chars=20,
                                    help="Enter dollars without commas or symbols. Use a minus sign for a loss.").strip()
@@ -2231,6 +2390,12 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                                    help="With a comparable 10-Q, preview a statement such as “Revenue will rise YoY.” "
                                         "or “Net income will fall QoQ.” against your estimate.").strip()
             alternative = st.text_input("What else could explain the result? (optional)", max_chars=320).strip()
+            pair_label = st.selectbox("Compare a previous pair warning (optional)", list(pair_options), index=None,
+                                      key=form+"-pair") if pair_options else None
+            pair = pair_options.get(pair_label)
+            compare_others = bool(rule_context and any(
+                r.sec_cik != key[1] and r.basis == basis and (r.reason or r.alternative) for r in active
+            ) and st.checkbox("Find similar reasoning at other holdings before I lock", key=form+"-others"))
             measure_ref, measure_rule = select_test(st, targets, form)
             measure = dict(measure_ref=measure_ref, measure_rule=measure_rule)
             filing = {}
@@ -2269,6 +2434,8 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                 by = st.date_input("Review by (optional)", value=None, min_value=first)
                 test = dict(review_when="" if condition == "Off" else condition, review_usd=threshold,
                             review_by=by.isoformat() if by else "")
+                calibrate = bool(rule_context and active and st.checkbox(
+                    "Replay this rule against my reviewed business challenges", key=form+"-calibrate"))
             with st.expander("Add an expected range (optional)"):
                 st.caption("Enter both endpoints in full USD. The matching 10-Q tests this range. "
                            "A result exactly on either endpoint counts as within range. "
@@ -2276,15 +2443,25 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                 left, right = st.columns(2)
                 low = left.text_input("Lowest expected USD", max_chars=20).strip()
                 high = right.text_input("Highest expected USD", max_chars=20).strip()
+                chance = st.text_input(
+                    "Chance the reported amount falls inside my range (%)", max_chars=3,
+                    help="Optional whole percent from 0 to 100. Locking confidence requires version 8 support "
+                         "to reopen these estimates. Leave blank to skip scoring.").strip()
             link = False
             if thesis:
                 st.text(f"Current thesis · {thesis.recorded_at} · {thesis.summary}", width="stretch")
                 link = st.checkbox("Link this thesis revision to my estimate")
+                if rule_context:
+                    st.caption("Preview also checks a matching thesis warning against your range and review rule. "
+                               "You can compare without linking this revision.")
+            from src.holdings_forecast_challenge import ask_on_preview
+            picked, ask = ask_on_preview(st, challenges, scope)
+            challenge = (tuple(challenges), reason, alternative) if challenges else ()
             st.caption("Saving locks this entry on this Mac. One revenue and one income estimate per issuer and "
                        "quarter end. The Mac clock records the save time in UTC.")
             save = st.form_submit_button("Save my expectation")
             inspect = st.form_submit_button("Preview before locking")
-            if save or inspect:
+            if save or inspect or ask:
                 if changed:
                     st.warning("Review the updated evidence and submit again. Nothing was saved.")
                 elif filing_changed and save:
@@ -2295,6 +2472,15 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                 elif targets_changed and (save or prior_targets[1]):
                     st.warning("Guidance changed. Check the operating test and choose Preview before locking again. "
                                "Your draft is still here. Nothing was saved.")
+                elif save and receipt and receipt.challenge != challenge:
+                    st.warning("The alternatives or their evidence changed. Choose Preview before locking again.")
+                elif save and compare_others != bool(receipt and receipt.analogies):
+                    st.warning("Choose Preview before locking to confirm the comparison with other holdings.")
+                elif save and (pair[1].saved_at if pair else "") != (
+                        receipt.pair_warning[0] if receipt and receipt.pair_warning else ""):
+                    st.warning("Choose Preview before locking to confirm the earlier pair comparison.")
+                elif save and calibrate and not (receipt and receipt.calibrated):
+                    st.warning("Choose Preview before locking to compare this rule with earlier challenges.")
                 elif feedback_changed and save:
                     st.warning("Recent estimate results changed. Review the updated evidence and submit again. "
                                "Your draft is still here. Nothing was saved.")
@@ -2313,6 +2499,8 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                                "To skip the test, choose Off and clear both fields.")
                 elif not _valid_range(low, amount, high):
                     st.warning("Enter a low and a higher amount that include your estimate, or leave both blank.")
+                elif not confidence.valid(chance, low):
+                    st.warning("Enter both range endpoints and a whole percent from 0 to 100, or clear confidence.")
                 elif (effect or before_review) and not use_filing:
                     st.warning("Link this filing review to your forecast or clear the two review fields.")
                 elif use_filing and (not effect or not effect.isprintable()):
@@ -2331,11 +2519,11 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                 elif any(r.sec_cik == key[1] and r.end == end.isoformat() and r.start != start.isoformat()
                          for r in rows):
                     st.warning("A locked estimate has a different start. Select its exact quarter under Fiscal dates.")
-                elif inspect:
+                elif inspect or ask:
                     preview = Expectation(*key, str(start), str(end), basis, amount, cutoff.isoformat(),
                                           reason=reason, alternative=alternative,
                                           lesson_ref=lesson if change else "", lesson_change=change, before_lesson_usd=initial,
-                                          low_usd=low, high_usd=high, **measure, **test, **filing)
+                                          low_usd=low, high_usd=high, range_confidence=chance, **measure, **test, **filing)
                     if use_filing:
                         st.text("Proposed use of the filing review · " + effect, width="stretch")
                         if before_review:
@@ -2355,6 +2543,7 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                               inventory=inventory,
                               guidance_receipt=receipt, history=history, lesson_context=lesson_context,
                               kpi_context=kpi_context, filing_context=filing_review[1] if filing_review else None,
+                              judgment=judgment, rule_context=rule_context, range_confidence=chance,
                               **measure, **test, **filing)
                         st.session_state["hp-expectation-saved"] = ids
                         st.session_state.pop(preview_key, None)
@@ -2378,6 +2567,7 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                     except (ValueError, OSError, RecursionError):
                         st.warning("Could not save. Check the holding, dates, earlier lesson, thesis and estimates.")
         if preview:
+            from src.holdings_forecast_challenge import render_challenge
             from src.holdings_guidance import render_draft_guidance
             from src.holdings_measure_guidance import render_preview
             if feedback_changed:
@@ -2386,11 +2576,39 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                       and r.end == preview.end and _utc_timestamp(r.saved_at) <= cutoff]
             margins, prior, previous = _preview(st, holdings[key], [*paired, preview], snapshots.get(key),
                                                 inventory, cutoff, draft=preview)
+            thesis_warning = ()
+            pair_warning = ()
+            if pair:
+                from src.holdings_pair_draft import preview as pair_preview
+                pair_warning = pair_preview(st, profile, pair, watchlist, preview, cutoff)
+            first_range = ()
+            if firsts and preview.low_usd:
+                from src.holdings_revision_bands import preview as preview_revision
+                first_range = preview_revision(st, profile, firsts, preview)
+            if thesis and rule_context:
+                from src.holdings_thesis_preview import preview as preview_warning
+                thesis_warning = preview_warning(st, project_root, profile, preview, rule_context)
+            render_challenge(st, challenges, preview, prior, previous, picked, ask, income=basis in _INCOME)
+            from src.holdings_prediction_alignment import preview as compare_predictions
+            prediction_ranges = (compare_predictions(st, project_root, profile, preview, firsts, cutoff, active)
+                                 if confirmed else ())
+            prior_measures = ()
+            if confirmed and profile and rule_context and inventory:
+                from src.holdings_prior_measures import preview as measure_replay
+                prior_measures = measure_replay(st, project_root, profile, active, preview, rule_context)
+            calibration = ()
+            if calibrate:
+                from src.holdings_rule_calibration import render_replay
+                calibration = render_replay(st, project_root, profile, active, preview, rule_context)
+            analogies = ()
+            if compare_others:
+                from src.holdings_draft_analogies import render as compare_reasoning
+                analogies = compare_reasoning(st, profile, active, preview, rule_context)
             replay = _error_replay(holdings[key], active, preview, snapshots.get(key), inventory, cutoff,
                                    quarters=quarters)
             if replay:
                 render_error_replay(st, preview, replay)
-            revenue, guidance = render_draft_guidance(st, project_root, preview, history=history)
+            revenue, guidance = render_draft_guidance(st, project_root, preview, history=history, firsts=firsts)
             render_review_examples(st, preview, guidance)
             operating = render_preview(st, project_root, preview) if confirmed else None
             earlier = baseline = ""
@@ -2400,7 +2618,11 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             stored = st.session_state.get("personal-sec-filings:local") if earlier else None
             monitor = stored[2][1] if stored and len(stored) == 3 and stored[2] else None
             # An ordinary draft can show a different comparison even when the source itself is unchanged.
-            compared = bool(prior or previous or guidance or margins or replay or history)
+            compared = bool(prior or previous or guidance or margins or replay or history or prediction_ranges
+                            or prior_measures or analogies or thesis_warning or first_range or pair_warning)
             st.session_state[preview_key] = scope, _GuidancePreview(
                 revenue, operating, _test_signature(preview, compared=compared), earlier, monitor, margins,
-                replay, baseline, prior, compared=compared, previous_quarter=previous)
+                replay, baseline, prior, compared=compared, previous_quarter=previous, challenge=challenge,
+                calibration=calibration, calibrated=calibrate, prediction_ranges=prediction_ranges,
+                prior_measures=prior_measures, analogies=analogies, thesis_warning=thesis_warning,
+                first_range=first_range, pair_warning=pair_warning)

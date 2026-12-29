@@ -249,32 +249,38 @@ def _selected(profile_key, project_root, today, *, replay_end=None):
         if fd is None:
             return ready, limits
         fcntl.flock(fd, fcntl.LOCK_SH)
-        for ticker in _VENUES:
-            try:
-                yahoo = _read(fd, ticker, "yahoo", today=None)
-            except _ERRORS:
-                limits[ticker] = RESTORE_HISTORY
+        return _selected_locked(fd, today, cutoff)
+
+
+def _selected_locked(fd, today, cutoff=None):
+    """Select one complete source per fund under the caller's existing profile lock."""
+    ready, limits = {}, {}
+    for ticker in _VENUES:
+        try:
+            yahoo = _read(fd, ticker, "yahoo", today=None)
+        except _ERRORS:
+            limits[ticker] = RESTORE_HISTORY
+            continue
+        split = (yahoo or {}).get("last_split")
+        if split:
+            limits[ticker] = f"Yahoo disclosed a split on {split}. Only closes from that date onward qualify."
+        try:
+            external = _read(fd, ticker, "external", today=None if cutoff else today)
+        except _ERRORS:
+            external = None
+        for record in (yahoo, external):
+            if not record:
                 continue
-            split = (yahoo or {}).get("last_split")
-            if split:
-                limits[ticker] = f"Yahoo disclosed a split on {split}. Only closes from that date onward qualify."
-            try:
-                external = _read(fd, ticker, "external", today=None if cutoff else today)
-            except _ERRORS:
-                external = None
-            for record in (yahoo, external):
-                if not record:
-                    continue
-                # Apply all known split restrictions even if the fund was refreshed after the stock window.
-                closes = [bar for bar in record["closes"] if (not split or bar[0] >= split)
-                          and (not cutoff or bar[0] <= cutoff)]
-                if len(closes) < 2 or (cutoff and closes[-1][0] != cutoff):
-                    continue
-                if not cutoff and not 0 <= (today - _iso_date(closes[-1][0])).days <= CURRENT_MAX_AGE_DAYS:
-                    continue
-                # Prefer Yahoo for equal closing dates. Never splice two sources together.
-                if ticker not in ready or closes[-1][0] > ready[ticker]["closes"][-1][0]:
-                    ready[ticker] = dict(record, closes=closes)
+            # Apply all known split restrictions even if the fund was refreshed after the stock window.
+            closes = [bar for bar in record["closes"] if (not split or bar[0] >= split)
+                      and (not cutoff or bar[0] <= cutoff)]
+            if len(closes) < 2 or (cutoff and closes[-1][0] != cutoff):
+                continue
+            if not cutoff and not 0 <= (today - _iso_date(closes[-1][0])).days <= CURRENT_MAX_AGE_DAYS:
+                continue
+            # Prefer Yahoo for equal closing dates. Never splice two sources together.
+            if ticker not in ready or closes[-1][0] > ready[ticker]["closes"][-1][0]:
+                ready[ticker] = dict(record, closes=closes)
     return ready, limits
 
 

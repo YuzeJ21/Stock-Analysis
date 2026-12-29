@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 
 from src import holdings_hypothesis_store as hypotheses
 from src.company_research_notes import valid_notes_cik
-from src.company_sec_online_preview import _utc_timestamp
+from src.company_sec_online_preview import _iso_date, _utc_timestamp
+from src.holdings_events import _market_day
 from src.holdings_explanation_search import later_test_matches
 from src.holdings_kpi_review import CheckedThreshold, preferences_current
 from src.holdings_private_history import publish_history, read_history
@@ -92,10 +93,39 @@ class FilingReview(DatedReview):
     def _valid_time(self, hypothesis, saved):
         return super()._valid_time(hypothesis, saved) and (self.next_test == "" or hypotheses._text(self.next_test))
 
+    @property
+    def follow_up(self):
+        return f"\nNext test · {self.next_test}" if self.next_test else ""
+
+
+@dataclass(frozen=True)
+class ScheduledFilingReview(FilingReview):
+    """Keep undated reviews byte-compatible with the references in existing forecasts."""
+    review_by: str
+
+    def _valid_time(self, hypothesis, saved):
+        day = _iso_date(self.review_by)
+        return super()._valid_time(hypothesis, saved) and self.next_test and day and day >= _market_day(saved)
+
+    @property
+    def follow_up(self):
+        return super().follow_up + f" · Review date {self.review_by} ET"
+
+
+def _filing_schema(rows):
+    if any(isinstance(row, ScheduledFilingReview) for row in rows):
+        return "business-filing-reviews-v2"
+    return "business-filing-reviews-v1"
+
+
+def _filing_record(**fields):
+    kind = ScheduledFilingReview if "review_by" in fields else FilingReview
+    return kind(**fields)
+
 
 _PASSAGES = _FILE, _SCHEMA, LeadReview
 _KPIS = _KPI_FILE, _KPI_SCHEMA, DatedReview
-_FILINGS = "local.business-filing-reviews.json", "business-filing-reviews-v1", FilingReview
+_FILINGS = "local.business-filing-reviews.json", _filing_schema, _filing_record
 
 
 def filing_digest(row, identity, record):
@@ -161,8 +191,13 @@ def filing_review_index(root):
         if fd is None:
             return {}
         fcntl.flock(fd, fcntl.LOCK_SH)
-        rows, _ = hypotheses._read(fd)
-        reviews, _ = _read(fd, rows, _FILINGS)
+        return _filing_index(fd)
+
+
+def _filing_index(fd):
+    """Read the original reviews under the caller's private directory lock."""
+    rows, _ = hypotheses._read(fd)
+    reviews, _ = _read(fd, rows, _FILINGS)
     by_time = {row.saved_at: row for row in rows}
     index = {}
     for review in reviews:
@@ -271,7 +306,7 @@ class DraftFilingReview:
 
 
 def save_filing_review(root, row, issuer, displayed, interpretation, next_test, *, evidence_sha256,
-                       profile_revision, history_revision, revision, monitor_revision):
+                       profile_revision, history_revision, revision, monitor_revision, review_by=None):
     """Rebuild the comparison from local evidence under the same lock as the private review."""
     identity = issuer.ticker, issuer.sec_cik
     if filing_digest(row, identity, displayed) != evidence_sha256:
@@ -282,8 +317,11 @@ def save_filing_review(root, row, issuer, displayed, interpretation, next_test, 
         accepted = displayed.statement[1]
         reading = (f"{test.intervals} · {test.result} · SEC acceptance "
                    f"{test.prior_accepted_at} → {accepted.isoformat()}")
-        return FilingReview(row.saved_at, *identity, evidence_sha256, interpretation, now.isoformat(),
-                            accepted.isoformat(), reading, next_test)
+        fields = (row.saved_at, *identity, evidence_sha256, interpretation, now.isoformat(),
+                  accepted.isoformat(), reading, next_test)
+        if review_by is not None:
+            return ScheduledFilingReview(*fields, review_by)
+        return FilingReview(*fields)
 
     return _save(root, row, identity, record, profile_revision, history_revision, revision, series=_FILINGS)
 
@@ -322,7 +360,7 @@ def _save(root, row, identity, build, profile_revision, history_revision, revisi
             raise ValueError(_BAD)
         updated = (*rows, record)
         name, schema, _ = series
-        publish_history(fd, name, schema, updated)
+        publish_history(fd, name, schema(updated) if callable(schema) else schema, updated)
         if _read(fd, history, series)[0] != updated:
             raise ValueError(_BAD)
         return record

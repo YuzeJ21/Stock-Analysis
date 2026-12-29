@@ -95,7 +95,7 @@ class EventContribution:
     change: float
 
 
-def event_contribution(history, key, move, checks, *, now):
+def contribution_parts(history, key, move, checks, *, now):
     """Compare only recorded, unchanged shares. A later position sheet cannot supply an opening."""
     if not move.dates:
         return None, move.reason or "The stock comparison is unavailable."
@@ -121,9 +121,16 @@ def event_contribution(history, key, move, checks, *, now):
             return None, "The reporting stock's prices have changed. Reopen the comparison."
         values.append(position.shares * opening)
         gains[position.identity] = position.shares * (closing - opening)
-    total = fsum(values)
+    return (sheet.as_of, fsum(values), gains), None
+
+
+def event_contribution(history, key, move, checks, *, now):
+    parts, issue = contribution_parts(history, key, move, checks, now=now)
+    if issue:
+        return None, issue
+    sheet, total, gains = parts
     others = fsum(g for k, g in gains.items() if k != key)
-    return EventContribution(sheet.as_of, gains[key], others, gains[key] / total * 100,
+    return EventContribution(sheet, gains[key], others, gains[key] / total * 100,
                              fsum(gains.values()) / total * 100), None
 
 

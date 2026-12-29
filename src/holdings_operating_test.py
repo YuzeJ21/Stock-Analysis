@@ -520,7 +520,7 @@ def _render_revision(st, entry, result):
     st.caption(note)
 
 
-def render_operating_test(st, figure, result):
+def render_operating_test(st, figure, result, *, prefix="hp-test-"):
     if not result:
         st.caption("Operating test unavailable. Check your confirmed holdings and the original target in Financials.")
         return
@@ -541,7 +541,7 @@ def render_operating_test(st, figure, result):
             st.caption(question)
         st.caption("This checks your original condition against your transcription. It cannot establish what "
                    "caused the financial result. Later guidance leaves the original test unchanged.")
-    key = "hp-test-" + sha256(_json(figure.entry.identity_fields())).hexdigest()[:24]
+    key = prefix + sha256(_json(figure.entry.identity_fields())).hexdigest()[:24]
     with st.expander(f"Check operating evidence for {figure.label.lower()}"):
         _render_revision(st, figure.entry, result)
         _source(st, result.target, "Target at lock · " + result.target.interval, key + "-original")

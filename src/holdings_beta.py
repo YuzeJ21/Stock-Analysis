@@ -28,47 +28,58 @@ def _fit(values, fund):
     return (beta, slopes.to_dict()), None
 
 
-def measure_beta(result, checks, benchmarks, *, now):
-    """Require all 64 closes for the basket. Each fund qualifies independently."""
+def matched_risk_paths(result, checks, benchmarks, *, now, count):
+    """Extend the displayed 21-session comparison without changing its prices or mix."""
     end = _iso_date(result["as_of"])
-    dates = trailing_sessions(end, 64)
+    dates = trailing_sessions(end, count)
     if (not dates or result["reason"] or result.get("history_unverified") or result["unknown_splits"]
             or not result["positions_as_of"] or result["positions_as_of"] > dates[-1]):
-        return (), {}, ["Check the dated holdings and the US session calendar before comparing beta."]
+        return (), {}, {}, ["Check the dated holdings and the US session calendar before comparing risk."]
     positions = [Position(r["ticker"], r["sec_cik"], r["shares"]) for r in result["positions"]]
     as_of = result["positions_as_of"]
     historical = result["historical"]
     if historical and historical_close_day(positions, checks, today=now.date(), positions_as_of=as_of) != end:
-        return (), {}, ["The original checks no longer support this historical close."]
+        return (), {}, {}, ["The original checks no longer support this historical close."]
     recent = result["horizons"]["21"]
     if recent.get("dates") != dates[-22:]:
-        return (), {}, ["The 21-session comparison does not match the US session calendar."]
-    values = {}
+        return (), {}, {}, ["The 21-session comparison does not match the US session calendar."]
+    paths = {}
     for position in positions:
         symbol = position.ticker
         series, reason = checked_session_prices(position, checks.get(position.identity), as_of, now,
                                                 historical_day=end if historical else None)
         if reason:
-            return (), {}, [f"{symbol} · {reason}"]
+            return (), {}, {}, [f"{symbol} · {reason}"]
         if not matches_dates(series, dates):
-            return (), {}, [f"{symbol} · Beta needs 64 matching post-split closes from {dates[0]} to {dates[-1]}."]
+            return (), {}, {}, [f"{symbol} · Need {count} matching post-split closes from {dates[0]} to {dates[-1]}."]
         path = recent["holding_paths"].get(symbol)
         if (not path or path["sec_cik"] != position.sec_cik or path["shares"] != position.shares
                 or tuple(series.iloc[-22:]) != path["closes"]):
-            return (), {}, [f"{symbol} · The prices or holdings changed. Reopen the risk comparison."]
-        values[symbol] = series.loc[dates[0]:dates[-1]] * position.shares
+            return (), {}, {}, [f"{symbol} · The prices or holdings changed. Reopen the risk comparison."]
+        paths[symbol] = series.loc[dates[0]:dates[-1]]
 
-    frame = pd.DataFrame(values)
-    fits, issues = {}, []
+    funds, issues = {}, []
     for symbol in ("SPY", "QQQ"):
         prices = _prices(benchmarks.get(symbol, ()), end if historical else now.date())
         if not matches_dates(prices, dates):
-            issues.append(f"{symbol} · Need 64 matching closes from {dates[0]} to {dates[-1]}.")
+            issues.append(f"{symbol} · Need {count} matching closes from {dates[0]} to {dates[-1]}.")
             continue
         window = prices.loc[dates[0]:dates[-1]]
         if tuple(window.iloc[-22:]) != recent["benchmarks"][symbol].get("closes"):
             issues.append(f"{symbol} · The fund closes changed. Reopen the risk comparison.")
             continue
+        funds[symbol] = window
+    return dates, paths, funds, issues
+
+
+def measure_beta(result, checks, benchmarks, *, now):
+    """Require all 64 closes for the basket. Each fund qualifies independently."""
+    dates, paths, funds, issues = matched_risk_paths(result, checks, benchmarks, now=now, count=64)
+    fits = {}
+    if not funds:
+        return dates, fits, issues
+    frame = pd.DataFrame({r["ticker"]: paths[r["ticker"]] * r["shares"] for r in result["positions"]})
+    for symbol, window in funds.items():
         fit, reason = _fit(frame, window)
         if reason:
             issues.append(f"{symbol} · {reason}")

@@ -149,6 +149,7 @@ class DailyResult:
     assessments: tuple[tuple[str, str], ...] = ()
     accepted_at: datetime | None = None
     source_url: str = ""
+    reading_version: str = ""
 
     @property
     def revenue_declined(self):
@@ -234,13 +235,17 @@ def _profit_drivers(st, companies, available, inventories, checks, coverage, now
 
 
 def _checked_tests(reviews, profile, root, now, prior=None):
-    """Use the same private evidence for both screens during one render, including unavailable tests."""
+    return checked_figure_tests((f for review in reviews for f in review.figures), profile, root, now, prior)
+
+
+def checked_figure_tests(figures, profile, root, now, prior=None):
+    """Reuse private evidence during one render, including unavailable tests."""
     if not profile.confirmed or profile.unmatched or not _private_evidence_available():
         return {}
     from src.holdings_operating_test import operating_tests
 
     tests = dict(prior or {})
-    needed = [f.entry for review in reviews for f in review.figures if f.entry.measure_ref and f.entry not in tests]
+    needed = [f.entry for f in figures if f.entry.measure_ref and f.entry not in tests]
     if needed:
         matched = operating_tests(needed, root, now=now)
         tests.update((entry, matched.get(entry)) for entry in needed)
@@ -321,8 +326,12 @@ def _daily_targets(eligible, operating, profile, snapshots, inventories, root, n
         scope = (profile.revision, latest_snapshot(snapshots[key])["snapshot_id"], inventories[key]["packet_digest"],
                  figures, baseline, period.prior_end, period.prior_source,
                  tuple(test.receipt if test else None for _, test in linked))
+        facts = (key, anchor["accepted_at"], period.accession, period.start, period.end, period.revenue_label,
+                 period.revenue, period.operating_income, period.net_income, period.prior_end, period.prior_source,
+                 _operating_changes(period), figures, scope[-1], assessments)
         target = DailyResult(period.end, sha256(repr(scope).encode()).hexdigest(), *_operating_changes(period),
-                             bool(missed), inside, assessments, _utc_timestamp(anchor["accepted_at"]), period.source_url)
+                             bool(missed), inside, assessments, _utc_timestamp(anchor["accepted_at"]), period.source_url,
+                             sha256(repr(facts).encode()).hexdigest())
         if figures or target.revenue_declined or target.margin_declined:
             targets[key] = target
     return targets

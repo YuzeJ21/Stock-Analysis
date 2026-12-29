@@ -165,7 +165,7 @@ def guidance_under_lock(fd):
     return _read(fd, _GUIDANCE)[0]
 
 
-def operating_evidence(root, *, directory=None):
+def operating_evidence(root, *, directory=None, profile_revision=None):
     """Read targets and corrections together, reusing the caller's lock during confirmation."""
     if not positions_enabled("local"):
         raise ValueError(_BAD)
@@ -174,9 +174,9 @@ def operating_evidence(root, *, directory=None):
             if fd is None:
                 raise ValueError(_BAD)
             fcntl.flock(fd, fcntl.LOCK_SH)
-            return operating_evidence(root, directory=fd)
+            return operating_evidence(root, directory=fd, profile_revision=profile_revision)
     profile = _profile(directory, _read_list(directory, "local"))
-    if profile.unmatched or not profile.confirmed:
+    if profile.unmatched or not profile.confirmed or (profile_revision is not None and profile.revision != profile_revision):
         raise ValueError(_BAD)
     return _read(directory, _GUIDANCE)[0], _read(directory, _READINGS)[0]
 

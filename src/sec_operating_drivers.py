@@ -33,6 +33,7 @@ _DURATION = {
     'CostOfGoodsAndServicesSold': 'Cost of goods and services',
     'InterestIncomeExpenseNet': 'Net interest income',
     'NetCashProvidedByUsedInOperatingActivities': 'Cash from operations',
+    'ShareBasedCompensation': 'Share-based compensation',
     'PaymentsToAcquirePropertyPlantAndEquipment': 'PP&E spending',
 }
 _INSTANT = {'Assets': 'Assets', 'Liabilities': 'Liabilities', 'StockholdersEquity': 'Stockholders’ equity',

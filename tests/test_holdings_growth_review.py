@@ -870,6 +870,223 @@ def _business_plan(record, margin):
     return OperatingHurdle(**vars(record), revenue_m=100., margin_pct=margin, shares_m=10.)
 
 
+def _business_prices_panel():
+    from datetime import datetime
+    from types import SimpleNamespace
+    import streamlit as st
+    from src.holdings_business_prices import render_business_prices
+
+    data = st.session_state.data
+    companies = {}
+    for p in data["profile"].positions:
+        report = SimpleNamespace(identity=p.identity, period=SimpleNamespace(end="2026-09-30", accession="direct"),
+                                 accepted_at=datetime.fromisoformat("2026-10-30T14:00:00+00:00"))
+        companies[p.identity] = SimpleNamespace(latest=report, trends=lambda: ("+8.00%", "-1.50 pp", "—"))
+    render_business_prices(st, companies, next(iter(companies)), **data)
+
+
+def test_business_review_reprices_the_original_operating_case_and_keeps_hypotheticals_separate(tmp_path, plans):
+    data, records = plans
+    data.pop("profile_key")
+    a, b, c = [replace(p, saved_at="2026-10-29T23:00:00Z") for p in records]
+    records[:] = [_business_plan(a, 18.), _business_plan(b, 5.), c,
+                  replace(a, low=20., high=40., saved_at="2026-10-31T01:30:00Z")]
+    original = tuple(records)
+    app = AppTest.from_function(_business_prices_panel, default_timeout=15)
+    app.session_state.data = dict(data, root=tmp_path)
+    app.run()
+    assert not app.exception
+    title = "Business results and price requirements"
+    board = _table(app, title)
+    assert all(s in board for s in ("-1.50 pp", "Higher at both P/Es", "0 → 1 of 2", "2 → 2 of 2",
+                                    "No operating plan", "No plan saved before SEC acceptance"))
+    assert any("50.00% of all stock value" in x.value for x in app.caption)
+    assert any("BBB · 20.00% of all stock value" in x.value for x in app.text)
+    cases = "Business assumptions against current price"
+    current = _table(app, cases)
+    assert all(s in current for s in ("15.00×", "$1.80", "20.00%", "10.00%", "Above", "Below"))
+    assert "20.00×" not in current and "20.00×" in _table(app, "Required growth under the pre-filing")
+    next(w for w in app.number_input if w.label.startswith("Exit diluted")).set_value(20.).run()
+    assert not app.exception and _table(app, cases).count("Below") == 2
+    assert "$0.90" in _table(app, cases) and "Diluted shares" in _table(app, "Operating changes at saved requirements")
+    assert tuple(records) == original and _table(app, title) == board
+    records.insert(1, replace(a, saved_at="2026-10-30T12:00:00Z", snapshot_sha256="e"*64))
+    app.run()
+    assert not app.exception and not _table(app, cases) and "BBB" in _table(app, title)
+    assert "original valuation could not be verified" in _table(app, title)
+
+
+def _shared_event_app(tmp_path, data, monkeypatch):
+    from src import holdings_portfolio_tests as journal
+    from test_holdings_business_review import _widget
+
+    data.pop("profile_key")
+    links = tuple(journal.Link(*p.identity, "Supplier", "Revenue falls YoY.", "2026-07-01", "2026-09-30")
+                  for p in data["profile"].positions)
+    event = journal.Plan("Supply disruption", "Which margins change?", links,
+                         "2026-11-10", "", "2026-08-01T12:00:00Z")
+    monkeypatch.setattr(journal, "load_tests", lambda *a: ({journal.reference(event): event}, {}, None))
+    app = AppTest.from_function(_business_prices_panel, default_timeout=15)
+    app.session_state.data = dict(data, root=tmp_path)
+    app.run()
+    _widget(app.checkbox, "Stress operating plans with one shared event").check().run()
+    return app
+
+
+def test_same_event_separates_changed_operations_from_relaxed_requirements(tmp_path, plans, monkeypatch):
+    from test_holdings_business_review import _widget, _table as rows
+
+    data, records = plans
+    a, b, c = [replace(p, saved_at="2026-10-29T23:00:00Z") for p in records]
+    first, second = _business_plan(a, 18.), _business_plan(b, 8.)
+    records[:] = [first, second, _business_plan(c, 15.),
+                  replace(first, margin_pct=26., saved_at="2026-10-31T01:30:00Z"),
+                  replace(second, high=40., saved_at="2026-10-31T01:31:00Z"),
+                  replace(c, saved_at="2026-10-31T01:32:00Z")]
+    original = tuple(records)
+    app = _shared_event_app(tmp_path, data, monkeypatch)
+    for name, rate in (("AAA", -50.), ("BBB", -25.), ("CCC", 0.)):
+        _widget(app.number_input, name+" sales change (%)").set_value(rate)
+        _widget(app.number_input, name+" margin change (pp)").set_value(0.)
+    app.run()
+    title = "Stock value below both EPS requirements"
+    option = "Replay the event with my latest post-filing plans"
+    assert not rows(app, title)
+    _widget(app.checkbox, option).check().run()
+    assert rows(app, title) == [["No event", "0.00%", "0.00%", "0.00%", "0.00%"],
+                                ["Full event", "35.00%", "20.00%", "15.00%", "0.00%"]]
+    assert any("Paired plans · 35.00%" in c.value and "65.00% (CCC, DDD)" in c.value for c in app.caption)
+    assert rows(app, "What changed the shortfall?")[-2:] == [
+        ["Full event", "AAA", "15.00%", "Left · business inputs alone"],
+        ["Full event", "BBB", "20.00%", "Left · requirements alone"]]
+    assert len(rows(app, "Full event EPS gaps under both plans")) == 4
+    assert tuple(records) == original
+    # A newer, incompatible exit must invalidate the comparison rather than selecting a better match.
+    records.append(replace(records[3], years=4, saved_at="2026-10-31T01:33:00Z"))
+    app.run()
+    assert not _widget(app.checkbox, option).value and not rows(app, title)
+    _widget(app.checkbox, option).check().run()
+    assert any("AAA · Exit dates" in c.value for c in app.caption)
+    assert rows(app, title)[1][1:] == ["20.00%", "20.00%", "0.00%", "0.00%"]
+    assert rows(app, "Shared event exposure by scenario")[-1][1] == "35.00%"
+
+
+def test_shared_event_maps_business_assumptions_to_two_earnings_requirements(tmp_path, plans, monkeypatch):
+    from test_holdings_business_review import _widget, _table as rows
+
+    data, records = plans
+    a, b, c = [replace(p, saved_at="2026-10-29T23:00:00Z") for p in records]
+    records[:] = [_business_plan(a, 18.), _business_plan(b, 5.), c]
+    app = _shared_event_app(tmp_path, data, monkeypatch)
+    exposure = "Shared event exposure by scenario"
+    cases = "Exit earnings under the full event"
+    assert not rows(app, exposure)
+    assert any("No operating inputs" in x.value for x in app.caption)
+    _widget(app.number_input, "AAA sales change (%)").set_value(-50.)
+    _widget(app.number_input, "AAA margin change (pp)").set_value(0.)
+    _widget(app.number_input, "BBB sales change (%)").set_value(0.)
+    _widget(app.number_input, "BBB margin change (pp)").set_value(5.).run()
+    table = rows(app, exposure)
+    assert table[0] == ["0%", "20.00%", "0.00%", "—", "—"]
+    assert table[-1] == ["100%", "15.00%", "15.00%", "AAA", "BBB"]
+    assert any("Modeled · 35.00%" in x.value and "unmodeled · 65.00%" in x.value for x in app.caption)
+    assert len(rows(app, cases)) == 4 and all(row[5] == "$0.90" for row in rows(app, cases) if row[0] == "AAA")
+    assert "$1.80" in _table(app, "Business assumptions against current price")
+    _widget(app.number_input, "AAA sales change (%)").set_value(-100.).run()
+    assert any("positive sales" in w.value for w in app.warning)
+    assert rows(app, exposure)[-1][1:3] == ["0.00%", "0.00%"]
+    records[1] = replace(records[1], margin_pct=8.)
+    app.run()
+    assert _widget(app.number_input, "BBB margin change (pp)").value is None and not rows(app, exposure)
+    assert records[0].operating == (100., 18., 10.)
+
+
+def _due_valuation_panel():
+    import streamlit as st
+    from src.holdings_analytics import analyze_holdings
+    from src.holdings_filing_valuation import render_filing_valuation
+
+    data = st.session_state.data
+    issuer = data["issuers"][0]
+    key = issuer.ticker, issuer.sec_cik
+    owner = data["profile"]
+    result = analyze_holdings(owner.positions, data["checks"], today=data["now"].date(), positions_as_of=owner.as_of)
+    st.session_state.receipt = render_filing_valuation(
+        st, issuer, st.session_state.accepted, "synthetic", profile=owner, result=result, history=data["history"],
+        now=data["now"], project_root=data["project_root"], inventory=data["inventories"][key],
+        check=data["checks"][key], status=data["coverage"][key])
+
+
+def _due_valuation(tmp_path, data):
+    from datetime import datetime
+
+    app = AppTest.from_function(_due_valuation_panel, default_timeout=15)
+    app.session_state.data = dict(data, project_root=tmp_path)
+    app.session_state.accepted = datetime.fromisoformat("2026-10-30T14:00:00+00:00")
+    app.run()
+    assert not app.exception and not app.session_state.receipt and not app.get("html")
+    app.checkbox[0].check().run()
+    assert not app.exception
+    return app
+
+
+def test_filing_valuation_preserves_pre_acceptance_plan_across_multiple_revisions(tmp_path, plans):
+    data, records = plans
+    original = _business_plan(replace(records[0], saved_at="2026-10-29T23:00:00Z"), 18.)
+    middle = replace(original, low=18., margin_pct=21., saved_at="2026-10-30T18:00:00Z")
+    latest = replace(original, rate=2., low=20., high=40., margin_pct=23., saved_at="2026-10-31T01:30:00Z")
+    records[:] = [original, replace(original, low=16., saved_at="2026-10-30T14:00:00Z"), middle,
+                  replace(latest, sec_cik="0000005678"), latest]
+    app = _due_valuation(tmp_path, data)
+    title = "Required EPS growth since saving"
+    revised = "Required growth under the pre-filing and selected later plans"
+    initial = _table(app, title)
+    assert "15.00×" in initial and "20.00×" not in initial
+    assert "15.00× → 20.00×" in _table(app, revised)
+    assert "$1.80 → $2.30" in _table(app, "EPS gaps under the pre-filing and selected later plans")
+    assert _table(app, "Effects of revising the annual price change and exit multiple")
+    assert len(app.selectbox[0].options) == 2
+    receipt = app.session_state.receipt
+    app.selectbox[0].select_index(0).run()
+    assert not app.exception and _table(app, title) == initial and app.session_state.receipt != receipt
+    assert "15.00× → 18.00×" in _table(app, revised)
+    next(c for c in app.checkbox if c.label.startswith("Separate the earnings")).check().run()
+    next(c for c in app.checkbox if c.label.startswith("Compare my operating")).check().run()
+    assert not app.exception and _table(app, "Changes in required annual EPS growth")
+    assert _table(app, "Operating plans against saved and current EPS targets")
+    assert not any("Only the latest saved version" in c.value for c in app.caption)
+    records[2] = replace(middle, years=4)
+    app.run()
+    app.selectbox[0].select_index(0).run()
+    assert not app.exception and _table(app, title) == initial and not _table(app, revised)
+    assert any("different exits" in c.value for c in app.caption)
+
+
+def test_filing_valuation_withholds_unverified_or_backdated_plans_and_prices(tmp_path, plans):
+    data, records = plans
+    prior = replace(records[0], saved_at="2026-10-29T23:00:00Z")
+    later = replace(prior, low=20., high=40., saved_at="2026-10-31T01:30:00Z")
+    records[:] = [replace(prior, saved_at="2026-10-30T14:00:00Z"), later]
+    app = _due_valuation(tmp_path, data)
+    assert not app.get("html") and any("before SEC acceptance" in c.value for c in app.caption)
+    records.insert(0, prior)
+    records.insert(1, replace(prior, saved_at="2026-10-30T12:00:00Z", snapshot_sha256="d"*64))
+    app.run()
+    assert not app.exception and not app.get("html")
+    records.pop(1)
+    records[-1] = replace(later, snapshot_sha256="c"*64)
+    app.run()
+    assert not app.exception and _table(app, "Required EPS growth since saving")
+    assert not _table(app, "Required growth under the pre-filing")
+    data["checks"][prior.identity]["price_status"] = "stale"
+    app.run()
+    assert not app.exception and not app.checkbox and not app.get("html") and not app.session_state.receipt
+    data["checks"][prior.identity]["price_status"] = "checked"
+    app.session_state.accepted = app.session_state.accepted.replace(hour=20)
+    app.run()
+    assert not app.exception and not app.checkbox and not app.get("html")
+
+
 def test_operating_only_revisions_replay_both_targets_and_never_skip_an_intervening_plan(tmp_path, plans):
     data, records = plans
     records[0] = _business_plan(records[0], 18.)

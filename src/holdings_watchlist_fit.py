@@ -59,6 +59,7 @@ class WatchlistResearch:
     inventory: dict | None = None
     thesis_test: FiledTest | None = None
     link_test: FiledTest | None = None
+    coverage: str = ""
 
 
 def _comparison_changes(period):
@@ -861,18 +862,27 @@ def _candidate_conditions(st, company, candidate, linked):
 
 
 def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, limits=None, summaries=None,
-                     linked_forecasts=None):
+                     linked_forecasts=None, project_root=None):
     held = {p.identity: p for p in profile.positions}
     held_issuers = {p.sec_cik for p in profile.positions}
     held_symbols = {p.ticker.replace(".", "-") for p in profile.positions}
     candidates = {k: v for k, v in watchlist.items()
                   if k[1] not in held_issuers and k[0].replace(".", "-") not in held_symbols}
     choices = [r for r in choices if all(link.identity in held and link.identity in watchlist for link in r.links)]
+    focus = st.session_state.pop("hp-priority-focus", None)
+    if focus and (focus[0] != profile.revision or focus[1][0] not in candidates or focus[1][1] not in held):
+        st.warning("The watchlist or holdings changed. Reopen Daily research.")
+        return
     if not candidates:
         return
     scope = profile.revision, revision, tuple(candidates), tuple(r.saved_at for r in choices)
     prefix = "hp-watchlist-fit-" + sha256(repr(scope).encode()).hexdigest()[:24]
     shortlist = _shortlist(st, candidates, prefix, now, profile, checks, choices, summaries)
+    if project_root and shortlist:
+        from src.holdings_candidate_screen import screen
+        screen(st, project_root, profile, watchlist, shortlist, checks, now, prefix, choices, summaries)
+    if focus:
+        st.session_state[prefix] = focus[1][0]
     key = st.selectbox("Unheld company to compare", tuple(candidates), index=None, format_func=lambda k: k[0],
                        placeholder="Review a watchlist company without adding a position", key=prefix)
     if not key:
@@ -905,6 +915,12 @@ def render_candidate(st, watchlist, profile, choices, revision, checks, now, *, 
         if shared:
             st.text("Shared wording to check · " + ", ".join(shared), width="stretch")
     research = shortlist[key] if key in shortlist else load()
+    if project_root and profile.confirmed and not profile.unmatched:
+        if not shortlist:
+            from src.holdings_candidate_screen import screen
+            screen(st, project_root, profile, watchlist, {key: research}, checks, now, prefix, choices, summaries)
+        from src.holdings_research_priority_ui import render_priority
+        render_priority(st, project_root, profile, key, research, watchlist, checks, now, prefix, focus)
     compare = row if thesis and research.thesis_test else None
     linked = {link.identity: watchlist[link.identity][2](hypothesis=compare) for link in row.links} if row else {}
     _business_changes(st, company, research, linked, thesis, follow, now)

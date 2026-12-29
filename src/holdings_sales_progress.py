@@ -110,6 +110,11 @@ def _conflicting_fields(saves, checked, periods, cutoff):
 def sales_progress(before, after, inventory, *, saves=(), now=None, inspected=None):
     """After the share and filing checks, also require the new 10-K to repeat the original sales fact."""
     prior, current = _sales_period(before), _sales_period(after)
+    return compare_sales_periods(prior, current, before, after, inventory, saves=saves, now=now, inspected=inspected)
+
+
+def compare_sales_periods(prior, current, before, after, inventory, *, saves, now, inspected):
+    """Reconcile two independently checked annual periods, including the later comparative."""
     try:
         if not prior or not current or not _same_year_interval(prior, current):
             return None

@@ -1,12 +1,13 @@
 """In-app checks only. A reading is always evaluated from the current Overview evidence."""
 from dataclasses import dataclass
+from decimal import Decimal
 from hashlib import sha256
 
 from src import holdings_review as view
 from src.holdings_alert_rules import RISK_LABELS, load_rules, save_rules, validate
 from src.holdings_pe_alerts import pe_reading
 from src.holdings_profile import positions_enabled
-from src.holdings_risk_alerts import risk_readings
+from src.holdings_risk_alerts import risk_readings, risk_review
 from src.verified_workbench_evidence import _private_evidence_available
 
 
@@ -17,6 +18,7 @@ class Alert:
     detail: str
     issuer: tuple[str, str] | None = None
     filing: str | None = None
+    risk_target: tuple[str, str] | None = None
 
     @property
     def status(self):
@@ -40,10 +42,111 @@ def valuation_alert(issuer, bands, profile, checks, history, inventories, covera
     return Alert(f"{key[0]} P/E", hit, detail, key, url)
 
 
+def _risk_target(profile, key, limit):
+    """Pass the rule identity across navigation without copying any price or reading."""
+    return key, sha256(repr((profile.revision, key, limit)).encode()).hexdigest()
+
+
+def _concentration_review(st, result, limits, readings, prior):
+    from src.holdings_concentration import leading_weight, stock_values
+    from src.holdings_risk import _values_at, _weight_changes
+
+    measures = [(k, n, label) for k, n, label in (("largest", 1, "Largest"), ("top_two", 2, "Top two"))
+                if k in readings and readings[k][0] is not None]
+    if not measures:
+        return
+    if not prior:
+        st.caption("Weight changes since the prior close are unavailable. Check both position dates and prices.")
+        return
+    day, paths = prior
+    baskets = _values_at(paths, 0), _values_at(paths, 1), stock_values(result["positions"])
+
+    def ranked(values, count, limit):
+        if len(values) < count:
+            return "Need two holdings"
+        names, weight = leading_weight(values, count)
+        state = "Above" if weight > Decimal(limit) else "Within"
+        return f"{names} · {weight:.2f}% · {state}"
+
+    rows = [(f"{label} · {limits[k]}%", *(ranked(values, n, limits[k]) for values in baskets))
+            for k, n, label in measures]
+    fields = ("Limit", f"Prior · {day}", "New prices, prior shares", f"Actual · {result['as_of']}")
+    st.markdown("**Would prices alone put me over the limit?**")
+    table = view._table("Concentration at the last two closes", fields, rows)
+    latest = {r["ticker"]: r for r in result["positions"]}
+    changes = _weight_changes(paths, latest, *baskets[1:], window="since the prior close")
+    st.html(view._wrap(table + changes))
+    st.caption("Each column ranks the full stock basket against today’s limit. The middle column holds earlier "
+               "shares fixed at the latest prices. Recorded changes may include corrections.")
+    return baskets
+
+
+def render_limit_links(st, profile, root, summaries, now, result, baskets):
+    """Apply today's reviewed membership to both closes. Never imply historical knowledge of a link."""
+    from src.holdings_drivers import reviewed_business_groups
+    from src.holdings_risk import _weight_steps
+
+    keys = tuple(p.identity for p in profile.positions)
+    day = result["horizons"]["1"]["dates"][0]
+    groups = reviewed_business_groups(
+        st, root, profile, summaries, keys, now, prefix="hp-risk-links",
+        inputs=(day, result["as_of"], baskets),
+        explanation="Apply today’s links to both closes. A link can have opposite effects on different companies. "
+                    "Its weight cannot establish a cause or estimate a loss.")
+    if groups is None:
+        return
+    if not groups:
+        st.caption("This comparison needs a selected assumption with matching disclosures. "
+                   "Review saved links in Financials if none are available.")
+        return
+    selected = [(g.event, {link.ticker for link in g.links}) for g in groups]
+    linked = set().union(*(names for _, names in selected))
+    rest = (baskets[0].keys() | baskets[-1].keys()) - linked
+    if len(selected) > 1:
+        selected.append(("All selected", linked))
+    if rest:
+        selected.append(("Other stocks", rest))
+    rows = [(label, ", ".join(sorted(names)), *_weight_steps(baskets, names)[:4]) for label, names in selected]
+    fields = ("Assumption", "Holdings", day, "Price effect", "Share effect", result["as_of"])
+    st.html(view._wrap(view._table("Weight of reviewed business links", fields, rows)))
+    st.caption("Each row uses all stocks as the denominator. Overlapping links count once in the combined weight. "
+               "Other stocks may share risks that you have not linked.")
+
+
+def render_risk_focus(st, focus, profile, result, limits, checks, benchmarks, now):
+    """Recheck the actual portfolio independently of every hypothetical shock."""
+    targets, opening = focus
+    if not profile.confirmed or limits is None or result["historical"] or result.get("history_unverified"):
+        st.warning("Current risk checks unavailable. Reopen Daily research after verifying the portfolio and limits.")
+        return
+    current = {key: limits[key] for key, token in targets
+               if key in limits and _risk_target(profile, key, limits[key]) == (key, token)}
+    if len(current) != len(targets):
+        st.warning("The position sheet or a selected limit changed. Reopen Daily research to check the new settings.")
+    if not current:
+        return
+    readings, prior = risk_review(current, result, checks, benchmarks, now=now, confirmed=profile.confirmed,
+                                  history=profile.history)
+    states = {True: "Still above", False: "Now within limit", None: "Unavailable"}
+    rows = [(states[hit], detail) for hit, detail in readings.values()]
+    table = view._table("Limits opened from Daily research", ("Current status", "Actual portfolio"), rows)
+    st.html(view._wrap(table))
+    st.caption("These checks use the latest verified closes. Changes in the hypothetical scenario do not affect them.")
+    baskets = _concentration_review(st, result, current, readings, prior)
+    if opening and any(k.endswith("_beta") and hit is True for k, (hit, _) in readings.items()):
+        st.session_state["hp-beta"] = True
+    st.session_state["hp-risk-focus"] = tuple(t for t in targets if t[0] in current), False
+    if baskets is not None:
+        receipt = sha256(repr((profile.revision, current)).encode()).hexdigest()[:24]
+        if st.checkbox("Check shared assumptions behind these weights", key="hp-risk-business-" + receipt):
+            return st.container(), baskets
+
+
 def _evaluate(risk, bands, result, profile, issuers, checks, benchmarks, history, inventories, coverage, now):
     readings = risk_readings(risk, result, checks, benchmarks, now=now, confirmed=profile.confirmed,
                              history=profile.history)
-    alerts = [Alert(RISK_LABELS[k], hit, text) for k, (hit, text) in readings.items()]
+    alerts = [Alert(RISK_LABELS[k], hit, text, risk_target=_risk_target(profile, k, risk[k]) if hit else None)
+              for k, (hit, text) in readings.items()]
     for issuer in issuers:
         if alert := valuation_alert(issuer, bands, profile, checks, history, inventories, coverage, now):
             alerts.append(alert)

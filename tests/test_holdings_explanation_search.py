@@ -426,11 +426,14 @@ def test_shared_test_requires_issuer_window_and_a_public_baseline_before_the_lin
     original = HypothesisLink(*KEY, "Supplier.", "Revenue falls sequentially.", "a" * 64)
     other = HypothesisLink("ZZZZ", "0000009988", "Buyer.", "Revenue rises YoY.", "b" * 64)
 
-    def check(link=original, day="2025-08-01T12:00:01Z"):
+    def check(link=original, day="2025-08-01T12:00:01Z", *, interval=None):
         row = Hypothesis("Demand", "Orders shift.", (link, other), day)
-        return linked_filed_test(FICT, row, saved, checked, _NOW)
+        return linked_filed_test(FICT, row, saved, checked, _NOW, interval=interval)
 
     assert check().direction == "Opposite direction"
+    assert check(interval=("2025-07-01", "2025-09-30")).direction == "Opposite direction"
+    assert not check(interval=("2025-07-02", "2025-09-30"))
+    assert not check(interval=("2025-04-01", "2025-06-30"))
     assert [date for date, _ in check().sources] == ["2025-06-30", "2025-09-30"]
     assert not check(day="2025-08-01T12:00:00Z")
     assert not check(day="2025-09-30T01:00:00Z")

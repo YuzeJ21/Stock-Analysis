@@ -181,17 +181,28 @@ def _verify_positions(root):
     """Exercise Monitor's private readers without rendering financial records."""
     import fcntl
 
+    from src.holdings_alert_rules import load_rules
     from src.holdings_benchmarks import verify_benchmark_histories
     from src.holdings_business_store import load_measure_guidance, load_readings
+    from src.holdings_candidate_criteria import history as candidate_criteria
+    from src.holdings_capital_history import history as capital_assumptions
+    from src.holdings_daily_session import bookmarks
+    from src.holdings_demand_history import _now as scenario_now, load as load_scenarios
     from src.holdings_events import announcements
     from src.holdings_expectations import expectations
+    from src.holdings_first_estimates import first_estimates
+    from src.holdings_gap_memory import history as gap_interpretations
     from src.holdings_guidance import saved_guidance
     from src.holdings_hurdle_store import saved_hurdles
     from src.holdings_kpi_review import _load as load_kpi_choices
     from src.holdings_measure_guidance import original_target
+    from src.holdings_portfolio_tests import verify_history
     from src.holdings_profile import load_position_profile
+    from src.holdings_question_history import history as question_history
+    from src.holdings_research_priority import LinkedPriority, load_priorities
     from src.holdings_review_inbox import _progress as load_review_progress
-    from src.holdings_test_review_store import filing_review_index, original_filing_review
+    from src.holdings_filing_followups import load_follow_ups
+    from src.holdings_test_review_store import load_test_reviews, original_filing_review
     from src.personal_refresh_store import load_refresh
     from src.personal_research_list import _list_directory, load_research_list
 
@@ -213,15 +224,29 @@ def _verify_positions(root):
     estimates, _ = expectations(root)
     if any(e.measure_ref and original_target(e, guides) is None for e in estimates):
         raise ValueError("Missing original operating target")
-    filings = filing_review_index(root)
+    filings, _, _, _ = load_follow_ups(root)
     if any(e.filing_review_ref and original_filing_review(e, filings) is None for e in estimates):
         raise ValueError("Missing original filing review")
     saved_guidance(root)
     saved_hurdles(root)
+    capital_assumptions(root)
+    question_history(root)
+    now = scenario_now()
+    load_scenarios(root, now)
+    load_rules(root)
+    first_estimates(root)
+    gap_interpretations(root)
+    candidate_criteria(root)
+    bookmarks(root)
+    load_test_reviews(root)
+    load_test_reviews(root, kpi=True)
+    priorities, _ = load_priorities(root, now)
+    origins = [(p.origin, p.holding.key, p.saved_at) for p in priorities if isinstance(p, LinkedPriority)]
     with _list_directory(root) as directory:
         if directory is None:
             raise ValueError("Missing private portfolio directory")
         fcntl.flock(directory, fcntl.LOCK_SH)
+        verify_history(directory, now, origins)
         load_review_progress(directory)
     return len(profile.history), histories
 
@@ -244,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-positions", action="store_true",
                         help="With --verify-restore, check positions, Monitor evidence, benchmark histories, "
                              "KPI choices, operating measures, earnings dates, expectations, guidance, "
-                             "valuation assumptions and reviews.")
+                             "valuation assumptions, portfolio tests, reading progress and research priorities.")
     args = parser.parse_args(argv)
     expected = args.expected_sha256
     if args.backup_to is not None and (args.verify_restore or args.source_root is not None or expected is not None):
@@ -289,7 +314,8 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, RecursionError):
             print("Position recovery could not be verified. Check the saved versions, current tracked list, "
                   "Monitor history, benchmarks, KPI choices, operating measures, earnings dates, expectations, "
-                  "guidance, valuation assumptions, review progress and private permissions on a stable copy.",
+                  "guidance, valuation assumptions, review progress, research priorities, portfolio tests and "
+                  "private permissions on a stable copy.",
                   file=sys.stderr)
             return 1
         print(f"Position history verified · {versions} saved versions · latest sheet matches the tracked list.")

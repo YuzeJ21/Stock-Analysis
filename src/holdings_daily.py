@@ -114,7 +114,9 @@ def _quarter_priority(review, target, higher_growth_close=None):
 
 
 def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now, result_targets,
-                 assumptions=(), thesis_targets=None, rising=None, can_compare=False):
+                 assumptions=(), thesis_targets=None, rising=None, can_compare=False, profile=None, project_root=None,
+                 follow_up_forecast=None, portfolio_context=None, agenda_dates=None, searches=None, comparisons=None,
+                 locks=None, shared=(), model_history=None, gap_inputs=None, note_inputs=None):
     if result["historical"] or result.get("history_unverified") or not _private_evidence_available():
         return
     positions = {(r["ticker"], r["sec_cik"]): r for r in result["positions"]}
@@ -122,6 +124,122 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
     thesis_targets = {k: token for k, token in (thesis_targets or {}).items() if k in reasons}
     risk, gaps, links = [], [], {}
     today = calendar[0] if calendar else _market_day(now)
+    tasks = ()
+    portfolio_due = []
+    splits = []
+    portfolio_details = {}
+    upcoming = {}
+    ranges, guidance_changes = {}, []
+    conflicts = ()
+    partial = []
+    signals = []
+    priorities_due = []
+    followed = ()
+    overlaps = []
+    pair_gaps = ()
+    pair_followups = []
+    note_cues = ()
+    capital_updates = ()
+    sales_conflicts = ()
+    if confirmed and profile and not profile.unmatched and project_root and portfolio_context:
+        from src.holdings_portfolio_tests import due_tests
+        from src.holdings_question_monitor import daily_changes
+        from src.holdings_research_priority import due_priorities
+        if note_inputs:
+            from src.holdings_daily_notes import discover as dated_notes
+            try:
+                note_cues = dated_notes(profile, project_root, *note_inputs, now)
+            except (OSError, ValueError, RecursionError):
+                gaps.append("Earlier pair interpretations unavailable")
+            for cue in note_cues:
+                for key in cue.keys:
+                    if key in reasons:
+                        reasons[key].append("New filing evidence for a saved pair interpretation")
+        if gap_inputs and not _hold(result):
+            from src.holdings_daily_gaps import discover
+            pair_gaps = discover(profile, project_root, result, portfolio_context["checks"], *gap_inputs, now,
+                                 followups=pair_followups)
+            for item in pair_followups:
+                for key in item.keys:
+                    if key in reasons:
+                        reasons[key].append("Five-session follow-up ready")
+            for pair in pair_gaps:
+                for key in pair.keys:
+                    if key in reasons:
+                        peer = next(k[0] for k in pair.keys if k != key)
+                        reasons[key].append(f"New joint shortfalls with {peer} vs SPY and QQQ")
+        if model_history:
+            from src.holdings_capital_review import discover as revised_models
+            try:
+                capital_updates = revised_models(profile, project_root, model_history, portfolio_context,
+                                                 st.session_state)
+            except (OSError, ValueError, RecursionError):
+                gaps.append("Capital history unavailable")
+            for cue in capital_updates:
+                if cue.key in reasons:
+                    reasons[cue.key].append("Recheck capital assumptions on the updated DCF")
+        if model_history and locks:
+            from src.holdings_sales_conflicts import daily_conflicts
+            sales_conflicts = tuple(daily_conflicts(profile, portfolio_context, model_history, st.session_state, locks))
+            for cue in sales_conflicts:
+                if cue.key in reasons:
+                    reasons[cue.key].append("Annual DCF exceeds my remaining sales ranges")
+        try:
+            followed = daily_changes(project_root, profile, portfolio_context, overlaps=overlaps)
+        except (OSError, ValueError, RecursionError):
+            gaps.append("Followed questions unavailable")
+        for cue in followed:
+            for identity, _, _, _ in cue.rows:
+                if identity in reasons:
+                    reasons[identity].append("Followed business question changed")
+        try:
+            priorities_due = due_priorities(project_root, profile, portfolio_context["issuers"], now)
+        except (OSError, ValueError, RecursionError):
+            gaps.append("Research priority history unavailable")
+        try:
+            portfolio_due = due_tests(project_root, profile, portfolio_context, details=portfolio_details, splits=splits,
+                                      upcoming=upcoming, ranges=ranges, partial=partial, locks=locks, signals=signals)
+        except (OSError, ValueError, RecursionError):
+            upcoming.clear()
+            ranges.clear()
+            partial.clear()
+            signals.clear()
+            gaps.append("Portfolio tests unavailable")
+        for key in {k for cue in signals for k in cue.members}:
+            if key in reasons:
+                reasons[key].append("Linked forecast results need review")
+        for cue in partial:
+            for key in reasons:
+                if key[0] == cue.filed:
+                    reasons[key].append(cue.prompt)
+        if ranges and locks is not None:
+            from src.holdings_open_contradictions import conflicts as forecast_conflicts
+            conflicts = tuple(forecast_conflicts(ranges, locks, now))
+            for key in {k for cue in conflicts for k in cue.identities}:
+                if key in reasons:
+                    reasons[key].append("Conflicting assumptions before quarter end")
+        if any(link.test.startswith("Revenue ") for plan in ranges.values() for link in plan.links):
+            from src.holdings_guidance import saved_guidance
+            from src.holdings_prediction_guidance import changes
+            try:
+                guidance_changes = changes(ranges, saved_guidance(project_root)[0], now)
+            except (OSError, ValueError, RecursionError):
+                gaps.append("Guidance comparison unavailable")
+            for key in {c.identity for c in guidance_changes}:
+                if key in reasons:
+                    reasons[key].append("Guidance overlap changed before quarter end")
+        for day, _, key in portfolio_due:
+            if key in reasons and (cue := f"Portfolio test due · {day} ET") not in reasons[key]:
+                reasons[key].append(cue)
+    if confirmed and profile and project_root:
+        from src.holdings_filing_followups import filing_tasks, render_filing_tasks
+        try:
+            tasks = filing_tasks(project_root, profile, now)
+        except (OSError, ValueError, RecursionError):
+            gaps.append("Filing follow-ups unavailable")
+        for task in tasks:
+            if task.ready(today) and task.review.identity in reasons:
+                reasons[task.review.identity].append(f"Filing follow-up due · {task.due}")
     if calendar is None:
         gaps.append("Earnings calendar unavailable")
     else:
@@ -147,6 +265,9 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
 
     for key, target in thesis_targets.items():
         reasons[key].append(target.label)
+    for cue in shared:
+        for identity in cue.identities:
+            reasons[identity].append("Shared thesis condition needs review")
     forecasts = {}
     for issuer, item, _ in reports or ():
         key = issuer.ticker, issuer.sec_cik
@@ -278,11 +399,87 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         lines.append("<small>" + view._e("   |   ".join(gaps)) + "</small>")
     lines.append("</section>")
     st.html(view._wrap("".join(lines)))
+    if confirmed and profile and not profile.unmatched and project_root and portfolio_context:
+        from src.holdings_daily_session import questions_for, render_session
+        stored = st.session_state.get("personal-sec-filings:local")
+        questions = questions_for(
+            profile, today, flagged, result_targets, forecasts, rising, reports, inbox, calendar, agenda_dates or {},
+            thesis_targets, searches or {}, comparisons or {}, assumptions, alerts, tasks, portfolio_due,
+            portfolio_details, priorities_due, portfolio_context, coverage, stored[1] if stored else (), splits=splits,
+            guidance_changes=guidance_changes, partial=partial, conflicts=conflicts, shared=shared, followed=followed,
+            signals=signals, sales_conflicts=sales_conflicts)
+        questions.extend(item.reading(profile.revision) for item in overlaps)
+        questions.extend(item.reading() for item in pair_gaps)
+        questions.extend(item.reading() for item in pair_followups)
+        questions.extend(item.reading() for item in note_cues)
+        questions.extend(item.reading() for item in capital_updates)
+        if render_session(st, project_root, profile, questions, values=values, as_of=result["as_of"],
+                          reports=reports, comparisons=comparisons, context=portfolio_context):
+            return
+        if signals:
+            from src.holdings_filed_warnings import render as render_signals
+            render_signals(st, profile, signals, values, result["as_of"])
+        if locks:
+            from src.holdings_shared_wording import render as inspect_forecasts
+            inspect_forecasts(st, project_root, profile, locks, now, values)
+        if upcoming:
+            from src.holdings_open_forecasts import render_shared_forecasts
+            render_shared_forecasts(st, project_root, profile, upcoming, portfolio_context, values)
+    if confirmed and profile and not profile.unmatched:
+        st.button("Compare portfolio businesses", key="hp-daily-business",
+                  on_click=st.session_state.__setitem__, args=("hp-section", "Business review"))
+    for cue in sales_conflicts:
+        st.button(cue.label, key=cue.evidence+"-open", on_click=st.session_state.update,
+                  args=(cue.route(profile.revision),))
+    for cue in (*pair_gaps, *pair_followups, *note_cues, *capital_updates):
+        st.button(cue.title, key=cue.receipt+"-open", on_click=st.session_state.update, args=(cue.route,))
+    for item in overlaps:
+        st.button(item.title, key=item.receipt+"-open", on_click=st.session_state.update,
+                  args=(item.route(profile.revision),))
+    for cue in followed:
+        st.text(cue.reason, width="stretch")
+        st.button(f"Review changes · {cue.original.question}", key=cue.ticket(profile.revision)+"-review",
+                  on_click=st.session_state.update, args=(cue.route(profile.revision),))
+    for cue in shared:
+        st.text(cue.reason, width="stretch")
+        st.button(f"Compare shared thesis evidence · {cue.names}", key=cue.focus+"-visit",
+                  on_click=st.session_state.update, args=(cue.route(),))
+    for cue in partial:
+        st.button(cue.button, key="hp-partial-"+cue.ref,
+                  on_click=st.session_state.update, args=(cue.route(profile.revision),))
+    for cue in conflicts:
+        st.button(f"Inspect forecast conflict · {cue.names} · {cue.end}", key="hp-conflict-"+cue.ref,
+                  on_click=st.session_state.update, args=(cue.route(profile.revision),))
+    for cue in guidance_changes:
+        st.button(f"Inspect guidance change · {cue.identity[0]} · {cue.end} · Test saved {cue.saved_at[:19]} UTC",
+                  key=f"hp-guide-change-{cue.ref}-{cue.identity[1]}",
+                  on_click=st.session_state.update, args=(cue.route(profile.revision),))
+    for group in splits:
+        st.button(f"Compare mixed results · {group.names} · {group.due} ET", key="hp-mixed-"+group.ref,
+                  on_click=st.session_state.update, args=(group.route(profile.revision),))
+    for day, ref, identity in portfolio_due:
+        st.button(f"Review {identity[0]} portfolio test · {day} ET", key=f"hp-portfolio-due-{ref}-{identity[1]}",
+                  on_click=st.session_state.update, args=({"hp-section": "Business review",
+                      "hp-portfolio-focus": (profile.revision, ref, identity)},))
+    for day, pair, stamp in priorities_due:
+        st.button(f"Revisit {pair[0][0]} vs {pair[1][0]} research priority · {day} ET",
+                  key=f"hp-priority-due-{stamp}", on_click=st.session_state.update,
+                  args=({"hp-section": "Financials", "hp-drivers": True, "hp-driver-question": "All operating notes",
+                         "hp-priority-focus": (profile.revision, pair, stamp)},))
+    if tasks:
+        render_filing_tasks(st, tasks, profile, project_root, today, follow_up_forecast)
     if assumptions and (selected := _assumption_choice(st, assumptions)):
         st.button(f"Review shared assumption · {', '.join(selected.names)}", key="hp-daily-hypothesis",
                   on_click=st.session_state.update, args=({"hp-section": "Financials", "hp-hypothesis-focus": selected},))
     if links or result_targets or thesis_targets:
         with st.container(horizontal=True):
+            if risk and confirmed:
+                targets = tuple(a.risk_target for a in alerts if a.triggered and a.risk_target)
+                if targets:
+                    st.button("Review triggered portfolio risks", key="hp-daily-risk",
+                              help="Recheck these limits in Stress test using the current position sheet and closes.",
+                              on_click=st.session_state.update,
+                              args=({"hp-section": "Stress test", "hp-risk-focus": (targets, True)},))
             if compare and not st.session_state.get("hp-forecast-growth"):
                 st.button("Compare saved valuations", key="hp-daily-growth", on_click=st.session_state.update,
                           help="Open Post-earnings and include verified increases in required growth in this queue.",

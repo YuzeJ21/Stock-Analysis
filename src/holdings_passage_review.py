@@ -1,4 +1,4 @@
-"""Opt-in Apple on-device selection from a checked release. All display text is local."""
+"""Opt-in Apple on-device selection from dated passages. All display text is local."""
 from decimal import Decimal, localcontext
 from functools import lru_cache
 from hashlib import sha256
@@ -127,24 +127,36 @@ def _instructions(text):
 
 
 def _directives(entry, selected):
-    fields = {"Assumption": entry.reason, "Alternative": entry.alternative}
+    return _screen(entry.reason, entry.alternative, selected)
+
+
+def _screen(assumption, alternative, selected):
+    fields = {"Assumption": assumption, "Alternative": alternative}
     fields.update((code, note[1]) for code, note in selected.items())
     return [name for name, text in fields.items() if _instructions(text)]
 
 
-def _choose(entry, selected):
-    if not positions_enabled("local") or not 1 <= len(selected) <= 4 or not entry.reason or not entry.alternative:
+def _choose(entry, selected, *, distinguish_invalid=False):
+    return select_passage(entry.reason, entry.alternative, selected, forecast=entry,
+                          distinguish_invalid=distinguish_invalid)
+
+
+def select_passage(assumption, alternative, selected, *, forecast=None, distinguish_invalid=False):
+    if (not positions_enabled("local") or not 1 <= len(selected) <= 4 or not assumption or not alternative
+            or not set(selected).issubset("ABCDEFGH")):
         return "unavailable"
     # This screen is conservative. Constrained choices and independent validation
     # apply even when an instruction slips through as ordinary source text.
-    if _directives(entry, selected):
+    if _screen(assumption, alternative, selected):
         return "instructions"
     selected = {k: note for k, note in selected.items() if not _outlook_only(note[1])}
     if not selected:
         return "outlook"
-    packet = dict(measure=entry.basis, assumption=entry.reason, alternative=entry.alternative, quarter_end=entry.end,
+    packet = dict(assumption=assumption, alternative=alternative,
                   passages=[dict(id=key, date=day.isoformat(), text=text)
                             for key, (day, text, _) in selected.items()])
+    if forecast is not None:
+        packet.update(measure=forecast.basis, quarter_end=forecast.end)
     payload = json.dumps(packet, ensure_ascii=False).encode()
     if len(payload) > 16384:
         return "unavailable"
@@ -152,16 +164,23 @@ def _choose(entry, selected):
     if choice in _HOLDS:
         return choice
     key, _, test = choice.partition(" ")
-    return (key, test) if key in selected and test in _TESTS else "unavailable"
+    if key in selected and test in _TESTS:
+        return key, test
+    return "invalid" if distinguish_invalid else "unavailable"
 
 
-def _selected_wording(st, entry, selected, periods):
-    """The model cannot hide an opposing passage or supply a direction."""
+def _wording(entry, selected):
     eligible = [note for note in selected.values() if not _instructions(note[1]) and not _outlook_only(note[1])]
     comparisons = [forecast_wording(query, eligible, basis=entry.basis) if not _instructions(query) else {}
                    for query in (entry.reason, entry.alternative)]
     wording = {code: tuple(result.get(note, "Unclear") for result in comparisons)
                for code, note in selected.items()}
+    return wording, comparisons
+
+
+def _selected_wording(st, entry, selected, periods):
+    """The model cannot hide an opposing passage or supply a direction."""
+    wording, comparisons = _wording(entry, selected)
     if not any(comparisons):
         st.caption("No clear direction matched the full subject of either explanation. Read the passages directly.")
         return wording
@@ -178,8 +197,38 @@ def _selected_wording(st, entry, selected, periods):
     return wording
 
 
+def _reading_cues(entry, selected):
+    """Suggest where to look when direction is unclear. Never infer causation or select an answer."""
+    from src.holdings_explanation_search import _terms
+
+    if _directives(entry, selected):
+        return ""
+    ignore = {"they", "them", "their", "those", "has", "had", "can", "too", "some", "how", "why",
+              "most", "what", "who", "only", "also", "other", "each", "much", "might", "been", "being"}
+    queries = {"assumption": _terms(entry.reason) - ignore, "alternative": _terms(entry.alternative) - ignore}
+    shared = queries["assumption"] & queries["alternative"]
+    cues = []
+    # Keep every qualifying excerpt. Ranking by word count could hide the opposing observation.
+    for code, (day, text, _) in sorted(selected.items()):
+        if _outlook_only(text):
+            continue
+        matches = []
+        for label, query in queries.items():
+            terms = _terms(text) & query
+            if len(terms) >= 2 and terms - shared:
+                words = sorted(terms - shared) + sorted(terms & shared)
+                matches.append(f"{label} · {', '.join(words[:3])}")
+        if matches:
+            cues.append(f"{code} ({day}) · " + " / ".join(matches))
+    if not cues:
+        return ""
+    return "Shared wording only. Direction remains unclear.\n" + "\n".join(cues) + (
+        "\nWhich observation would distinguish the explanations for the same business and period?")
+
+
 def _manual_challenge(wording, rate_conflicts, *, amount_conflicts=(), direction_conflicts=(), pairs=(),
-                      unresolved=(), different_periods=(), opposing=(), sequential=(), revisions=()):
+                      unresolved=(), different_periods=(), opposing=(), sequential=(), revisions=(),
+                      entry=None, selected=None, operating_question=""):
     """Choose a check from selected passage IDs and deterministic comparisons only."""
     issues = [code for code in wording if code in rate_conflicts or code in amount_conflicts]
     if any(code in amount_conflicts for code in issues):
@@ -208,6 +257,8 @@ def _manual_challenge(wording, rate_conflicts, *, amount_conflicts=(), direction
     if pending := [code for code in wording if code in revisions]:
         return (f"{', '.join(pending)} · Check the revision against the exact 10-Q amount. "
                 "Does the release give enough precision to tell which estimate was closer?")
+    if operating_question:
+        return operating_question
     # Keep the same passage references when the owner changes the order of selection.
     wording = dict(sorted(wording.items()))
     for subject, index in (("assumption", 0), ("alternative", 1)):
@@ -243,6 +294,9 @@ def _manual_challenge(wording, rate_conflicts, *, amount_conflicts=(), direction
             return (f"{first[pair]} · The wording challenges the assumption. {other} challenges the alternative. "
                     "Check the dates and scope of each claim. What observation would distinguish the explanations?")
         return f"{first[pair]} · The wording {prompt}"
+    if entry and selected and all(pair == ("Unclear", "Unclear") for pair in wording.values()):
+        if cues := _reading_cues(entry, selected):
+            return cues
     return "Where do the explanations make different predictions? Check the same measure and period in the source."
 
 
@@ -321,9 +375,16 @@ def _outside_selection(st, entry, choices, selected, key, ticket, conflicts, dif
         st.caption("Remove a passage above to make room for a different one.")
 
 
+def _matches_locked_test(entry, operating):
+    from src.holdings_measure_guidance import original_target
+
+    return bool(entry.measure_ref and operating and not operating.problem and operating.rule == entry.measure_rule
+                and original_target(entry, (operating.target,)) == operating.target)
+
+
 def _operating_contrast(st, entry, selected, operating):
     """Keep the private threshold check outside the model request and its interpretation."""
-    if not entry.measure_ref or operating is None or operating.met is None:
+    if not _matches_locked_test(entry, operating):
         return
     eligible = {code: note for code, note in selected.items()
                 if not _instructions(note[1]) and not _outlook_only(note[1])}
@@ -342,12 +403,7 @@ def _operating_contrast(st, entry, selected, operating):
 
 def _operating_claims(entry, selected, operating, prior_end, year_ago, previous_quarter):
     """Use the filing only to check dates. The operating numbers come from private transcriptions."""
-    from src.holdings_measure_guidance import measure_reference
-
-    if (not entry.measure_ref or not operating or operating.problem or not operating.baselines
-            or operating.target.identity != (entry.ticker, entry.sec_cik)
-            or (operating.target.start, operating.target.end) != (entry.start, entry.end)
-            or measure_reference(operating.target) != entry.measure_ref):
+    if not _matches_locked_test(entry, operating) or not operating.baselines:
         return {}
     baselines = {label: row for label, row, issue in operating.baselines if not issue}
     matches, verified = {}, {}
@@ -376,6 +432,20 @@ def _operating_claims(entry, selected, operating, prior_end, year_ago, previous_
         if report and (str(report.period.start), str(report.period.end)) == (base.start, base.end):
             matches[code] = window, direction, base, report.period.source_url, update, rate
     return matches
+
+
+def _operating_question(operating, selected, claims, conflicts):
+    if not conflicts:
+        return ""
+    references = []
+    for code in sorted(conflicts):
+        window, _, base, _, update, _ = claims[code]
+        label = "corrected baseline" if update else "baseline"
+        references.append(f"{code} ({selected[code][0]}) · {window} · {label} {base.end} → {operating.target.end}")
+    return (f"{operating.target.metric} · The wording and your private readings point in different directions.\n"
+            + "\n".join(references)
+            + "\nDo the passages and readings use the same units, definition and fiscal dates? "
+              "The filings verify the dates only.")
 
 
 def _check_operating_claims(st, operating, claims, key):
@@ -839,6 +909,36 @@ def _check_rates(st, figure, rates, prior, *, selected, sequential=False):
     return conflicts
 
 
+def _paired_reading(st, original, reverse, selected, wording):
+    """Summarize the two constrained picks without treating a selection as evidence of direction."""
+    rows = []
+    for i, (side, result) in enumerate((("Original assumption", original), ("Alternative", reverse))):
+        if isinstance(result, tuple):
+            code, angle = result
+            rows.append((side, code, str(selected[code][0]), wording[code][i], _TESTS[angle][0]))
+        else:
+            rows.append((side, "Abstained" if result == "skip" else "Unavailable", "—", "—", "—"))
+    fields = ("Challenged", "Pick", "Date", "Wording vs this side", "Question to check")
+    st.html(view._wrap(view._table("Two readings of the same release", fields, rows)))
+    if not isinstance(original, tuple) or not isinstance(reverse, tuple):
+        st.caption("A missing pick leaves that explanation unresolved. It gives the other side no extra support.")
+        return
+    a, b = original[0], reverse[0]
+    if a == b or " ".join(selected[a][1].casefold().split()) == " ".join(selected[b][1].casefold().split()):
+        st.caption("Both readings chose the same wording. Count it once. What observation would distinguish "
+                   "these explanations?")
+    elif selected[a][2] == selected[b][2]:
+        st.caption("Different passages come from the same source. Check the full context before counting them "
+                   "as separate observations.")
+    else:
+        st.caption("Different selections can describe the same event. Verify that the sources are independent "
+                   "and cover the same period before drawing a conclusion.")
+    for code, i, side in ((a, 0, "original assumption"), (b, 1, "alternative")):
+        if wording[code][i] == "Same":
+            st.caption(f"Passage {code} points in the same direction as the {side} it was asked to challenge. "
+                       "Check the stated cause separately.")
+
+
 def render_passage_review(st, figure, notes, key, anchor, *, operating=None, year_ago=None,
                           prior_end=None, release_basis=None, guidance=None, previous_quarter=None, lesson_source=None):
     """The parent has verified the issuer, locked forecast, current filing and release dates."""
@@ -847,6 +947,8 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
     entry = figure.entry
     choices = dict(zip("ABCDEFGH", dict.fromkeys(notes)))
     with st.expander(f"Challenge my {figure.label.lower()} assumption on this Mac"):
+        from src.holdings_passage_memory import render as recall_wording
+        recall = recall_wording(st, entry, choices, key, lesson_source)
         st.caption(f"Choose up to four passages. Only the measure ({entry.basis}), the two explanations below, "
                    f"the quarter end ({entry.end}) and selected dated excerpts go to Apple’s on-device model "
                    "when you ask. No cloud fallback or automatic save.")
@@ -856,8 +958,10 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
                                 max_selections=4, key=key + "-passages")
         selected = {k: choices[k] for k in picked if k in choices}
         state = "hp-challenge-result-" + entry.basis
+        reverse_state = state + "-reverse"
         if not selected or len(selected) != len(picked):
             st.session_state.pop(state, None)
+            st.session_state.pop(reverse_state, None)
             return
         receipt = operating.receipt if operating else None
         claims = _operating_claims(entry, selected, operating, prior_end, year_ago, previous_quarter)
@@ -883,11 +987,12 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
                 st.caption("The earlier lesson could not be verified. Revision comparison withheld.")
         # Retain the manual selection, but invalidate a model choice if the release comparison changes.
         scope = (key, figure, anchor, choices, selected, receipt, prior, prior_end, release_basis, guidance, previous,
-                 claims, lesson)
+                 claims, lesson, recall)
         ticket = sha256(repr(scope).encode()).hexdigest()[:24]
         previous_ticket, answer = st.session_state.get(state, (None, None))
         if previous_ticket != ticket:
             st.session_state.pop(state, None)
+            st.session_state.pop(reverse_state, None)
             answer = None
         st.caption(f"Locked {figure.locked} · Expected {exact_usd(figure.target)} · "
                    f"Filed {exact_usd(figure.reported)} · Difference {exact_usd(figure.difference, signed=True)}")
@@ -967,10 +1072,12 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
         question = _manual_challenge(wording, rate_conflicts, amount_conflicts=amount_conflicts, pairs=pairs,
                                      direction_conflicts=direction_conflicts, unresolved=unresolved,
                                      different_periods=different_periods, opposing=opposing, sequential=quarter_conflicts,
-                                     revisions=revisions)
+                                     revisions=revisions, entry=entry, selected=selected,
+                                     operating_question=_operating_question(operating, selected, claims, private_conflicts))
         st.text("Manual check · " + question, width="stretch")
         if directed := _directives(entry, selected):
             st.session_state.pop(state, None)
+            st.session_state.pop(reverse_state, None)
             st.caption(f"Manual review only · {', '.join(directed)}. Possible instructions detected. "
                        "No model request was made. You can still inspect the original sources.")
             return
@@ -982,14 +1089,37 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
             with st.spinner("Checking the selected wording on this Mac…"):
                 answer = _choose(entry, selected)
             st.session_state[state] = ticket, answer
+            st.session_state.pop(reverse_state, None)
             # A cold model start can outlast a change to the profile, notes or checked filing.
             st.rerun()
-        if isinstance(answer, str):
-            st.caption(_HOLDS.get(answer, _HOLDS["unavailable"]) + " Continue with the manual check above.")
-        elif answer:
-            code, test = answer
+        reverse = None
+        if (isinstance(answer, tuple) or answer == "skip") and entry.reason != entry.alternative:
+            st.caption("Second reading · Swap the two explanations and ask the same model to challenge the "
+                       "alternative using the same selected observations. Neither reading sees the other's answer.")
+            if st.button("Challenge the alternative on this Mac", key="hp-reverse-" + ticket):
+                with st.spinner("Checking the alternative on this Mac…"):
+                    result = select_passage(entry.alternative, entry.reason, selected, forecast=entry)
+                st.session_state[reverse_state] = ticket, result
+                st.rerun()
+            reverse_ticket, result = st.session_state.get(reverse_state, (None, None))
+            if reverse_ticket == ticket:
+                reverse = result
+                _paired_reading(st, answer, reverse, selected, wording)
+        for index, pick in enumerate((answer, reverse)):
+            if pick is None:
+                continue
+            if isinstance(pick, str):
+                side = ("Alternative · " if index else "Original · ") if reverse else ""
+                st.caption(side + _HOLDS.get(pick, _HOLDS["unavailable"]) + " Continue with the manual check above.")
+                continue
+            code, test = pick
             question, follow_up = _TESTS[test]
-            st.markdown(f"**Passage to question · {code}**")
+            if index and isinstance(answer, tuple) and code == answer[0]:
+                if pick != answer:
+                    st.text(f"Alternative · {question}\nNext test · {follow_up}", width="stretch")
+                continue
+            heading = "Question the alternative" if index else "Passage to question"
+            st.markdown(f"**{heading} · {code}**")
             st.caption(_selection_check(code, wording, different_periods=different_periods))
             if code in private_conflicts:
                 st.caption(f"Passage {code} differs from the direction in your private readings. "
@@ -1030,4 +1160,4 @@ def render_passage_review(st, figure, notes, key, anchor, *, operating=None, yea
                            "Reconcile the source before judging the revision.")
             st.text(f"Open question · {question}\nNext test · {follow_up}", width="stretch")
             st.caption("The model picked a passage and a question from a fixed list. "
-                       "Whether the passage challenges your assumption remains for you to verify.")
+                       "Whether the passage challenges the explanation remains for you to verify.")

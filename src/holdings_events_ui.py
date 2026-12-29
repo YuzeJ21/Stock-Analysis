@@ -107,7 +107,7 @@ def _shared_table(result, groups):
     return view._table("Shared first close", ("First close · ET", "Holdings", "Stock value", "Weight"), rows)
 
 
-def _test_move(st, result, profile, active, revision, today, shared, limits):
+def _test_move(st, result, profile, active, revision, today, shared, limits, clusters=()):
     month = _window(active, today, 30)
     if not month or _hold(result):
         return
@@ -117,6 +117,9 @@ def _test_move(st, result, profile, active, revision, today, shared, limits):
         for day in days:
             windows[day] = tuple(key for key in month if active[key].report == day)
     windows.update({f"Shared close {day}": group for day, group in shared.items()})
+    for group in clusters:
+        if not any(set(keys) == set(group.keys) for keys in shared.values()):
+            windows[f"Five sessions from {group.start}"] = group.keys
     options = ["Off", *(name for name, keys in windows.items() if keys)]
     selected = st.selectbox("Test a price move around earnings", options, key="hp-event-window")
     if selected not in windows or not windows[selected]:
@@ -184,7 +187,8 @@ def _editor(st, root, sheet, dates, revision, checked, today):
 
 
 def render_earnings_exposure(st, issuers, result, profile, inventories, *, incomplete, entries, snapshots,
-                             checks, benchmarks, summaries, profile_key, project_root, limits=None, release_focus=None):
+                             checks, benchmarks, summaries, profile_key, project_root, limits=None, release_focus=None,
+                             agenda_dates=None):
     if (not issuers or not positions_enabled(profile_key) or result["historical"]
             or result.get("history_unverified") or profile.unmatched):
         return
@@ -225,6 +229,8 @@ def render_earnings_exposure(st, issuers, result, profile, inventories, *, incom
             states[key] = ("Review saved release" if str(release["released"]) == dates[key].report
                            else "Check release date")
     active = {k: dates[k] for k in ids if states[k] in ("Upcoming", "Today")}
+    if agenda_dates is not None:
+        agenda_dates.update({k: dates[k] for k in ids if k in dates})
     shared = _shared_closes(active, now)
     title = f"Earnings exposure · {len(active)} of {len(ids)} holdings with upcoming dates"
     past = sum(states[k] in ("Past date", "Later period on file") and dates[k].report < str(today) for k in ids)
@@ -273,7 +279,11 @@ def render_earnings_exposure(st, issuers, result, profile, inventories, *, incom
         st.html(view._wrap(_calendar(result, dates, states, checked, reports, disclosed)))
         st.caption("Period links match your entered period end. The latest SEC results filing is separate "
                    "and may cover another period. Dates are private entries. No reminder or external alert is created.")
-        _test_move(st, result, profile, active, revision, today, shared, limits)
+        from src.holdings_earnings_clusters import render_clusters, windows
+        clusters, unknown = windows(active, now)
+        if clusters:
+            render_clusters(st, project_root, profile, result, active, entries, now, clusters, unknown)
+        _test_move(st, result, profile, active, revision, today, shared, limits, clusters)
         filings = {key: anchor for key, (_, anchor) in reports.items() if anchor and key not in incomplete
                    and checks.get(key, {}).get("filing_status") == "checked"
                    and not checks[key].get("filing_comparison_incomplete")}

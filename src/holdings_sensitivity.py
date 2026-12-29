@@ -3,6 +3,7 @@
 from itertools import combinations
 from math import fsum, isclose
 
+from src.holdings_implied_sales import growth_solutions
 from src.online_peer_valuation import _positive
 from src.online_research_tools import _finite, run_online_scenario
 from src.online_scenario_ui import _amount, _rate, _table
@@ -110,12 +111,55 @@ def render_reverse_cases(st, cases, target, currency):
                "The model cannot establish whether the business can sustain that margin.")
 
 
+def _growth_inputs(path, inputs):
+    def rate(value):
+        if value < inputs["wacc"] and _rate(value) == _rate(inputs["wacc"]):
+            return f"Just below {_rate(inputs['wacc'])}"
+        return _rate(value)
+
+    def display(formatter):
+        if path.low == path.high:
+            return formatter(path.low)
+        return f"{formatter(path.low)} to {formatter(path.high)}"
+
+    return [display(rate), display(lambda g: margin_change(g, inputs["revenue_growth"]))]
+
+
+def _reverse_sales(st, context, cases, target, currency):
+    rows = []
+    for name, case in cases.items():
+        inputs = case["assumptions"]
+        paths = growth_solutions(context, inputs, target)
+        label = f"{name} · {_rate(inputs['fcf_margin'])} FCFF margin · {_rate(inputs['revenue_growth'])} growth"
+        if not paths:
+            reason = "Could not verify" if paths is None else "Outside growth limits"
+            if paths == () and inputs["fcf_margin"] <= 0:
+                reason = "Positive EV needs a positive margin"
+            rows.append((label, [reason, "—", "—", "—", "—", "—"]))
+            continue
+        for n, path in enumerate(paths, 1):
+            growth = " → ".join(map(_rate, path.applied))
+            title = f"{label} · Path {n}" if len(paths) > 1 else label
+            rows.append((title, [*_growth_inputs(path, inputs), growth, _amount(path.first_sales),
+                                 _amount(path.exit_sales), _amount(path.checked_ev)]))
+    labels = ["Growth input", "Input − mine", "Applied annual growth", "Year 1 sales", "Exit sales", "Checked EV"]
+    st.markdown(_table(f"Sales paths to {currency} {_amount(target)} enterprise value", "My case", labels, rows),
+                unsafe_allow_html=True)
+    st.caption("Each case keeps your FCFF margin, discount rate, terminal growth and horizon. The model tests "
+               "growth inputs from −50% to 40%. Final forecast growth has a −10% floor and resets when the "
+               "input reaches the discount rate. Different inputs can produce the same enterprise value. "
+               "A range means every input in it produces the same one-year path. Gaps are in percentage points. "
+               "Sales and EV use the annual filing currency. These paths are hypothetical.")
+
+
 def render_dcf_sensitivity(st, context, cases, *, key):
     """Each case uses the same annual filing, WACC, terminal growth and forecast horizon."""
     first = next(iter(cases.values()))
     currency, inputs = first["currency"], first["assumptions"]
     if (target := inputs.get("assumed_enterprise_value")) is not None:
         render_reverse_cases(st, cases, target, currency)
+        if st.checkbox("What sales growth would support this EV at my margins?", key=key + ":sales"):
+            _reverse_sales(st, context, cases, target, currency)
     fixed = {key: inputs[key] for key in ("wacc", "terminal_growth", "forecast_years")}
     pairs = {name: (case["assumptions"]["revenue_growth"], case["assumptions"]["fcf_margin"])
              for name, case in cases.items()}

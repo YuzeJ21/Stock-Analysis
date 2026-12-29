@@ -245,7 +245,7 @@ def _common_ev(st, comparison, currency, key):
 
 
 def _show_required_margins(st, before, after, comparison, key):
-    if not st.checkbox("Compare required FCFF margins at one enterprise value", key=key):
+    if not st.checkbox("Compare required FCFF margins and sales growth at one enterprise value", key=key):
         return
     currency = comparison["latest"]["annual"].currency
     target = _common_ev(st, comparison, currency, key)
@@ -261,6 +261,8 @@ def _show_required_margins(st, before, after, comparison, key):
         st.caption("The reverse comparison could not be reproduced. Check both saves.")
         return
     render_reverse_cases(st, cases, target, currency)
+    from src.holdings_sales_bridge import render_sales_bridge
+    render_sales_bridge(st, before, after, cases, target, currency, key)
     a, b = (case["assumptions"] for case in cases.values())
     if (a["revenue_growth"] == b["revenue_growth"] and a["forecast_years"] == b["forecast_years"]
             and a["growth_path"] != b["growth_path"]):

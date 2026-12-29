@@ -391,21 +391,34 @@ def _range_outcome(entry, prior, reported):
             f"{view.exact_usd(guidance)}\n{label} included reported revenue of {view.exact_usd(reported)}.{detail}")
 
 
-def _preview_receipt(entry, rows, ends=()):
+def _preview_receipt(entry, rows, ends=(), first=None):
     # An empty match also matters if the first guidance is recorded after preview.
     prior = tuple(r for r in rows if r.identity == (entry.ticker, entry.sec_cik)
                   and r.basis == entry.basis and r.end in ends)
-    scope = entry.ticker, entry.sec_cik, entry.start, entry.end, entry.basis, _at_lock(rows, entry), prior
-    return ends, sha256(repr(scope).encode()).hexdigest()
+    # An earlier transcription or withdrawal can change the comparison even if the latest range is identical.
+    path = tuple(r for r in rows if first and r.identity == (entry.ticker, entry.sec_cik)
+                 and (r.start, r.end, r.basis) == (entry.start, entry.end, entry.basis)
+                 and _utc_timestamp(r.saved_at) < _utc_timestamp(entry.saved_at))
+    scope = entry.ticker, entry.sec_cik, entry.start, entry.end, entry.basis, _at_lock(rows, entry), prior, first, path
+    return ends, first is not None, sha256(repr(scope).encode()).hexdigest()
 
 
-def guidance_still_matches(fd, entry, receipt):
+def guidance_still_matches(fd, entry, receipt, *, confirmed):
     """The estimate writer already holds the exclusive lock on the same directory."""
+    if not isinstance(receipt, tuple) or len(receipt) != 3:
+        return False
+    first = None
     try:
         rows, _ = _read(fd)
+        if receipt[1]:
+            from src.holdings_first_estimates import _read as read_firsts, _same
+            if not confirmed:
+                return False
+            firsts, _ = read_firsts(fd, _utc_timestamp(entry.saved_at))
+            first = next((f for f in firsts if _same(f, entry)), None)
     except (OSError, ValueError, RecursionError):
         return False
-    return isinstance(receipt, tuple) and receipt == _preview_receipt(entry, rows, receipt[0])
+    return receipt == _preview_receipt(entry, rows, receipt[0], first)
 
 
 def _error_comparison(actual, target, boundary):
@@ -524,7 +537,7 @@ def _draft_examples(st, draft, latest, rows, history):
         _departure_sources(st, sources, "hp-draft-compare")
 
 
-def render_draft_guidance(st, root, draft, *, history=()):
+def render_draft_guidance(st, root, draft, *, history=(), firsts=()):
     """Return the save receipt and the active range from the same preview cutoff."""
     if draft.basis not in _REVENUE:
         return None, None
@@ -535,8 +548,12 @@ def render_draft_guidance(st, root, draft, *, history=()):
         return "unverified", None
     latest = _at_lock(rows, draft)
     render_recording_gaps(st, ((entry, rows) for entry, _ in history), preview=True)
+    first = None
+    if latest and firsts:
+        from src.holdings_first_estimates import _same
+        first = next((f for f in firsts if _same(f, draft)), None)
     # A first backfill for a checked quarter can change the reminder even without current guidance.
-    receipt = _preview_receipt(draft, rows, tuple(entry.end for entry, _ in history))
+    receipt = _preview_receipt(draft, rows, tuple(entry.end for entry, _ in history), first)
     if not latest:
         _draft_examples(st, draft, latest, rows, history)
         return receipt, None
@@ -554,6 +571,9 @@ def render_draft_guidance(st, root, draft, *, history=()):
                    key="hp-guidance-draft-" + draft.sec_cik)
     st.caption("Uses your latest matching transcription saved before this preview. "
                "The comparison can change before you lock the estimate.")
+    if first:
+        from src.holdings_guidance_offsets import render_preview
+        render_preview(st, first, draft, rows)
     _draft_examples(st, draft, latest, rows, history)
     return receipt, None if latest.withdrawn else latest
 
@@ -946,7 +966,8 @@ def _history(st, issuer, rows, snapshot, inventory, check, now, root):
     return latest
 
 
-def render_guidance(st, issuers, profile, snapshots, inventories, checks, *, project_root, now):
+def render_guidance(st, issuers, profile, snapshots, inventories, checks, *, project_root, now,
+                    coverage=None, incomplete=()):
     if not issuers or not positions_enabled("local") or profile.unmatched:
         return
     with st.expander("Management guidance", key="hp-guidance", on_change="rerun") as panel:
@@ -958,6 +979,11 @@ def render_guidance(st, issuers, profile, snapshots, inventories, checks, *, pro
             st.warning("Saved guidance could not be verified. Existing records have been left unchanged.")
             return
         held = {(i.ticker, i.sec_cik): i for i in issuers}
+        if profile.confirmed and rows and coverage is not None and st.checkbox(
+                "When my range disagreed with guidance, what happened next?", key="hp-guide-disagreement"):
+            from src.holdings_guidance_disagreements import render
+            render(st, project_root, held, snapshots, inventories, checks, coverage, incomplete, rows, now)
+            return
         key = st.selectbox("Guidance for", list(held), format_func=lambda k: k[0], key="hp-guide-issuer")
         st.caption("Transcribe management’s quarterly US GAAP revenue guidance from a dated public source. "
                    "Exclude adjusted or segment figures. Only the reported result comes from verified statements. "

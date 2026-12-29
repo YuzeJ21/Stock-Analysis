@@ -173,13 +173,13 @@ def filed_test(issuer, follow, snapshot, checked, now):
     return _dated_test(issuer, condition.summary, _recorded(condition), snapshot, checked, now, scope, review)
 
 
-def linked_filed_test(issuer, hypothesis, snapshot, checked, now):
+def linked_filed_test(issuer, hypothesis, snapshot, checked, now, *, interval=None):
     """Use the test from this exact saved business link, independently of the single-company journal."""
     link = next((item for item in hypothesis.links if item.identity == (issuer.ticker, issuer.sec_cik)), None)
     if not link or not checked or not snapshot:
         return None
     recorded = _utc_timestamp(hypothesis.saved_at)
-    return _dated_test(issuer, link.test, recorded, snapshot, checked, now, (hypothesis, link))
+    return _dated_test(issuer, link.test, recorded, snapshot, checked, now, (hypothesis, link), interval=interval)
 
 
 def filing_prediction(wording):
@@ -191,18 +191,26 @@ def filing_prediction(wording):
     return prediction
 
 
-def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review=None):
+def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review=None, *, interval=None):
     prediction = filing_prediction(wording)
     if not prediction:
         return None
-    current, _ = _direct_quarter(issuer, snapshot, checked, now)
+    current, _ = _direct_quarter(issuer, snapshot, checked, now, interval[1] if interval else None)
     if not current:
         return None
     end = current.period.end
     if (recorded.date().isoformat() >= end or recorded >= current.accepted_at
-            or (review and _recorded(review) >= current.accepted_at)
-            or original_period_filing(checked, end) != checked["latest"]["quarterly"]
-            or any(r["period_end"] >= end for r in checked["periods"]["annual"] + checked.get("metadata_gaps", []))):
+            or (review and _recorded(review) >= current.accepted_at)):
+        return None
+    anchor = original_period_filing(checked, end)
+    if interval:
+        if (interval != (current.period.start, end) or not anchor or anchor["form"] != "10-Q"
+                or anchor["accession"] != current.period.accession
+                or _utc_timestamp(anchor["accepted_at"]) != current.accepted_at):
+            return None
+        scope = (*scope, interval)
+    elif (anchor != checked["latest"]["quarterly"]
+          or any(r["period_end"] >= end for r in checked["periods"]["annual"] + checked.get("metadata_gaps", []))):
         return None
     subject, verb, window = prediction
     if window == YEAR_OVER_YEAR:
@@ -217,6 +225,20 @@ def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review
     original = original_period_filing(checked, prior.period.end)
     if not original or original["accession"] != prior.period.accession:
         return None
+    measured = measure_pair(subject, prior, current)
+    if not measured:
+        return None
+    basis, before, after = measured
+    scope = (issuer.ticker, issuer.sec_cik, *scope,
+             checked["packet_digest"], latest_snapshot(snapshot)["snapshot_sha256"])
+    receipt = sha256(repr(scope).encode()).hexdigest()
+    sources = tuple((r.period.end, r.period.source_url) for r in (prior, current))
+    return FiledTest(subject, verb in _RISING, before, after, sources, receipt, window, basis,
+                     (prior.period.start, current.period.start), prior.accepted_at.isoformat())
+
+
+def measure_pair(subject, prior, current):
+    """The journal and retrospective questions must use the same reported definition."""
     basis = ""
     if subject != "net income":
         concepts = _SALES.intersection(current.figures, prior.figures)
@@ -228,12 +250,7 @@ def _dated_test(issuer, wording, recorded, snapshot, checked, now, scope, review
         before, after = (_value(report, subject, basis) for report in (prior, current))
     if before is None or after is None:
         return None
-    scope = (issuer.ticker, issuer.sec_cik, *scope,
-             checked["packet_digest"], latest_snapshot(snapshot)["snapshot_sha256"])
-    receipt = sha256(repr(scope).encode()).hexdigest()
-    sources = tuple((r.period.end, r.period.source_url) for r in (prior, current))
-    return FiledTest(subject, verb in _RISING, before, after, sources, receipt, window, basis,
-                     (prior.period.start, current.period.start), prior.accepted_at.isoformat())
+    return basis, before, after
 
 
 def render_filed_test(st, issuer, comparison):

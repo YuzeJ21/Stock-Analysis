@@ -26,6 +26,43 @@ def _args(root, digest):
     return ["--root", str(root), "--expected-sha256", digest, "--verify-restore", "--verify-positions"]
 
 
+@pytest.mark.parametrize("damage", [None, "first-estimates", "candidate-criteria", "daily-reading", "portfolio-tests",
+                                    "research-priorities", "portfolio-alerts", "business-test-reviews",
+                                    "business-kpi-reviews", "joint-gap-reviews", "missing judgment"])
+def test_research_history_restore_checks_contents_and_judgment_links_even_with_matching_bytes(tmp_path, capsys, damage):
+    from src import holdings_candidate_criteria as criteria, holdings_daily_session as daily
+    from src import holdings_first_estimates as initial, holdings_research_priority as priorities
+    from src.holdings_private_history import publish_history
+    from src.personal_research_list import _list_directory
+    from test_holdings_candidate_changes import _priority
+
+    source, restored = tmp_path / "source", tmp_path.resolve() / "copy"
+    tracked = _build(source)
+    profile = _load(source, tracked)
+    key = profile.positions[0].identity
+    initial._save(source, profile.revision, None, None, key, "2090-01-01", "2090-03-31",
+                  "Revenues", "12345", "Private first estimate.")
+    criteria.save(source, profile.revision, None, ("1", "", "", ""), "")
+    question = daily.Question.build(("research", key), "filed", "Title", "Basis", "Check")
+    daily._save(source, profile.revision, None, None, question, "Read", question.topic)
+    if damage == "missing judgment":
+        old = _priority(("MOCK", "0000003210"), key)
+        row = priorities.LinkedPriority(**vars(old), origin="7"*64)
+        with _list_directory(source) as fd:
+            publish_history(fd, priorities._FILE, priorities._schema([row]), [row])
+    elif damage:
+        _path(source).with_name(f"local.{damage}.json").write_bytes(b"Unreadable private history")
+    else:
+        _save(source, tracked, profile.positions, as_of="2025-06-04", confirmed=False)
+    count, digest = recovery.backup_local_profile(source, restored)
+    result = recovery.main([*_args(restored, digest), "--source-root", str(source)])
+    out, err = capsys.readouterr()
+    assert result == int(bool(damage))
+    assert ("Position recovery could not be verified" in err) == bool(damage)
+    assert all(x not in out+err for x in (*key, "Private first estimate", "Unreadable private", str(tmp_path)))
+    assert recovery.fingerprint_local_profile(restored) == (count, digest) == recovery.fingerprint_local_profile(source)
+
+
 @pytest.mark.parametrize("cache", ["absent", "full", "restrictions"])
 def test_private_backup_reopens_both_versions_without_printing_holdings(tmp_path, capsys, sources, cache):
     source = tmp_path / "original"

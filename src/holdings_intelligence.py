@@ -195,7 +195,9 @@ def render_intelligence(st, issuers, rows, inventories, result, *, now, confirme
                    "filings and identified earnings releases. Only you decide whether your thesis changed.")
         if not any(reading is not None for _, _, reading in reports):
             st.caption("To flag a specific result, save a KPI in Financials and set a review threshold.")
-        for issuer, item, reading in reports:
+        first = st.session_state.pop("hp-first-signal", None)
+        ordered = sorted(reports, key=lambda r: (r[0].ticker, r[0].sec_cik) != first) if first else reports
+        for issuer, item, reading in ordered:
             with st.container(border=True):
                 heading = " · ".join(item.reasons) or ("Check evidence" if item.gap else "No new prompt in saved data")
                 st.markdown(f"**{issuer.ticker}** · {heading}")

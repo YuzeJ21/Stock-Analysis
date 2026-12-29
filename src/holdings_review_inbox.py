@@ -39,6 +39,7 @@ class InboxCounts:
     filings: int = 0
     edits: int = 0
     deferred: int = 0
+    open_ids: tuple[str, ...] = ()
 
 
 def _pending(items, progress):
@@ -55,6 +56,8 @@ def _pending(items, progress):
             counts.filings += 1
         else:
             counts.edits += 1
+        if state == "Open":
+            counts.open_ids += (item.identity,)
     return pending
 
 

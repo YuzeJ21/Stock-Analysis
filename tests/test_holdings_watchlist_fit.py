@@ -306,6 +306,196 @@ def test_private_filing_review_clears_only_current_evidence_and_reopens_on_corre
     assert load_position_profile("local", tracked, project_root=tmp_path) == profile
 
 
+def _filing_with_due_date(tmp_path, portfolio, monkeypatch):
+    import test_holdings_review_ui as clock
+    from src import holdings_events, holdings_test_review_store as memory
+    from test_holdings_review_ui import _capture_reports
+
+    profile, _, first, records, _ = _shared_filing_setup(tmp_path, portfolio, monkeypatch, prices="stale")
+    monkeypatch.setattr(holdings_events, "_now", lambda: clock._NOW)
+    monkeypatch.setattr(memory, "_now", lambda: _NOW)
+    monkeypatch.setattr(memory, "list_research_contexts", lambda **kw: [records[first][0]])
+    reports = _capture_reports(monkeypatch)
+    app = _open(tmp_path)
+    app.button(key="hp-daily-hypothesis").click().run()
+    note, test = "Mix could explain it.", "Compare units with revenue growth."
+    next(t for t in app.text_input if t.label == "What does the FICT filing change?").input(note)
+    next(t for t in app.text_input if t.label == "Next FICT test (optional)").input(test)
+    _open_shortlist(app)
+
+    def confirm():
+        next(c for c in app.checkbox if c.label == "I checked both FICT filings against my test").check()
+        _open_shortlist(app)
+        return next(b for b in app.button if b.label == "Record FICT filing review")
+
+    assert not confirm().disabled
+    next(w for w in app.date_input if w.label == "Revisit FICT test on (ET)").set_value(
+        _NOW.date() + timedelta(days=1))
+    _open_shortlist(app)
+    assert next(b for b in app.button if b.label == "Record FICT filing review").disabled
+    confirm().click()
+    _open_shortlist(app)
+    reviews, _ = memory.load_filing_reviews(tmp_path)
+    assert len(reviews) == 1 and reviews[0].review_by == "2026-12-16"
+    assert reviews[0].interpretation == note and reviews[0].next_test == test
+    _section(app, "Overview")
+    return app, profile, first, reviews[0], reports
+
+
+def test_dated_filing_test_resurfaces_at_midnight_et_without_live_evidence_or_a_price(tmp_path, portfolio, monkeypatch):
+    import test_holdings_review_ui as clock
+    from src import holdings_test_review_store as memory
+    from test_holdings_daily import _daily
+
+    app, profile, first, review, reports = _filing_with_due_date(tmp_path, portfolio, monkeypatch)
+    portfolio[1][first]["filing_status"] = "unavailable"
+    monkeypatch.setattr(holdings_review_ui, "load_disclosures", lambda *a, **kw: ({}, []))
+    monkeypatch.setattr(clock, "_NOW", _NOW + timedelta(hours=6, minutes=59))
+    app.run()
+    assert not app.exception and "Filing follow-up due" not in _daily(app)
+    monkeypatch.setattr(clock, "_NOW", _NOW + timedelta(hours=7))
+    app.run()
+    assert not app.exception and "Filing follow-up due · 2026-12-16" in _daily(app)
+    assert review.next_test not in _daily(app) and not any(review.interpretation in t.value for t in app.text)
+    next(c for c in app.checkbox if c.label.startswith("Review FICT filing follow-up")).check().run()
+    assert not app.exception
+    assert any(review.interpretation in t.value and review.next_test in t.value and review.reading in t.value
+               and "Check equipment demand." in t.value for t in app.text)
+    assert "Filing follow-up due" in _daily(app)
+    assert reports and all(review.next_test not in data and review.interpretation not in data for data in reports)
+    assert memory.load_filing_reviews(tmp_path)[0] == (review,)
+    save_positions("local", portfolio[0], profile.positions[1:], project_root=tmp_path, as_of="2026-12-15")
+    app.run()
+    assert not app.exception and "Filing follow-up due" not in _daily(app)
+    assert not any(review.next_test in t.value for t in app.text)
+
+
+def test_owner_can_revisit_then_finish_a_filing_question_only_by_explicit_judgment(tmp_path, portfolio, monkeypatch):
+    import test_holdings_review_ui as clock
+    from src.holdings_filing_followups import filing_tasks
+    from src import holdings_test_review_store as memory
+    from test_holdings_daily import _daily
+
+    app, profile, _, review, reports = _filing_with_due_date(tmp_path, portfolio, monkeypatch)
+    first = "Need the next reported volume."
+    last = "Units and the sales figure use different scopes."
+    original = memory.load_filing_reviews(tmp_path)
+    monkeypatch.setattr(memory, "_now", lambda: clock._NOW)
+    monkeypatch.setattr(clock, "_NOW", _NOW + timedelta(days=1))
+    app.run()
+
+    def control(group, label):
+        assert not app.exception
+        return next(w for w in group if w.label.startswith(label))
+
+    control(app.checkbox, "Review FICT filing follow-up").check().run()
+    control(app.text_input, "What did you learn about FICT?").input(first).run()
+    control(app.selectbox, "Next step for FICT").select("Revisit later").run()
+    assert control(app.button, "Save FICT follow-up").disabled
+    control(app.date_input, "Revisit FICT again on").set_value(_NOW.date() + timedelta(days=4)).run()
+    control(app.checkbox, "I reviewed this FICT follow-up").check().run()
+    assert not control(app.button, "Save FICT follow-up").disabled
+    control(app.date_input, "Revisit FICT again on").set_value(_NOW.date() + timedelta(days=5)).run()
+    assert control(app.button, "Save FICT follow-up").disabled
+    control(app.checkbox, "I reviewed this FICT follow-up").check().run()
+    assert not control(app.button, "Save FICT follow-up").disabled
+    control(app.button, "Save FICT follow-up").click().run()
+    assert filing_tasks(tmp_path, profile, clock._NOW)[0].due == "2026-12-20"
+    assert not app.exception and "Filing follow-up due" not in _daily(app)
+    assert not any(first in t.value for t in app.text)
+    monkeypatch.setattr(clock, "_NOW", _NOW + timedelta(days=5))
+    app.run()
+    assert "Filing follow-up due · 2026-12-20" in _daily(app)
+    control(app.checkbox, "Review FICT filing follow-up").check().run()
+    assert any(first in t.value for t in app.text)
+    control(app.selectbox, "Next step for FICT").select("Finish follow-up").run()
+    assert control(app.button, "Save FICT follow-up").disabled
+    control(app.text_input, "What did you learn about FICT?").input(last).run()
+    control(app.checkbox, "I reviewed this FICT follow-up").check().run()
+    control(app.button, "Save FICT follow-up").click().run()
+    app = _open(tmp_path)
+    assert "Filing follow-up due" not in _daily(app)
+    assert not any(last in t.value for t in app.text)
+    control(app.checkbox, "Review past filing follow-ups").check().run()
+    assert not app.exception and all(any(s in t.value for t in app.text) for s in
+                                     (first, last, review.next_test, review.interpretation))
+    assert not any(b.label == "Save FICT follow-up" for b in app.button)
+    assert memory.load_filing_reviews(tmp_path) == original
+    assert load_position_profile("local", portfolio[0], project_root=tmp_path) == profile
+    assert reports and all(last not in data and first not in data for data in reports)
+
+
+def test_next_draft_recalls_only_my_latest_dated_judgment_and_rechecks_it_before_saving(
+        tmp_path, portfolio, monkeypatch):
+    from datetime import date
+    import test_holdings_review_ui as clock
+    from src import holdings_expectations as forecasts, holdings_test_review_store as memory
+    from src import holdings_filing_followups as tasks
+
+    app, profile, key, review, reports = _filing_with_due_date(tmp_path, portfolio, monkeypatch)
+    monkeypatch.setattr(memory, "_now", lambda: clock._NOW)
+    monkeypatch.setattr(forecasts, "_now", lambda: clock._NOW)
+    monkeypatch.setattr(clock, "_NOW", _NOW + timedelta(days=1))
+
+    def note(text, revisit=""):
+        item, = tasks.filing_tasks(tmp_path, profile, clock._NOW)
+        tasks.save_follow_up(tmp_path, item, profile.revision, text, revisit)
+
+    first = "Watch how much volume came from discounts."
+    last = "The delivery mix obscured the volume trend."
+    note(first, "2026-12-17")
+    # The personal judgment is historical. Incomplete filings cannot turn it into current evidence.
+    portfolio[1][key]["filing_comparison_incomplete"] = True
+    _section(app, "Financials")
+
+    def draft():
+        app.session_state["hp-drivers"] = False
+        app.session_state["hp-expectations"] = True
+        app.run()
+        assert not app.exception
+
+    def control(group, label):
+        return next(w for w in group if w.label == label)
+
+    draft()
+    control(app.date_input, "Quarter starts").set_value(date(2027, 1, 1))
+    control(app.date_input, "Quarter ends").set_value(date(2027, 3, 31))
+    draft()
+    label = "Recall my last FICT filing follow-up"
+    assert not any(first in t.value for t in app.text)
+    control(app.checkbox, label).check()
+    draft()
+    assert any(first in t.value and review.next_test in t.value for t in app.text)
+    assert not any(c.label == "Link this filing review to my forecast" for c in app.checkbox)
+    amount = "My expectation in full USD"
+    assert not control(app.text_input, amount).value
+    assert not control(app.text_input, "What has to be true for this estimate? (optional)").value
+    control(app.text_input, amount).set_value("45")
+    original_save = forecasts._save
+
+    def concurrent_save(*args, **kwargs):
+        monkeypatch.setattr(clock, "_NOW", _NOW + timedelta(days=2))
+        note(last)
+        original_save(*args, **kwargs)
+
+    monkeypatch.setattr(forecasts, "_save", concurrent_save)
+    control(app.button, "Save my expectation").click()
+    draft()
+    assert not forecasts.expectations(tmp_path)[0] and any("Nothing was saved" in w.value for w in app.warning)
+    monkeypatch.setattr(forecasts, "_save", original_save)
+    draft()
+    assert not control(app.checkbox, label).value and control(app.text_input, amount).value == "45"
+    control(app.checkbox, label).check()
+    draft()
+    assert any(last in t.value for t in app.text) and not any(first in t.value for t in app.text)
+    control(app.button, "Save my expectation").click()
+    draft()
+    locked, = forecasts.expectations(tmp_path)[0]
+    assert locked.usd == "45" and not locked.filing_review_ref and not locked.reason
+    assert last not in repr(locked) and all(last not in report for report in reports)
+    assert tasks.filing_tasks(tmp_path, profile, clock._NOW)[0].history[-1].note == last
+
+
 def _draft_with_review(tmp_path, portfolio, monkeypatch):
     from datetime import date
     from src import holdings_expectations as forecasts, holdings_test_review_store as memory

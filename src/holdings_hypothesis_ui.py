@@ -31,6 +31,7 @@ class HypothesisTarget:
     history_revision: tuple
     thresholds: tuple[CheckedThreshold, ...] = ()
     filings: tuple[tuple[str, str], ...] = ()
+    reading_version: str = ""
 
 
 def _current_groups(rows, evidence_for):
@@ -128,8 +129,12 @@ def changed_hypotheses(root, profile, evidence_for, summaries, now, *, threshold
             continue
         scope = profile.revision, revision, row.saved_at, tuple(evidence.items()), wording, triggers, comparisons
         receipt = sha256(repr(scope).encode()).hexdigest()
+        changes = (row, tuple((k, evidence.get(k)) for k in row.group[2]), wording,
+                   tuple(kpi_digest(row, hit) for hit in triggers),
+                   tuple(filing_digest(row, k, records[k]) for k in filings))
         targets.append(HypothesisTarget(row.question, row.saved_at, tuple(link.ticker for link in row.links),
-                                        changed, missing, tuple(wording), receipt, revision, triggers, filings))
+                                        changed, missing, tuple(wording), receipt, revision, triggers, filings,
+                                        sha256(repr(changes).encode()).hexdigest()))
     return tuple(targets)
 
 
@@ -298,10 +303,13 @@ def render_overlap(st, root, profile, checks, now, evidence_for, *, thresholds, 
     current = list(_current_groups(rows, evidence_for))
     # A disclosure can return to earlier wording. Only the latest saved version can supply an active link.
     choices = [row for row, _, match in current if match == row and _utc_timestamp(row.saved_at) <= now]
+    if choices and len(rows) > 1 and summaries and profile.confirmed and not profile.unmatched:
+        from src.holdings_dependency_history import compare_membership
+        compare_membership(st, profile, root, checks, now, summaries, choices, rows, revision)
     comparison = None
     if watchlist:
         from src.holdings_watchlist_fit import render_candidate
-        comparison = render_candidate(st, watchlist, profile, choices, revision, checks, now,
+        comparison = render_candidate(st, watchlist, profile, choices, revision, checks, now, project_root=root,
                                       limits=limits, summaries=summaries, linked_forecasts=linked_forecasts)
     if len(choices) < 2 or not st.checkbox("Compare overlap across saved assumptions", key="hp-business-overlap"):
         return
@@ -541,7 +549,9 @@ def _monitor_revision(st):
     return stored[2][1] if stored and len(stored) == 3 and stored[2] else None
 
 
-def _filing_reviews(st, root, profile, row, records, watchlist, history_revision):
+def _filing_reviews(st, root, profile, row, records, watchlist, history_revision, now):
+    from src.holdings_events import _market_day
+
     try:
         reviews, revision = load_filing_reviews(root)
     except (ValueError, OSError, RecursionError):
@@ -556,8 +566,8 @@ def _filing_reviews(st, root, profile, row, records, watchlist, history_revision
         if previous:
             same = previous.evidence_sha256 == digest
             title = "Filing reviewed" if same else "Previous filing review"
-            follow = f"\nNext test · {previous.next_test}" if previous.next_test else ""
-            st.text(f"{ticker} · {title} · {previous.saved_at}\n{previous.reading}\n{previous.interpretation}{follow}",
+            st.text(f"{ticker} · {title} · {previous.saved_at}\n{previous.reading}\n"
+                    f"{previous.interpretation}{previous.follow_up}",
                     width="stretch")
             if same:
                 continue
@@ -570,9 +580,14 @@ def _filing_reviews(st, root, profile, row, records, watchlist, history_revision
             note = st.text_input(f"What does the {ticker} filing change?", max_chars=240, key=prefix).strip()
             follow = st.text_input(f"Next {ticker} test (optional)", max_chars=240, key=prefix + "-next",
                                    help="Record what you want to check next. This does not change the active test.").strip()
+            due = None
+            if follow:
+                due = st.date_input(f"Revisit {ticker} test on (ET)", value=None, min_value=_market_day(now),
+                                    key=prefix + "-due", help="Optional. Show this question in Daily research "
+                                    "from that date. No external reminders are sent.")
             generation = st.session_state.get("hp-filing-review-generation", 0)
             snapshots = tuple(s["snapshot_sha256"] for s in record.saves)
-            approval = revision, test.receipt, snapshots, cache, note, follow, generation
+            approval = revision, test.receipt, snapshots, cache, note, follow, due, generation
             receipt = prefix + sha256(repr(approval).encode()).hexdigest()[:24]
             checked = st.checkbox(f"I checked both {ticker} filings against my test", key=receipt + "-confirm",
                                   disabled=not note)
@@ -582,7 +597,7 @@ def _filing_reviews(st, root, profile, row, records, watchlist, history_revision
             try:
                 save_filing_review(root, row, watchlist[key][0], record, note, follow, evidence_sha256=digest,
                                    profile_revision=profile.revision, history_revision=history_revision,
-                                   revision=revision, monitor_revision=cache)
+                                   revision=revision, monitor_revision=cache, review_by=due.isoformat() if due else None)
             except (ValueError, OSError, RecursionError):
                 st.session_state["hp-filing-review-generation"] = generation + 1
                 st.warning("Could not verify this review. Reopen the latest filing comparison.")
@@ -672,9 +687,9 @@ def render_filing_lesson(st, root, profile, key, summaries, watchlist, cutoff, s
     if not st.checkbox(f"Revisit my {key[0]} filing review before forecasting", key="hp-draft-filing-" + receipt):
         return
     link = next(item for item in row.links if item.identity == key)
-    follow = f"\nNext test · {previous.next_test}" if previous.next_test else ""
     st.text(f"{row.event}\n{key[0]} · {link.role}\nWhat would disprove it · {link.test}\n{previous.reading}\n"
-            f"My interpretation · {previous.saved_at[:10]} UTC · {previous.interpretation}{follow}", width="stretch")
+            f"My interpretation · {previous.saved_at[:10]} UTC · {previous.interpretation}{previous.follow_up}",
+            width="stretch")
     for day, url in record.link_test.sources:
         st.link_button(f"{key[0]} · Reviewed 10-Q · {day}", url, key=f"hp-draft-filing-{receipt}-{day}")
     st.caption(f"Latest matching review. Does this earlier test apply to {figure.lower()} for the new quarter? "
@@ -839,6 +854,8 @@ def hypothesis_history(st, root, question, evidence, prefix, summaries, now, *, 
                                  format_func=lambda n: f"#{len(eligible) - n} · {_description(eligible[n])}")
             row = eligible[index]
             _show_links(st, row)
+            from src.holdings_gap_memory import recall
+            recall(st, root, row, key, watchlist, now)
             current = not any(r.group == row.group for r in eligible[:index])
             baseline = _compare_reasoning(st, eligible, index, key, current, evidence)
             changed = [link.ticker for link in row.links if link.evidence_sha256 != evidence[link.identity]]
@@ -865,7 +882,7 @@ def hypothesis_history(st, root, question, evidence, prefix, summaries, now, *, 
                     from src.holdings_growth_review import render_link_valuations
                     render_link_valuations(st, records, result, now, statement_key, linked_valuations)
                 if records:
-                    _filing_reviews(st, root, profile, row, records, watchlist, revision)
+                    _filing_reviews(st, root, profile, row, records, watchlist, revision, now)
             _kpi_reviews(st, root, profile, row, hits, revision)
             if focus and focus.wording and row.saved_at == focus.saved_at:
                 names = ", ".join(k[0] for k in focus.wording)
