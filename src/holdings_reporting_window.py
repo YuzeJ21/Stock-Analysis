@@ -175,6 +175,10 @@ def show(st, profile, root, context, locks, summaries, period, results, history,
     if groups is not None:
         sets = memberships(groups) if groups else {"Portfolio": portfolio}
         _summary(st, sets, results, values)
+        from src.holdings_guidance_edge import render as guidance_edge
+        observations = {k: (r.entry, r.result.original, r.result.actual) if r.result else (r.entry, r.pending.mix, None)
+                        for k, r in results.items()}
+        guidance_edge(st, root, observations, sets, values, token, reporting=results)
         direct = any(k[0] == focus and row.result for k, row in results.items())
         if any(r.result for r in results.values()) and st.checkbox(
                 "Compare reported sales with valuation and price changes", value=direct, key=_scope(token, focus, "impact")):
