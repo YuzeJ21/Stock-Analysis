@@ -1,5 +1,5 @@
 """Compare locked estimates to the sales mix implied by the annual model known at each decision."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -42,6 +42,7 @@ class Score:
     revised: Fraction | None
     revised_at: str
     closing: ClosedYear | None = None
+    following: tuple[tuple[forecasts.ReportedQuarter, forecasts.ReportedQuarter], ...] = ()
 
     def gain(self, reference):
         return abs(reference - Fraction(self.actual)) - abs(Fraction(self.entry.usd) - Fraction(self.actual))
@@ -117,14 +118,15 @@ def _company(key, entries, saves, context, state, revision, *, operating=None):
         if not checked:
             continue
         case, pace = checked
-        for q, pair in zip(case.year.reports, pace.pairs, strict=True):
+        for i, (q, pair) in enumerate(zip(case.year.reports, pace.pairs, strict=True)):
             if q.period.end == entry.end:
                 row = score(entry, model, q, pair, current, context["now"])
                 if row:
                     if operating is not None:
                         from src.holdings_filing_impact import basis
                         operating[entry.end] = basis(row, model, case.year, pace)
-                    yield row
+                    later = zip(case.year.reports[i+1:], pace.pairs[i+1:], strict=True)
+                    yield replace(row, following=tuple((p.prior, report) for report, p in later))
 
 
 def _pp(value):
@@ -231,6 +233,8 @@ def render(st, profile, root, history, context, *, summaries=None):
         linked(st, profile, root, context, summaries, tuple(scores.values()), token)
     label = st.selectbox("Trace a quarterly forecast comparison", tuple(scores), key=token+"-trace")
     _detail(st, scores[label], _scope(token, label))
+    from src.holdings_profit_followup import render as follow_profit
+    follow_profit(st, scores[label], _scope(token, label, "profit"))
     if scores[label].closing:
         from src.holdings_forecast_offsets import render as offsets
         offsets(st, scores[label], tuple(scores.values()), _scope(token, label, "offsets"))

@@ -172,6 +172,8 @@ def render(st, profile, root, context, results, sets, values, token, history, *,
     token = token+"-"+key[0]
     decision(st, root, item, token)
     profit.detail(st, item.result, cases.get(key), token)
+    from src.holdings_profit_followup import render as follow_profit
+    follow_profit(st, item.result, token)
     row, model = item.result, item.operating
     day, session = _acceptance_session(row.report.accepted_at)
     st.text(f"{key[0]} · Estimate locked {row.entry.saved_at} · DCF saved {row.saved}\n"

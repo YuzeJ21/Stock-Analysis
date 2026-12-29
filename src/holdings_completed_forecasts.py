@@ -1,4 +1,5 @@
 """Reopen forecast comparisons after the annual model has rolled to a new fiscal year."""
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -70,7 +71,8 @@ def completed_scores(key, entries, saves, context, state, revision, *, paths=Non
                             progress.definition, after=_utc_timestamp(outcome.old["accepted_at"]))
         tag = progress.definition[1]
         rows = []
-        for old, q in zip(prior, reports, strict=True):
+        pairs = tuple(zip(prior, reports, strict=True))
+        for index, (old, q) in enumerate(pairs):
             if not _same_year_interval(old.period, q.period):
                 raise ValueError
             matches = [e for e in entries if e.basis == tag and q.matches(e)]
@@ -83,8 +85,9 @@ def completed_scores(key, entries, saves, context, state, revision, *, paths=Non
                     or old.accepted_at >= _utc_timestamp(model.saved)):
                 continue
             closing = ClosedYear(outcome.current, model.amount, progress.current_usd, tuple(reports))
-            rows.append(sales_mix(entry, model.saved, outcome.old, old, q, progress.prior_usd, model.amount,
-                                  revision=(series[-1].amount, series[-1].saved), closing=closing))
+            item = sales_mix(entry, model.saved, outcome.old, old, q, progress.prior_usd, model.amount,
+                             revision=(series[-1].amount, series[-1].saved), closing=closing)
+            rows.append(replace(item, following=pairs[index+1:]))
         if rows and paths is not None:
             paths[key] = (series, progress.prior_usd)
         return tuple(rows), "" if rows else "No matching sales lock after a verified model and before the 10-Q."
