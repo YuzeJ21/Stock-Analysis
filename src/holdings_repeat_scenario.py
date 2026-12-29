@@ -162,6 +162,13 @@ def render(st, profile, history, outcomes, context, *, root=None, summaries=None
     if interim_years and st.checkbox("Which sales path do the new filings support?", key="hp-repeat-filings"):
         from src.holdings_repeat_evidence import render as inspect
         inspect(st, profile, root, context, history, interim_years, cases, results, outcomes, name, matches=matches)
+    if (root and any(results[key[0]].revised < results[key[0]].target for key in interim_years)
+            and st.checkbox("Could a repeat slip through my next earnings review?", key="hp-repeat-next")):
+        from src.holdings_repeat_evidence import matched_sales
+        from src.holdings_repeat_next import render as prepare
+        if matches is None:
+            matches = matched_sales(context, history, interim_years, cases)
+        prepare(st, root, profile, context, history, matches, cases, results)
     row, case, item = results[name], cases[name], outcomes[name]
     st.text(f"{name} · Model saved {item.saved} · Base {view.exact_usd(item.progress.prior_usd)} · "
             f"Expected {view.exact_usd(row.previous)} · Reported {view.exact_usd(item.progress.current_usd)}\n"
