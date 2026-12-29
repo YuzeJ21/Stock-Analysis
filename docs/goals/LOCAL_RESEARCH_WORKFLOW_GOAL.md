@@ -194,11 +194,37 @@ identity fails verification or the workspace allows retained evidence only.
 
 ### Personal research roadmap
 
-**Product decision, December 27, 2026.** After results, answer one question from Daily research. *Which assumption needs attention, what did the filing show, what does the price require, which other holdings depend on it and what should I check next?* Keep the workflow useful as holdings change.
+**Product decision, December 29, 2026.** After results, answer one question from Daily research. *Which assumption needs attention, what did the filing show, what does the price require, which other holdings depend on it and what should I check next?* Keep the workflow useful as holdings change.
 
 The durable advantage to test is a private history of what the owner expected, why, what subsequently happened and what the owner learned. A transcript summary cannot reconstruct a reason the owner never recorded. The first useful result should take one selection, even when the owner has no written thesis yet.
 
-**Current stage.** The private Mac app can follow a shared business test from two original 10-Qs to the next estimate. Daily research opens the exact saved version even with prices hidden. Compare an earlier test against identical figures to see whether the owner changed the test. A private interpretation clears just that filing prompt. A corrected observation reopens it. Before estimating a later quarter, the owner can recall the latest matching review and next test. Saving rechecks the evidence and leaves both records separate.
+#### Private app delivery plan
+
+**Stage 1 today.** Daily research can resume a review. Overview prioritizes triggered sales rules and conflicting sales and profit results. Valuation compares the original forecast and model with the filing. Business review can preserve competing explanations, retest them and recall a lesson at the next estimate. These steps still require separate selections. The owner’s review time and the quality of on-device answers remain unmeasured.
+
+The planning windows below start after this review. Advance on evidence. Keep the existing [release sequence](../../ROADMAP.md#active-release-sequence) separate from these product priorities.
+
+| Horizon | What the owner gains | Evidence needed to advance |
+| --- | --- | --- |
+| Next 30 days | **One Daily review.** Open the most important changed assumption, see the evidence and choose the next question. | In a changing four-company example, reach the right filing in one selection. Merge duplicate alerts without hiding a second trigger. Keep a missing price, missing forecast and pending filing distinct. |
+| Days 31–90 | **A history for each assumption.** From a company or shared question, compare the original reasoning, alternative, guidance, business measures, model versions and later judgment in date order. | Reconstruct what was knowable at the forecast lock. Show later corrections separately. Restore the same history after reopening. A new holding without a written thesis still gets a useful first question. |
+| Months 3–6 | **Private research assistant.** Ask what changed, what contradicts a thesis and which filing could settle it. Search the selected local history and use the existing calculation functions for numbers. | Compare with manual search on unseen paraphrases, contradictory passages, stale material and questions without an answer. Report valid citations, missed evidence, useful answers and abstentions separately. Withhold unsupported claims. Keep manual research usable with the model off. |
+| Months 3–6 | **Portfolio consequences.** Apply one business development to each linked issuer’s own sales, margin and investment assumptions. Compare short-lived and sustained effects on cash flow, valuation and shared exposure. | Reconcile changes to each saved model. Count overlapping holdings once. Separate stock weight from modeled loss. Show which missing input could reverse the conclusion. |
+| Months 6–12 | **Decision learning.** Compare revised forecasts with unchanged forecasts and management guidance. Replay the first reporter’s margin change against a flat margin across later quarters. | Count each independent filing pair once. Separate owner forecasts from simulations, show coverage and ties, and test whether conclusions survive removing one company or quarter. Keep a small sample inconclusive. |
+| Beyond 12 months | **Personalized discovery.** Revisit candidates that improve on an owner-selected business criterion and identify dependencies they share with existing holdings. | On matched dates, distinguish candidate improvement from incumbent weakness. Explain why a candidate surfaced, show disqualifying facts and revisit the comparison after the next filing. The owner decides what to research. |
+
+**First workflow to build.** A company beats both its locked sales forecast and the sales implied by the original valuation model. Operating profit falls short of both estimates at last year’s margin. The sales rule stays quiet. Daily should explain why this still deserves attention.
+
+1. Reuse the Overview comparison and Daily session. Place triggered owner rules first. Show the original numbers, their dates, the opposing signal and the filing link before any AI request.
+2. Carry the selected company, fiscal period, original model and directly linked question into the existing reporting window. Ask the owner to confirm the business link. Show the next missing fact when evidence is insufficient.
+3. Separate the observed price move from modeled valuation changes. Offer the existing two-explanation investigation for the next comparable quarter. Reading, deferring and saving a judgment remain different actions.
+4. Return to the same Daily review. A corrected filing reopens only the affected question. A removed holding, changed issuer or superseded forecast invalidates the old shortcut.
+
+**Measure value throughout.** Use the [daily use targets](#daily-use-targets). Record active review time separately from provider wait and keep interrupted attempts in the denominator. Verify private recovery and the intended device journeys before a release. Hosting stays conditional on a demonstrated need and separate approvals.
+
+#### Existing research workflows
+
+The private Mac app can follow a shared business test from two original 10-Qs to the next estimate. Daily research opens the exact saved version even with prices hidden. Compare an earlier test against identical figures to see whether the owner changed the test. A private interpretation clears just that filing prompt. A corrected observation reopens it. Before estimating a later quarter, the owner can recall the latest matching review and next test. Saving rechecks the evidence and leaves both records separate.
 
 **Valuation in context.** With explicit price review, check whether required annual EPS growth rose at both saved exit multiples and see the share of all stock value affected. In the shared test comparison the latest plan must predate SEC acceptance and the common close must follow it. Earlier public results remain possible. Review consecutive plans revised across acceptance separately to see whether changing an assumption removed a higher requirement. Keep the same close, EPS and exit date for both versions.
 
@@ -564,7 +590,7 @@ The durable advantage to test is a private history of what the owner expected, w
 
 **From first to second filing.** A paired year-over-year margin test can apply the first reporter’s change to the other company’s own prior margin and locked sales. Compare with a flat margin and check the sales rule. After the second 10-Q, show each operating profit miss and separate the sales and margin effects. Ambiguous release order withholds the replay.
 
-**Next product decisions.** Compare these scenarios across quarters without counting a filing twice or scoring hypothetical outcomes as owner forecasts. Measure on-device relevance and abstention when the Mac is ready. On four additional fictional cases the manual check surfaced a dated passage once, missed two paraphrases and left the unrelated case unmarked. Owner timing remains unmeasured.
+**Manual comparison baseline.** On four additional fictional cases the manual check surfaced a dated passage once, missed two paraphrases and left the unrelated case unmarked. The [AI evaluation](#ai-contract-and-evaluation) still needs a model-ready Mac.
 
 **Competitive review, December 27, 2026.** [Simply Wall St](https://support.simplywall.st/hc/en-us/articles/13416018054415-Getting-Started-with-Narratives) connects narratives to fair value. [TIKR](https://www.tikr.com/) lets investors adjust assumptions and test valuation scenarios. [Quartr](https://quartr.com/features) searches company transcripts and [Koyfin](https://www.koyfin.com/help/portfolio-exposures/) breaks down portfolio exposures. The priority here is to show how a new result bears on a specific prior decision. Can the owner reopen the exact assumption, see why several holdings need attention and check whether revising an estimate helped?
 
