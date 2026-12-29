@@ -6,18 +6,23 @@ from decimal import Decimal
 
 from streamlit.testing.v1 import AppTest
 
-from src import holdings_hypothesis_store as store
+from src import holdings_hypothesis_store as store, holdings_research_priority as memory
+from src.company_sec_online_preview import _utc_timestamp
 from src.holdings_candidate_outcomes import annual, compare
 from src.holdings_dcf_outcomes import review
-from src.holdings_drivers import _displayed_evidence
+from src.holdings_drivers import _displayed_evidence, _inspection_key
+from src.holdings_post_earnings import _filing as current_statement
+from src.holdings_priority_interim import original
 from src.holdings_profile import PositionProfile, Position
 from src.holdings_watchlist_fit import WatchlistResearch
 from test_holdings_annual_learning import _change
 from test_holdings_business_review import _table, _widget
+from test_holdings_candidate_history import FICT, KEY, _NOW, _filing, _record
 from test_holdings_dcf_outcomes import _case
 from test_holdings_drivers import _summary
 from test_holdings_fundamentals import OTHER, _context
 from test_holdings_linked_shortfalls import _idea
+from test_holdings_reinvestment import _inspection
 from test_holdings_sales_progress import pair as pair, sales_pair as sales_pair
 from test_holdings_watchlist_fit import _research
 
@@ -57,6 +62,56 @@ def test_candidate_needs_no_model_and_second_copy_can_hold_margin_or_the_entire_
     assert read(replace(record, coverage="Incomplete")) is None
     tied = replace(candidate.sales, current_usd=Decimal("130.56"))
     assert compare(replace(candidate, sales=tied), item).candidate_gap == 0
+
+
+def _inspected(record, concept, current, prior, **changes):
+    key, scope = _inspection_key(FICT, "annual", record.inventory["packet_digest"], "test")
+    drivers = _inspection(record.inventory)
+    a, b = drivers.rows[0]
+    fields = dict(concept=(a.concept[0], concept), unit="USD")
+    rows = ((replace(a, value=current, **fields), replace(replace(b, value=prior, **fields), **changes)),)
+    return {key: (scope, replace(drivers, rows=rows))}
+
+
+def test_original_prior_year_is_still_checked_against_the_later_inspected_comparative():
+    def original_year(facts, filings):
+        accession = "0000001234-25-000051"
+        filings.append(_filing("2024-12-31", "2025-03-01", accession, "10-K"))
+        for item in facts.values():
+            for rows in item["units"].values():
+                for row in rows:
+                    if row["end"] == "2024-12-31" and row["form"] == "10-K":
+                        row.update(filed="2025-03-01", accn=accession, fy=2024)
+
+    record = replace(_record(original_year), coverage="Checked")
+    check = dict(filing_status="checked", filing_success_at=record.inventory["observed_at"])
+
+    def read(*args, **kw):
+        return annual(FICT, record, check, _NOW, _inspected(record, *args, **kw), "test")
+
+    valid = read("Revenues", 150, 120)
+    assert valid.accepted[0] < valid.accepted[1] and valid.sales.growth_pct == 25
+    assert read("Revenues", 150, 130) is None
+    assert read("Revenues", 150, 130, unit="CAD") == valid
+    assert read("Revenues", 150, 130, start="2024-01-02") == valid
+    assert read("SalesRevenueNet", 150, 130) == valid
+    held = read("OperatingIncomeLoss", 20, -2)
+    assert held.sales.growth_pct == 25 and held.sales.current_margin_pct is None
+
+
+def test_disputed_current_margin_blocks_interim_replay_even_without_prior_income():
+    def partial(facts, filings):
+        rows = facts["OperatingIncomeLoss"]["units"]["USD"]
+        rows[:] = [r for r in rows if r["end"] != "2024-12-31"]
+
+    record = replace(_record(partial), coverage="Checked")
+    check = dict(filing_status="checked", filing_success_at=record.inventory["observed_at"])
+    period, anchor, issue = current_statement(FICT, record.saves[0], record.inventory, "annual", _NOW)
+    basis = memory.basis(KEY, (period, _utc_timestamp(anchor["accepted_at"])))
+    assert not issue and basis.values[1] is None and basis.values[3] == "13.33"
+    assert original(basis, FICT, record, check, _NOW, {}, "test")
+    state = _inspected(record, "OperatingIncomeLoss", 21, -5)
+    assert not original(basis, FICT, record, check, _NOW, state, "test")
 
 
 def _panel():

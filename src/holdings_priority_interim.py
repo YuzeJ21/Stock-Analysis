@@ -6,7 +6,7 @@ from src.holdings_candidate_followthrough import aligned_quarters
 from src.holdings_candidate_history import series
 from src.holdings_candidate_outcomes import annual
 from src.holdings_drivers import checked_annual_drivers
-from src.holdings_fundamentals import _period_row, conflicting_facts
+from src.holdings_fundamentals import _period_row
 from src.holdings_reinvestment import _CASH, _disagrees
 from src.holdings_shared_theses import ask_about_results
 
@@ -23,13 +23,11 @@ def original(basis, issuer, record, check, now, state, revision):
         period = _period_row(context, new, business.periods, inventory)
         if memory.basis(basis.key, (period, business.accepted[-1])) != basis:
             return False
-        disputed = conflicting_facts(record.saves, inventory, business.periods, now,
-                                     annual_comparatives=True, independent_copies=True)
-        if (any(name == "operating_income" for _, name in disputed)
+        if ("operating_income" in business.conflicts
                 or basis.values[1] is not None and business.sales.prior_margin_pct is None):
             return False
         if basis.values[2] is not None:
-            if any(name in _CASH for _, name in disputed):
+            if business.conflicts.intersection(_CASH):
                 return False
             subject = dict(inventory["latest"]["annual"], ticker=issuer.ticker, sec_cik=issuer.sec_cik,
                            filing_ref=new.source_url)

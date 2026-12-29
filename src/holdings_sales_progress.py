@@ -70,9 +70,12 @@ def _sales_period(context):
         return None
 
 
-def _inspection_conflicts(inspected, period, *, comparative=False):
+def _inspection_conflicts(inspected, period, *, comparative_of=None):
     """A matching inspected tag can dispute a saved figure but never fill in a missing one."""
-    if not inspected or inspected.source != period.source_url:
+    # An original 10-K and the later 10-K repeating its figures have different source URLs.
+    comparative = comparative_of is not None
+    document = comparative_of if comparative else period
+    if not inspected or inspected.source != document.source_url:
         return set()
     blocked = inspected.conflicted_prior_totals if comparative else inspected.conflicted_totals
     rows = [prior if comparative else current for current, prior in inspected.rows]
@@ -139,7 +142,7 @@ def compare_sales_periods(prior, current, before, after, inventory, *, saves, no
         conflicts = _conflicting_fields(saves, checked, (prior, comparative, current),
                                         now or _utc_timestamp(after["observed_at"]))
         conflicts.update(_inspection_conflicts(inspected, current))
-        conflicts.update(_inspection_conflicts(inspected, comparative, comparative=True))
+        conflicts.update(_inspection_conflicts(inspected, comparative, comparative_of=current))
         if "revenue" in conflicts:
             return None
         with localcontext() as ctx:

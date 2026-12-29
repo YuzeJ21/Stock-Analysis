@@ -76,7 +76,7 @@ def matched_history(state, path, context, revision):
     inspected = checked_annual_drivers(state, issuer, path.change.current, inventory, revision, now)
     if (any(field == "revenue" for _, field in conflicts)
             or "revenue" in _inspection_conflicts(inspected, current)
-            or "revenue" in _inspection_conflicts(inspected, prior, comparative=True)):
+            or "revenue" in _inspection_conflicts(inspected, prior, comparative_of=current)):
         return None, "Resolve the conflicting annual sales figures before comparing margins."
     return series, ""
 

@@ -26,6 +26,7 @@ class Business:
     sales: SalesProgress
     periods: tuple
     accepted: tuple
+    conflicts: frozenset[str]
 
     @property
     def windows(self):
@@ -54,7 +55,7 @@ def annual(issuer, record, check, now, state, revision):
         inspected = checked_annual_drivers(state, issuer, subject, checked, revision, now)
         conflicts = {field for _, field in conflicting_facts(record.saves, checked, periods, now,
                      annual_comparatives=True, independent_copies=True)}
-        conflicts |= _inspection_conflicts(inspected, new) | _inspection_conflicts(inspected, old, comparative=True)
+        conflicts |= _inspection_conflicts(inspected, new) | _inspection_conflicts(inspected, old, comparative_of=new)
         a, b = (p.facts["revenue"] for p in periods)
         if ("revenue" in conflicts or a.definition != b.definition or a.definition[1] == "SalesRevenueGoodsNet"
                 or a.value <= 0 or b.value < 0):
@@ -69,7 +70,7 @@ def annual(issuer, record, check, now, state, revision):
                 x, y = _numbers(before.value, after.value)
                 left, right = 100*x/start, 100*y/end
             sales = SalesProgress(start, end, 100*(end-start)/start, left, right, definition=a.definition)
-        return Business(sales, periods, dates)
+        return Business(sales, periods, dates, frozenset(conflicts))
     except (TypeError, ValueError, KeyError, AttributeError, ArithmeticError, RecursionError, IndexError):
         return None
 
