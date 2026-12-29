@@ -96,7 +96,7 @@ def _price(amount, capital):
     return "<$0.01" if value < Decimal(".01") else view.money(value)
 
 
-def render(st, profile, root, summaries, now, cases, results, outcomes, values, day, limit):
+def render(st, profile, root, summaries, now, cases, results, outcomes, values, day, limit, *, matches=None):
     keys = {p.identity for p in profile.positions}
     eligible = []
     try:
@@ -105,7 +105,7 @@ def render(st, profile, root, summaries, now, cases, results, outcomes, values, 
                     and r.matches(r.identity, cases[r.ticker]) and _utc_timestamp(r.saved_at) <= now]
     except (OSError, ValueError, RecursionError):
         st.caption("Private capital history unavailable. You can still enter temporary assumptions.")
-    scope = _scope("repeat-links", profile.revision, day, values, results, limit, eligible,
+    scope = _scope("repeat-links", profile.revision, day, values, results, limit, eligible, matches,
                    [(name, case.snapshot_sha256, outcomes[name].saved) for name, case in cases.items()])
     groups = reviewed_business_groups(
         st, root, profile, summaries, keys, now, prefix="hp-repeat-groups", inputs=scope,
@@ -152,3 +152,6 @@ def render(st, profile, root, summaries, now, cases, results, outcomes, values, 
                                       ("Stock", "Starting", "One year", "Lasting"), amounts)))
         st.caption("An exhausted residual means claims meet or exceed model EV plus separate assets. "
                    "It does not imply a negative share price.")
+    if matches and st.checkbox("Which shared risks also show up in new sales reports?", key=token+"-sales"):
+        from src.holdings_linked_sales import render as show
+        show(st, groups, matches, results, operating, equity, values, day, limit, token)

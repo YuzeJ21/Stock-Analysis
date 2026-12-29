@@ -149,16 +149,19 @@ def render(st, profile, history, outcomes, context, *, root=None, summaries=None
                "the sales level shift through all forecast years and terminal value. Both hold margins and discount "
                "assumptions fixed. One observation is a stress test, not evidence of a recurring bias.")
     exposure = _weights(st, results, profile, context)
+    matches = None
     if exposure and root and summaries and st.checkbox(
             "Which shared assumptions amplify the risk to common equity?", key="hp-repeat-common"):
+        from src.holdings_repeat_evidence import matched_sales
         from src.holdings_repeat_links import render as links
-        links(st, profile, root, summaries, context["now"], cases, results, outcomes, *exposure)
+        matches = matched_sales(context, history, interim_years, cases)
+        links(st, profile, root, summaries, context["now"], cases, results, outcomes, *exposure, matches=matches)
     name = st.selectbox("Trace the repeated sales error", list(results), key="hp-repeat-trace")
     if name not in results:
         return
     if interim_years and st.checkbox("Which sales path do the new filings support?", key="hp-repeat-filings"):
         from src.holdings_repeat_evidence import render as inspect
-        inspect(st, profile, root, context, history, interim_years, cases, results, outcomes, name)
+        inspect(st, profile, root, context, history, interim_years, cases, results, outcomes, name, matches=matches)
     row, case, item = results[name], cases[name], outcomes[name]
     st.text(f"{name} · Model saved {item.saved} · Base {view.exact_usd(item.progress.prior_usd)} · "
             f"Expected {view.exact_usd(row.previous)} · Reported {view.exact_usd(item.progress.current_usd)}\n"

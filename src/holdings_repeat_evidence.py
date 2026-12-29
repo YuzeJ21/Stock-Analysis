@@ -27,6 +27,10 @@ def check(case, pace, revised, *, new_only):
     """Scale both targets by exactly the same prior-quarter mix, never by an annualized run rate."""
     pairs = tuple((q, p) for q, p in zip(case.year.reports, pace.pairs, strict=True)
                   if not new_only or q.accepted_at > _utc_timestamp(case.saved))
+    return totals(case, pairs, revised)
+
+
+def totals(case, pairs, revised):
     with localcontext() as ctx:
         ctx.prec = 64
         old = sum((p.previous for _, p in pairs), Decimal(0))
@@ -89,18 +93,34 @@ def _challenge(st, issuer, item, case, row, root, now, revision):
                       "Ask this Mac about the new filings", "hp-repeat-question", drafts=drafts)
 
 
-def render(st, profile, root, context, history, interims, cases, results, outcomes, name):
-    rows, new, detail = [], {}, None
+def matched_sales(context, history, interims, cases):
+    """One checked set of current and year-ago receipts for the portfolio and the linked view."""
+    matches = {}
     for key, year in interims.items():
         ticker = key[0]
         case = progress_for_year(cases[ticker], year)
         saves = history[key]
         source = quarter_sources({key: saves[0]}, {key: saves})[key]
         issuer = context["issuers"][key]
+        if key != (issuer.ticker, issuer.sec_cik) or any(q.identity != key for q in year.reports):
+            continue
         pace = compare(case, issuer, source, cases[ticker].inventory, context["now"])
-        if not pace:
+        if pace:
+            matches[key] = case, pace
+    return matches
+
+
+def render(st, profile, root, context, history, interims, cases, results, outcomes, name, *, matches=None):
+    if matches is None:
+        matches = matched_sales(context, history, interims, cases)
+    rows, new, detail = [], {}, None
+    for key, year in interims.items():
+        ticker = key[0]
+        if key not in matches:
             st.caption(f"{ticker} · Check prior-year quarters before comparing the two paths.")
             continue
+        case, pace = matches[key]
+        issuer = context["issuers"][key]
         revised = results[ticker].revised
         all_reports = check(case, pace, revised, new_only=False)
         latest = check(case, pace, revised, new_only=True)
