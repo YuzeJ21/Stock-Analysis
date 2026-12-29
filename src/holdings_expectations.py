@@ -2631,9 +2631,9 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                 render_error_replay(st, preview, replay)
             revenue, guidance = render_draft_guidance(st, project_root, preview, history=history, firsts=firsts)
             model_history = ()
-            if rule_context and inventory and active and basis not in _INCOME:
+            if rule_context and inventory and basis not in _INCOME:
                 from src.holdings_draft_benchmark import preview as preview_model
-                model_history = preview_model(st, profile, active, preview, rule_context)
+                model_history = preview_model(st, profile, active, preview, rule_context, guidance)
             sales_warning = ()
             if rule_context and inventory and preview.low_usd and basis not in _INCOME:
                 from src.holdings_repeat_draft import preview as preview_sales

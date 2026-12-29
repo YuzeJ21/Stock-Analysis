@@ -39,6 +39,8 @@ class Comparison:
     previous: ReportedQuarter
     learning: Learning | None = None
     first_share: Fraction | None = None
+    annual_base: Fraction | None = None
+    comparatives: tuple = ()
 
 
 def _first_share(model):
@@ -80,23 +82,25 @@ def _prior_quarter(model, draft, key, year, saves, context):
             or fact.definition[1] != draft.basis or prior.figures.get(draft.basis) != Decimal(str(fact.value))):
         return
     start, used = _iso_date(model.annual.start), Decimal(0)
+    comparatives = ()
     if year:
         match = matched_sales(context, {key: saves}, {key: year}, {key[0]: model}).get(key)
         if not match:
             return
         last = match[1].pairs[-1].prior
+        comparatives = tuple(pair.prior for pair in match[1].pairs)
         if prior.accepted_at <= last.accepted_at:
             return
         start, used = _iso_date(last.period.end) + timedelta(days=1), match[1].previous
-    if start == _iso_date(q.start) and used + prior.figures[draft.basis] <= year_one(model)[0]:
-        return prior
+    if start == _iso_date(q.start) and Fraction(used) + Fraction(prior.figures[draft.basis]) <= year_one(model)[0]:
+        return prior, comparatives
 
 
-def compare(profile, rows, draft, context, state, saves, *, at_lock=False):
+def compare(profile, rows, draft, context, state, saves, *, at_lock=False, allow_first=False):
     key = draft.ticker, draft.sec_cik
     earlier = [e for e in rows if (e.ticker, e.sec_cik) == key and e.basis == draft.basis
                and _same_year_interval(e, draft)]
-    if ((len(earlier) != 1 and not at_lock) or key in context["incomplete"] or Decimal(draft.usd) < 0
+    if ((len(earlier) != 1 and not (at_lock or allow_first)) or key in context["incomplete"] or Decimal(draft.usd) < 0
             or not saves or key not in context["issuers"]):
         return
     through = _utc_timestamp(draft.saved_at) - timedelta(microseconds=1) if at_lock else None
@@ -119,8 +123,11 @@ def compare(profile, rows, draft, context, state, saves, *, at_lock=False):
             or not 71 * (3-index) <= days <= 106 * (3-index)
             or any(q.accepted_at >= _utc_timestamp(draft.saved_at) for q in reports)):
         return
-    previous = _prior_quarter(model, draft, key, year, saves, context)
-    if not previous or previous.figures[draft.basis] <= 0:
+    matched = _prior_quarter(model, draft, key, year, saves, context)
+    if not matched:
+        return
+    previous, comparatives = matched
+    if previous.figures[draft.basis] <= 0:
         return
     mix = Fraction(target) * Fraction(previous.figures[draft.basis]) / Fraction(base)
     if year and Fraction(year.filed) + mix > target:
@@ -138,21 +145,25 @@ def compare(profile, rows, draft, context, state, saves, *, at_lock=False):
             except (ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError, RecursionError):
                 # A valid quarter comparison does not require adjacent DCF revisions.
                 pass
-    if prior or at_lock:
+    if prior or at_lock or allow_first:
         return Comparison(prior, model.saved, model.snapshot_sha256, target, mix, tuple(reports),
-                          model.filing, previous, learning, _first_share(model) if at_lock else None)
+                          model.filing, previous, learning, _first_share(model), Fraction(base), comparatives)
 
 
-def preview(st, profile, rows, draft, context):
+def preview(st, profile, rows, draft, context, guidance=None):
     source = context["snapshots"].get((draft.ticker, draft.sec_cik))
     if not source:
         return ()
     saves = (latest_snapshot(source), *getattr(source, "retained", ()))
-    result = compare(profile, rows, draft, context, st.session_state, saves)
+    result = compare(profile, rows, draft, context, st.session_state, saves, allow_first=True)
     if not result:
         return ()
     prior = result.prior
     token = _scope(result)
+    from src.holdings_draft_sales_plan import render as sales_plan
+    sales_plan(st, draft, result, guidance, token)
+    if not prior:
+        return profile.revision, _monitor_revision(st), token
     point = Fraction(draft.usd)
     old = Fraction(prior.entry.usd)
     lines = [(prior.entry.end, _money(old), _money(prior.original), _money(old-prior.original, True),
@@ -194,5 +205,5 @@ def still_matches(root, fd, profile, rows, draft, context, now, state, receipt):
         return False
     saves = list_research_contexts(profile_key="local", ticker=draft.ticker, sec_cik=draft.sec_cik,
                                    project_root=root, limit=MAX_SNAPSHOTS_PER_SCOPE)
-    result = compare(profile, rows, draft, dict(context, now=now), state, saves)
+    result = compare(profile, rows, draft, dict(context, now=now), state, saves, allow_first=True)
     return bool(result and _scope(result) == token)
