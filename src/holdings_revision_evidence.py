@@ -143,3 +143,5 @@ def render(st, cases, filed, sets, values, token, *, direct=False):
     if len(rows) > 1 and len({row[-1] for row in rows}) > 1:
         st.caption("The separate quarters disagree. Check whether sales shifted between periods before carrying "
                    "this revision into another estimate.")
+    from src.holdings_revision_offsets import render as timing
+    timing(st, filed[key], trial, scope)
