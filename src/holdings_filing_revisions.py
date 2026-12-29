@@ -42,9 +42,13 @@ def adjacent(saves, accepted, through, following):
     return by_time[prior][0], by_time[later][0]
 
 
-def has_result(issuer, save, inventory, now, score):
-    return (score.report.matches(score.entry) and score.report.figures[score.entry.basis] == score.actual
-            and carries(issuer, save, inventory, now, score.report, score.entry.basis))
+def require_receipts(issuer, first, last, inventory, now, earlier, score):
+    tag = score.entry.basis
+    if (not score.report.matches(score.entry) or score.report.figures[tag] != score.actual
+            or not carries(issuer, last, inventory, now, score.report, tag)):
+        raise Unverified("The first subsequent DCF does not verify this 10-Q and its sales.")
+    if any(not carries(issuer, save, inventory, now, q, tag) for q in earlier for save in (first, last)):
+        raise Unverified("The adjacent saves do not verify every quarter already reported before this filing.")
 
 
 def carries(issuer, save, inventory, now, report, tag):
@@ -96,16 +100,16 @@ def compare(key, item, saves, context, state, revision):
         return case
 
     before, after = replay(raw), replay(updated)
-    if not has_result(context["issuers"][key], updated, after.inventory, context["now"], item.result):
-        raise Unverified("The first subsequent DCF does not verify this 10-Q and its sales.")
-    prior = sales_case(item.result, before, locked.earlier_sales, locked.previous_acceptance, locked.next_acceptance)
+    require_receipts(context["issuers"][key], raw, updated, after.inventory, context["now"],
+                     locked.earlier_reports, item.result)
+    prior = sales_case(item.result, before, locked.earlier_sales, locked.earlier_reports, locked.next_acceptance)
     if (not prior or _utc_timestamp(before.saved) < _utc_timestamp(locked.saved)
             or Fraction(year_one(after)[1]) < locked.earlier_sales + Fraction(item.result.actual)):
         raise Unverified("Check cash flows, the model at lock and already reported sales.")
     return Revision(locked, prior, before, after, updated)
 
 
-def render(st, profile, root, context, filed, history, token):
+def render(st, profile, root, context, filed, history, token, sets, values):
     if not st.checkbox(OPEN, key=token+"-revisions"):
         return
     verified, holds = {}, []
@@ -138,6 +142,9 @@ def render(st, profile, root, context, filed, history, token):
     st.caption("Start at lock and add the three EV changes before rounding. The sales case replaces one quarter "
                "in the final pre-filing model. Beyond case is the difference between that scenario and your next save. "
                "Remaining sales compares the new annual target with that sales-only update.")
+    if len(verified) >= 2:
+        from src.holdings_revision_exposure import render as exposure
+        exposure(st, verified, filed, sets, values, scope)
     key = st.selectbox("Trace the model revision", tuple(verified), format_func=lambda k: k[0], key=scope+"-trace")
     case, item = verified[key], filed[key]
     prior = case.prior
@@ -146,8 +153,6 @@ def render(st, profile, root, context, filed, history, token):
             f"10-Q accepted {item.stamp.isoformat()} · First after {finish.saved}\n"
             f"Annual target · Before {_money(prior.target)} → Sales only {_money(prior.target + prior.surprise)} "
             f"→ Saved {_money(year_one(finish)[1])}", width="stretch")
-    if prior.previous_acceptance and _utc_timestamp(start.saved) <= prior.previous_acceptance:
-        st.caption("An earlier quarter also became public after the starting save. Its effect is not isolated.")
     detail = _scope(scope, key)
     if start.inputs == finish.inputs:
         st.caption("The two adjacent saves have identical model inputs.")

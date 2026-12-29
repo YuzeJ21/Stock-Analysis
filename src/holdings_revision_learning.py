@@ -6,7 +6,7 @@ from fractions import Fraction
 from src import holdings_review as view
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holdings_business_history import _scope
-from src.holdings_filing_revisions import Unverified, adjacent, carries
+from src.holdings_filing_revisions import Unverified, adjacent, require_receipts
 from src.holdings_forecast_offsets import _money
 
 OPEN = "Did my first revision improve the rest of the year?"
@@ -77,9 +77,7 @@ def assess(score, path, saves, context):
         raise Unverified("An adjacent save is outside the verified annual model history.")
     earlier = year.reports[:index]
     issuer, inventory = context["issuers"][key], context["inventories"][key]
-    for save, required in ((first, earlier), (last, year.reports[:index+1])):
-        if any(not carries(issuer, save, inventory, context["now"], q, tag) for q in required):
-            raise Unverified("The adjacent saves do not verify every quarter already reported at each save.")
+    require_receipts(issuer, first, last, inventory, context["now"], earlier, score)
     known = sum((Fraction(q.figures[tag]) for q in earlier), Fraction())
     mix = targets[a] * Fraction(score.previous) / Fraction(prior_sales)
     result = Learning(a, b, targets[a], targets[b], known, Fraction(score.actual), mix,

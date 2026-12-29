@@ -31,7 +31,7 @@ class Basis:
     annual_start: str
     annual_sales: Fraction
     earlier_sales: Fraction
-    previous_acceptance: datetime | None
+    earlier_reports: tuple
     next_acceptance: datetime | None
 
     @property
@@ -57,7 +57,7 @@ def basis(score, model, year):
         index = year.reports.index(score.report)
         earlier = year.reports[:index]
         before = sum((Fraction(q.figures[score.entry.basis]) for q in earlier), Fraction())
-        result = sales_case(score, model, before, earlier[-1].accepted_at if earlier else None,
+        result = sales_case(score, model, before, tuple(earlier),
                             year.reports[index+1].accepted_at if index+1 < len(year.reports) else None)
         if result and result.surprise == Fraction(score.actual) - score.original:
             return result
@@ -160,7 +160,7 @@ def render(st, profile, root, context, results, sets, values, token, history):
     from src.holdings_filing_equity import render as equity
     equity(st, root, context, filed, moves, token)
     from src.holdings_filing_revisions import render as revisions
-    revisions(st, profile, root, context, filed, history, token)
+    revisions(st, profile, root, context, filed, history, token, sets, values)
     key = st.selectbox("Inspect a filing and its model", tuple(filed), format_func=lambda k: k[0], key=token+"-trace")
     item, move = filed[key], moves[key]
     row, model = item.result, item.operating

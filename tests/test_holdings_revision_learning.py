@@ -61,10 +61,10 @@ def test_sign_flips_after_removing_known_sales_and_depends_on_baseline(monkeypat
 
 def test_no_skipping_stale_receipts_missing_earlier_quarters_or_infeasible_locks(monkeypatch):
     score, path, saves, context = _path(monkeypatch)
-    for index in (1, 2):
+    for index, reason in ((1, "does not verify"), (2, "every quarter")):
         altered = list(saves)
         altered[index] = _stamp(saves[-1], saves[index]["saved_at"])
-        with pytest.raises(learning.Unverified, match="every quarter"):
+        with pytest.raises(learning.Unverified, match=reason):
             learning.assess(score, path, altered, context)
     with pytest.raises(learning.Unverified, match="No subsequent"):
         learning.assess(score, path, [saves[0], *saves[2:]], context)
