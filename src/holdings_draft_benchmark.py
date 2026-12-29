@@ -8,14 +8,17 @@ from math import ceil, floor
 from src import holdings_review as view
 from src.company_operating_metrics import _same_year_interval
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
+from src.holding_disclosures import original_period_filing
 from src.holdings_business_history import _scope
 from src.holdings_completed_forecasts import completed_scores
 from src.holdings_dcf_progress import verified_dcf, year_one
 from src.holdings_estimate_benchmark import Score
+from src.holdings_expectations import ReportedQuarter, comparable_year_ago
 from src.holdings_forecast_offsets import _money, replay
-from src.holdings_fundamentals import latest_snapshot
+from src.holdings_fundamentals import latest_snapshot, quarter_sources
 from src.holdings_hurdle_store import anniversary
 from src.holdings_hypothesis_ui import _monitor_revision
+from src.holdings_repeat_evidence import matched_sales
 from src.holdings_repeat_scenario import _interim
 from src.online_research_context_store import MAX_SNAPSHOTS_PER_SCOPE, list_research_contexts
 from src.personal_refresh_store import monitor_cache_revision
@@ -25,12 +28,14 @@ TITLE = "Am I making the same call against the sales model?"
 
 @dataclass(frozen=True)
 class Comparison:
-    prior: Score
+    prior: Score | None
     saved: str
     snapshot: str
     target: Decimal
     mix: Fraction
     filed: tuple
+    filing: dict
+    previous: ReportedQuarter
 
 
 def closer(point, mix):
@@ -43,22 +48,47 @@ def closer(point, mix):
     return "At most " + view.exact_usd(Decimal(ceil(cents) - 1) / 100)
 
 
-def compare(profile, rows, draft, context, state, saves):
+def _prior_quarter(model, draft, key, year, saves, context):
+    """Do not require a previous personal forecast to establish the DCF benchmark."""
+    source = quarter_sources({key: saves[0]}, {key: saves})[key]
+    prior = comparable_year_ago(context["issuers"][key], draft, source, model.inventory, context["now"])
+    if not prior:
+        return
+    q = prior.period
+    anchor = original_period_filing(model.inventory, q.end)
+    fact = q.facts.get("revenue")
+    if (not anchor or anchor["form"] != "10-Q" or anchor["accession"] != q.accession
+            or anchor["source_url"] != q.source_url or _utc_timestamp(anchor["accepted_at"]) != prior.accepted_at
+            or prior.identity != key or prior.accepted_at >= _utc_timestamp(model.filing["accepted_at"])
+            or not fact or fact.definition != model.annual.facts["revenue"].definition
+            or fact.definition[1] != draft.basis or prior.figures.get(draft.basis) != Decimal(str(fact.value))):
+        return
+    start, used = _iso_date(model.annual.start), Decimal(0)
+    if year:
+        match = matched_sales(context, {key: saves}, {key: year}, {key[0]: model}).get(key)
+        if not match:
+            return
+        last = match[1].pairs[-1].prior
+        if prior.accepted_at <= last.accepted_at:
+            return
+        start, used = _iso_date(last.period.end) + timedelta(days=1), match[1].previous
+    if start == _iso_date(q.start) and used + prior.figures[draft.basis] <= year_one(model)[0]:
+        return prior
+
+
+def compare(profile, rows, draft, context, state, saves, *, at_lock=False):
     key = draft.ticker, draft.sec_cik
     earlier = [e for e in rows if (e.ticker, e.sec_cik) == key and e.basis == draft.basis
                and _same_year_interval(e, draft)]
-    if len(earlier) != 1 or key in context["incomplete"] or Decimal(draft.usd) < 0 or not saves:
+    if ((len(earlier) != 1 and not at_lock) or key in context["incomplete"] or Decimal(draft.usd) < 0
+            or not saves or key not in context["issuers"]):
         return
-    model, _ = verified_dcf(key, saves, context, state, profile.revision)
+    through = _utc_timestamp(draft.saved_at) - timedelta(microseconds=1) if at_lock else None
+    model, _ = verified_dcf(key, saves, context, state, profile.revision, saved_through=through)
     if not model or _utc_timestamp(model.saved) >= _utc_timestamp(draft.saved_at):
         return
-    scores, _ = completed_scores(key, earlier, saves, context, state, profile.revision)
-    if len(scores) != 1:
-        return
-    prior = scores[0]
     base, target, _ = year_one(model)
-    if (prior.closing.filing != model.filing or prior.closing.actual != base or min(base, target, prior.actual) <= 0
-            or prior.report.period.facts["revenue"].definition != model.annual.facts["revenue"].definition):
+    if min(base, target) <= 0:
         return
     try:
         year = _interim(model, key, saves, context)
@@ -68,15 +98,26 @@ def compare(profile, rows, draft, context, state, saves):
     anchor = reports[-1].period.end if reports else model.annual.end
     index = len(reports)
     days = (anniversary(_iso_date(model.annual.end), 1) - _iso_date(draft.end)).days
-    if (index >= 3 or prior.closing.reports[index] != prior.report
+    if (index >= 3
             or _iso_date(anchor) + timedelta(days=1) != _iso_date(draft.start)
             or not 71 * (3-index) <= days <= 106 * (3-index)
             or any(q.accepted_at >= _utc_timestamp(draft.saved_at) for q in reports)):
         return
-    mix = Fraction(target) * Fraction(prior.actual) / Fraction(base)
+    previous = _prior_quarter(model, draft, key, year, saves, context)
+    if not previous or previous.figures[draft.basis] <= 0:
+        return
+    mix = Fraction(target) * Fraction(previous.figures[draft.basis]) / Fraction(base)
     if year and Fraction(year.filed) + mix > target:
         return
-    return Comparison(prior, model.saved, model.snapshot_sha256, target, mix, tuple(reports))
+    prior = None
+    if len(earlier) == 1:
+        scores, _ = completed_scores(key, earlier, saves, context, state, profile.revision)
+        if (len(scores) == 1 and scores[0].closing.filing == model.filing and scores[0].closing.actual == base
+                and scores[0].closing.reports[index] == scores[0].report == previous):
+            prior = scores[0]
+    if prior or at_lock:
+        return Comparison(prior, model.saved, model.snapshot_sha256, target, mix, tuple(reports),
+                          model.filing, previous)
 
 
 def preview(st, profile, rows, draft, context):

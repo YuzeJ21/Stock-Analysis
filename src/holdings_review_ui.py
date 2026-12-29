@@ -867,7 +867,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                          today=today, profile_key=profile_key, coverage=coverage,
                                          bands=settings[1] if settings else None, checks=checks)
                 if profile.confirmed and not profile.unmatched and history and st.checkbox(
-                        "Were my quarterly estimates closer than my DCF implied?", key="hp-sales-benchmark"):
+                        "Compare open and reported quarterly estimates with my DCF", key="hp-sales-benchmark"):
                     from src.holdings_estimate_benchmark import render as compare_locks
                     context = dict(issuers=index, checks=checks, inventories=inventories, coverage=coverage,
                                    incomplete=incomplete, now=now)

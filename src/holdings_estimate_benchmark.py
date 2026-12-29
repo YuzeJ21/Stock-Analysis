@@ -165,8 +165,13 @@ def render(st, profile, root, history, context, *, summaries=None):
         st.caption("Check the private forecast record before comparing locked estimates.")
         return
     scores, summary = {}, []
-    completed = st.radio("Sales model year", ("Current", "Latest completed 10-K"), horizontal=True,
-                         key="hp-benchmark-year") != "Current"
+    selection = st.radio("Sales model year", ("Current", "Latest completed 10-K", "Open forecasts"),
+                         horizontal=True, key="hp-benchmark-year")
+    if selection == "Open forecasts":
+        from src.holdings_open_benchmark import render as open_forecasts
+        open_forecasts(st, profile, root, context, history, entries, summaries)
+        return
+    completed = selection == "Latest completed 10-K"
     if completed:
         st.caption("Recheck the last completed fiscal year against its preceding 10-K and the sales repeated in "
                    "the closing 10-K. Later models stop before fiscal year end. Both years need all three original "
