@@ -13,10 +13,10 @@ from test_holdings_completed_forecasts import _context, _filing, _reports, _rese
 from test_holdings_filing_revisions import _revised, KEY, PERIOD, revisions, window
 
 
-def _follow_up(monkeypatch, values):
+def _follow_up(monkeypatch, values, *, now=None):
     data, _ = _revised(monkeypatch)
     profile, context, history, entries, _ = data
-    now = datetime(2026, 11 if len(values) == 2 else 8, 5, 18, tzinfo=timezone.utc)
+    now = now or datetime(2026, 11 if len(values) == 2 else 8, 5, 18, tzinfo=timezone.utc)
     for module in (test_online_research_tools, test_reported_earnings):
         monkeypatch.setattr(module, "NOW", now)
 

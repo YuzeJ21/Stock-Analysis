@@ -81,11 +81,14 @@ def discover(profile, entries, versions, context, state):
 
 
 def render(st, target, profile, root, versions, context, summaries):
+    from src.holdings_daily_revisions import Recheck, render as recheck
     st.button("Return to Valuation", key="hp-exit-reporting", on_click=st.session_state.pop,
               args=("hp-reporting-review", None))
     try:
         entries, _ = forecasts.expectations(root)
         locks = closed_locks(profile, entries, context["now"])
+        if isinstance(target, Recheck):
+            return recheck(st, target, profile, locks, versions, context)
         results = readings(profile, locks, target.period, context, versions, st.session_state)
         valid = profile.confirmed and not profile.unmatched and _cue(profile, target.period, results) == target
     except (ValueError, OSError, RecursionError):

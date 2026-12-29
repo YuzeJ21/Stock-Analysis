@@ -94,8 +94,8 @@ def _exposures(st, sets, values, measured, filed, cases):
                "comparable follow-up stay unscored.")
 
 
-def render(st, cases, filed, sets, values, token):
-    if not st.checkbox(OPEN, key=token+"-later"):
+def render(st, cases, filed, sets, values, token, *, direct=False):
+    if not direct and not st.checkbox(OPEN, key=token+"-later"):
         return
     measured = {k: trial for k, case in cases.items() if (trial := follow(case, filed[k]))}
     if not measured:
@@ -116,6 +116,16 @@ def render(st, cases, filed, sets, values, token):
     key = st.selectbox("Check the follow-up filings", tuple(measured), format_func=lambda k: k[0], key=token+"-later-name")
     trial = measured[key]
     scope = _scope(token, key, trial)
+    if direct:
+        case, item = cases[key], filed[key]
+        st.text(f"DCF before filing {case.before.saved} · Sales target {_money(case.prior.target)}\n"
+                f"10-Q accepted {item.stamp.isoformat()} · Filed {_money(item.result.actual)} · "
+                f"First revised target {_money(year_one(case.after)[1])}", width="stretch")
+        with st.container(horizontal=True):
+            st.link_button("Annual base · "+case.prior.filing["period_end"], case.prior.filing["source_url"],
+                           key=scope+"-base")
+            for q in (item.result.prior, *case.locked.earlier_reports, item.result.report):
+                st.link_button("Original · "+q.period.end, q.period.source_url, key=scope+"-direct-"+q.period.end)
     st.text(f"{key[0]} · First revision {cases[key].after.saved}\n"
             f"Remaining sales · Last year {_money(trial.previous)} · Hold mix {_money(trial.mix)} · "
             f"Hold lock {_money(trial.lock)} · Revised {_money(trial.updated)}", width="stretch")
