@@ -8,12 +8,15 @@ from src.company_sec_online_preview import _utc_timestamp
 from src.holdings_business_history import _scope
 from src.holdings_estimate_benchmark import _amount, _pp
 from src.holdings_forecast_offsets import _money
+from src.holdings_profit_followup import series
 from src.holdings_shared_theses import ask_about_results
 
 TITLE = "What if the same margin change applied to both companies?"
 SELECT = "Review a shared sales surprise with opposite profit results"
 ASK = "Compare these four filed observations on this Mac"
 BUTTON = "Ask this Mac about the different profit results"
+TREND = "Which company improved its margin more, and did that change?"
+WAIT = "The next quarter needs comparable sales and operating profit for both companies before the comparison can continue."
 
 
 def _side(first, second):
@@ -53,6 +56,64 @@ def matches(groups, filed, cases):
             x, y = cases[left], cases[right]
             if sales(x)*sales(y) == 1 and result(x, change(x))*result(y, change(y)) == -1:
                 yield number, left, right
+
+
+def aligned(first, second):
+    """Keep only uninterrupted paired reports that followed both preceding disclosures."""
+    if first.entry.basis != second.entry.basis or first.report.identity == second.report.identity:
+        return
+    through = None
+    for a, b in zip(series(first), series(second)):
+        dates = a.current.accepted_at, b.current.accepted_at
+        if (a.prior.period.duration != b.prior.period.duration or a.current.period.duration != b.current.period.duration
+                or through and min(dates) <= through):
+            return
+        yield a, b
+        through = max(dates)
+
+
+def compared(opening, gap):
+    if not gap:
+        return "Tied"
+    if not opening:
+        return "Separated after tie"
+    if gap*opening < 0:
+        return "Reversed"
+    if gap == opening:
+        return "Unchanged gap"
+    return "Narrowed" if abs(gap) < abs(opening) else "Widened"
+
+
+def follow(st, first, second, scope):
+    pairs = tuple(aligned(first, second))
+    if len(pairs) < 2:
+        st.caption(WAIT)
+        return
+    x, y = first.entry.ticker, second.entry.ticker
+    rows = []
+    for i, (a, b) in enumerate(pairs):
+        gap = change(a)-change(b)
+        if not i:
+            opening = gap
+        leader = x if gap > 0 else y if gap < 0 else "Tie"
+        rows.append((a.current.period.end, _pp(100*change(a)), _pp(100*change(b)), _pp(100*gap),
+                     leader, compared(opening, gap) if i else "Opening"))
+    columns = ("Quarter end", x+" Δ", y+" Δ", x+" minus "+y, "Higher Δ", "Vs opening")
+    st.html(view._wrap(view._table(TREND, columns, rows)))
+    st.caption("Δ is the year-over-year change in operating margin. The higher change can be a smaller decline. "
+               "Each gap uses unrounded figures and compares with the opening quarter. Later rows test persistence "
+               "within the same model year. They do not score new forecasts or establish why margins changed.")
+    if len(pairs)-1 < max(len(first.following), len(second.following)):
+        st.caption(WAIT)
+    with st.expander("Trace later margin changes to the paired filings"):
+        for pair in pairs[1:]:
+            for item in pair:
+                for report, sales_usd, income in ((item.prior, item.base, item.earlier),
+                                                  (item.current, item.sales, item.income)):
+                    label = f"{report.identity[0]} · {report.period.start} to {report.period.end}"
+                    st.text(f"{label} · Sales {_money(sales_usd)} · Operating income {_money(income)} · "
+                            f"Accepted {report.accepted_at.date()} UTC", width="stretch")
+                    st.link_button(label+" · Filed 10-Q", report.period.source_url, key=_scope(scope, label))
 
 
 def render(st, groups, filed, cases, token):
@@ -95,6 +156,7 @@ def render(st, groups, filed, cases, token):
         for tag, (day, text, source) in observations.items():
             st.text(f"{tag} · Accepted {day} UTC · {text}", width="stretch")
             st.link_button(labels[tag]+" · Original filing", source, key=scope+"-source-"+tag)
+    follow(st, filed[left].result, filed[right].result, scope)
     if not st.checkbox(ASK, key=scope+"-ask"):
         return
     st.caption(f"First company · {left[0]}. Second company · {right[0]}. Only the editable explanations and "
