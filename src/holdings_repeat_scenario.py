@@ -117,7 +117,7 @@ def render(st, profile, history, outcomes, context, *, root=None, summaries=None
     if set(context["issuers"]) != {p.identity for p in profile.positions}:
         st.caption("Confirm this set of holdings before replaying prior errors.")
         return
-    cases, results, rows = {}, {}, []
+    cases, results, rows, interim_years = {}, {}, [], {}
     for key in context["issuers"]:
         name = key[0]
         item = outcomes.get(name)
@@ -135,6 +135,8 @@ def render(st, profile, history, outcomes, context, *, root=None, summaries=None
             st.caption(f"{name} · {exc}")
             continue
         results[name], cases[name] = result, case
+        if interim:
+            interim_years[key] = interim
         rows.append((name, item.current["period_end"], view.pct(result.error_pp, unit=" pp"),
                      view.money(result.target), view.money(result.revised), *(view.pct(x) for x in result.effects())))
     if not rows:
@@ -154,6 +156,9 @@ def render(st, profile, history, outcomes, context, *, root=None, summaries=None
     name = st.selectbox("Trace the repeated sales error", list(results), key="hp-repeat-trace")
     if name not in results:
         return
+    if interim_years and st.checkbox("Which sales path do the new filings support?", key="hp-repeat-filings"):
+        from src.holdings_repeat_evidence import render as inspect
+        inspect(st, profile, root, context, history, interim_years, cases, results, outcomes, name)
     row, case, item = results[name], cases[name], outcomes[name]
     st.text(f"{name} · Model saved {item.saved} · Base {view.exact_usd(item.progress.prior_usd)} · "
             f"Expected {view.exact_usd(row.previous)} · Reported {view.exact_usd(item.progress.current_usd)}\n"

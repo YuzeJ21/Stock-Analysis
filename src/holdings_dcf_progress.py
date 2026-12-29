@@ -127,21 +127,25 @@ def year_one(case):
     return base, target, rates
 
 
+def progress_for_year(case, year):
+    inputs = case.inputs
+    base, target, rates = year_one(case)
+    return Progress(case.saved, case.filing, case.annual.start, base, year, target, rates, inputs["fcf_margin"],
+                    inputs["wacc"], inputs["terminal_growth"], case.model["enterprise_value"])
+
+
 def progress(company, saves, context, state, revision):
     case, issue = verified_dcf(company.key, saves, context, state, revision)
     if not case:
         return None, issue
-    annual, inputs, model = case.annual, case.inputs, case.model
     try:
         try:
-            year = filed_sales(company, annual, context["now"].date())
+            year = filed_sales(company, case.annual, context["now"].date())
         except ValueError as exc:
             return None, str(exc)
         if not _matching_quarters(year, case.inventory):
             return None, "Verify all direct quarters through the latest 10-Q."
-        base, target, rates = year_one(case)
-        return Progress(case.saved, case.filing, annual.start, base, year, target, rates, inputs["fcf_margin"], inputs["wacc"],
-                        inputs["terminal_growth"], model["enterprise_value"]), ""
+        return progress_for_year(case, year), ""
     except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError, RecursionError):
         return None, "Could not reconcile the annual model with the quarterly evidence."
 

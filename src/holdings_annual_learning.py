@@ -127,11 +127,7 @@ def detail(st, issuer, item, series, root, now, revision, saves, inventory):
         _challenge(st, issuer, item, series, root, now, token)
 
 
-def _challenge(st, issuer, item, series, root, now, token):
-    from src.holdings_dcf_challenge import _observations
-    from src.holdings_shared_theses import ask_about_results
-
-    selected = st.selectbox("Use reasoning from before this model", [r.saved for r in series], key=token+"-model")
+def recall(st, issuer, selected, root, now, token):
     drafts = "", ""
     if root and st.checkbox("Recall the thesis available at that save", key=_scope(token, selected, "recall")):
         from src.company_research_notes import CompanyNotesScope, load_company_notes
@@ -153,6 +149,15 @@ def _challenge(st, issuer, item, series, root, now, token):
             drafts = tuple(t if len(t) <= 400 else "" for t in source)
         else:
             st.caption("No verified thesis available before this save. Supply two explanations to compare.")
+    return drafts
+
+
+def _challenge(st, issuer, item, series, root, now, token):
+    from src.holdings_dcf_challenge import _observations
+    from src.holdings_shared_theses import ask_about_results
+
+    selected = st.selectbox("Use reasoning from before this model", [r.saved for r in series], key=token+"-model")
+    drafts = recall(st, issuer, selected, root, now, token)
     observations = _observations(item)
     for code, (day, line, _) in observations.items():
         st.text(f"{code} · Filed evidence · {day} · {line}", width="stretch")
