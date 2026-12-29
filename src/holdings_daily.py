@@ -142,6 +142,7 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
     note_cues = ()
     capital_updates = ()
     quiet_results = ()
+    reporting_windows = ()
     sales_conflicts = ()
     if confirmed and profile and not profile.unmatched and project_root and portfolio_context:
         from src.holdings_portfolio_tests import due_tests
@@ -182,7 +183,13 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
                     reasons[cue.key].append("Recheck capital assumptions on the updated DCF")
         if model_history and locks:
             from src.holdings_daily_repeat import discover as unflagged
+            from src.holdings_daily_window import discover as staggered
             from src.holdings_sales_conflicts import daily_conflicts
+            reporting_windows = staggered(profile, locks, model_history, portfolio_context, st.session_state)
+            for cue in reporting_windows:
+                for key in reasons:
+                    if key[0] in cue.pending:
+                        reasons[key].append("Other sales results available · Check pending 10-Q")
             try:
                 quiet_results = unflagged(profile, project_root, model_history, portfolio_context, st.session_state, locks)
             except (OSError, ValueError, RecursionError):
@@ -434,6 +441,7 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         questions.extend(item.reading() for item in note_cues)
         questions.extend(item.reading() for item in capital_updates)
         questions.extend(item.reading() for item in quiet_results)
+        questions.extend(item.reading() for item in reporting_windows)
         questions.extend(item.reading(profile.revision) for item in priority_reports)
         if render_session(st, project_root, profile, questions, values=values, as_of=result["as_of"],
                           reports=reports, comparisons=comparisons, context=portfolio_context):
@@ -453,7 +461,7 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
     for cue in sales_conflicts:
         st.button(cue.label, key=cue.evidence+"-open", on_click=st.session_state.update,
                   args=(cue.route(profile.revision),))
-    for cue in (*pair_gaps, *pair_followups, *note_cues, *capital_updates, *quiet_results):
+    for cue in (*pair_gaps, *pair_followups, *note_cues, *capital_updates, *quiet_results, *reporting_windows):
         st.button(cue.title, key=cue.receipt+"-open", on_click=st.session_state.update, args=(cue.route,))
     for item in overlaps:
         st.button(item.title, key=item.receipt+"-open", on_click=st.session_state.update,

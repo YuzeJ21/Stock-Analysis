@@ -118,6 +118,12 @@ def render(st, profile, root, context, history, entries, summaries):
     period = st.selectbox("Closed fiscal window", windows, format_func=lambda d: " to ".join(d),
                           key="hp-reporting-window")
     results = readings(profile, locks, period, context, history, st.session_state)
+    show(st, profile, root, context, locks, summaries, period, results)
+
+
+def show(st, profile, root, context, locks, summaries, period, results):
+    keys = tuple(p.identity for p in profile.positions)
+    now = context["now"]
     portfolio = dict.fromkeys(keys)
     unknown = classify(portfolio, results)["Unscored"]
     rows = []
