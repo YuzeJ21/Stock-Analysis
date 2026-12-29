@@ -119,6 +119,9 @@ def render(st, root, profile, context, history, matches, cases, results):
     except (ValueError, OSError, RecursionError):
         st.caption("Check private forecasts and recorded guidance before testing review rules.")
         return
+    if estimates and st.checkbox("Which weaker results actually went unflagged?", key="hp-repeat-observed"):
+        from src.holdings_repeat_observed import render as observed
+        observed(st, matches, results, estimates, outlooks, profile.revision)
     checks, rows = {}, []
     for key, (case, pace) in matches.items():
         name = key[0]
