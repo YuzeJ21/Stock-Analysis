@@ -1,0 +1,131 @@
+"""Recall a matched forecast before repeating a judgment against the new annual sales model."""
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
+from math import ceil, floor
+
+from src import holdings_review as view
+from src.company_operating_metrics import _same_year_interval
+from src.company_sec_online_preview import _iso_date, _utc_timestamp
+from src.holdings_business_history import _scope
+from src.holdings_completed_forecasts import completed_scores
+from src.holdings_dcf_progress import verified_dcf, year_one
+from src.holdings_estimate_benchmark import Score
+from src.holdings_forecast_offsets import _money, replay
+from src.holdings_fundamentals import latest_snapshot
+from src.holdings_hurdle_store import anniversary
+from src.holdings_hypothesis_ui import _monitor_revision
+from src.holdings_repeat_scenario import _interim
+from src.online_research_context_store import MAX_SNAPSHOTS_PER_SCOPE, list_research_contexts
+from src.personal_refresh_store import monitor_cache_revision
+
+TITLE = "Am I making the same call against the sales model?"
+
+
+@dataclass(frozen=True)
+class Comparison:
+    prior: Score
+    saved: str
+    snapshot: str
+    target: Decimal
+    mix: Fraction
+    filed: tuple
+
+
+def closer(point, mix):
+    """The strict side of the midpoint on a whole-cent grid. Keep repeating shares exact."""
+    if point == mix:
+        return "Always tied"
+    cents = (Fraction(point) + Fraction(mix)) * 50
+    if point > mix:
+        return "At least " + view.exact_usd(Decimal(floor(cents) + 1) / 100)
+    return "At most " + view.exact_usd(Decimal(ceil(cents) - 1) / 100)
+
+
+def compare(profile, rows, draft, context, state, saves):
+    key = draft.ticker, draft.sec_cik
+    earlier = [e for e in rows if (e.ticker, e.sec_cik) == key and e.basis == draft.basis
+               and _same_year_interval(e, draft)]
+    if len(earlier) != 1 or key in context["incomplete"] or Decimal(draft.usd) < 0 or not saves:
+        return
+    model, _ = verified_dcf(key, saves, context, state, profile.revision)
+    if not model or _utc_timestamp(model.saved) >= _utc_timestamp(draft.saved_at):
+        return
+    scores, _ = completed_scores(key, earlier, saves, context, state, profile.revision)
+    if len(scores) != 1:
+        return
+    prior = scores[0]
+    base, target, _ = year_one(model)
+    if (prior.closing.filing != model.filing or prior.closing.actual != base or min(base, target, prior.actual) <= 0
+            or prior.report.period.facts["revenue"].definition != model.annual.facts["revenue"].definition):
+        return
+    try:
+        year = _interim(model, key, saves, context)
+    except ValueError:
+        return
+    reports = year.reports if year else ()
+    anchor = reports[-1].period.end if reports else model.annual.end
+    index = len(reports)
+    days = (anniversary(_iso_date(model.annual.end), 1) - _iso_date(draft.end)).days
+    if (index >= 3 or prior.closing.reports[index] != prior.report
+            or _iso_date(anchor) + timedelta(days=1) != _iso_date(draft.start)
+            or not 71 * (3-index) <= days <= 106 * (3-index)
+            or any(q.accepted_at >= _utc_timestamp(draft.saved_at) for q in reports)):
+        return
+    mix = Fraction(target) * Fraction(prior.actual) / Fraction(base)
+    if year and Fraction(year.filed) + mix > target:
+        return
+    return Comparison(prior, model.saved, model.snapshot_sha256, target, mix, tuple(reports))
+
+
+def preview(st, profile, rows, draft, context):
+    source = context["snapshots"].get((draft.ticker, draft.sec_cik))
+    if not source:
+        return ()
+    saves = (latest_snapshot(source), *getattr(source, "retained", ()))
+    result = compare(profile, rows, draft, context, st.session_state, saves)
+    if not result:
+        return ()
+    prior = result.prior
+    token = _scope(result)
+    point = Fraction(draft.usd)
+    old = Fraction(prior.entry.usd)
+    lines = [(prior.entry.end, _money(old), _money(prior.original), _money(old-prior.original, True),
+              "Filed " + _money(prior.actual)),
+             (draft.end, _money(point), _money(result.mix), _money(point-result.mix, True),
+              closer(point, result.mix))]
+    fields = ("Quarter end", "My estimate", "Model mix", "My difference", "Prior result or sales to beat model")
+    st.html(view._wrap(view._table(TITLE, fields, lines)))
+    repeated = (point-result.mix) * (old-prior.original) > 0
+    direction = "Both estimates are above the model. " if point > result.mix else "Both estimates are below the model. "
+    saved = prior.gain(prior.original)
+    st.caption((direction if repeated else "") + "Last year’s quarterly error saved against the model was "
+               + _money(saved, True) + ". The new threshold excludes ties and uses whole cents. "
+               "Each model uses its own preceding year’s quarterly sales share.")
+    try:
+        model, mine, *_ = replay((prior,))
+    except ValueError:
+        st.caption("The earlier model cannot support a full-year replay.")
+    else:
+        if saved <= 0 and mine.annual < model.annual:
+            st.caption("Last year the annual replay looked better only because errors cancelled. "
+                       "What evidence supports the difference in this draft?")
+    with st.expander("Check the two models and original reports"):
+        st.text(f"Earlier model · {prior.saved} · Annual target {_money(prior.closing.target)}\n"
+                f"Current model · {result.saved} · Annual target {_money(result.target)}", width="stretch")
+        for filing in (prior.filing, prior.closing.filing):
+            st.link_button("Model base 10-K · "+filing["period_end"], filing["source_url"], key=token+filing["period_end"])
+        for q in (prior.prior, prior.report, *result.filed):
+            st.link_button("Original 10-Q · "+q.period.end, q.period.source_url, key=token+q.period.end)
+    return profile.revision, _monitor_revision(st), token
+
+
+def still_matches(root, fd, profile, rows, draft, context, now, state, receipt):
+    version, monitor, token = receipt
+    if (not context or state is None or profile.revision != version or monitor_cache_revision(fd, "local") != monitor):
+        return False
+    saves = list_research_contexts(profile_key="local", ticker=draft.ticker, sec_cik=draft.sec_cik,
+                                   project_root=root, limit=MAX_SNAPSHOTS_PER_SCOPE)
+    result = compare(profile, rows, draft, dict(context, now=now), state, saves)
+    return bool(result and _scope(result) == token)

@@ -375,6 +375,7 @@ class _GuidancePreview:
     first_range: tuple = ()
     pair_warning: tuple = ()
     sales_warning: tuple = ()
+    model_history: tuple = ()
 
 
 def _current_inventory(key, inventory, cutoff, *, coverage=None, checks=None):
@@ -459,6 +460,15 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
                     or (measure_ref and not guidance_receipt.operating)):
                 raise _GuidanceChanged(_BAD)
             revenue, operating = guidance_receipt.revenue, guidance_receipt.operating
+            if guidance_receipt.model_history:
+                from src.holdings_draft_benchmark import still_matches as same_model
+                try:
+                    valid = same_model(root, fd, sheet, rows, row, rule_context, now, repeat_state,
+                                       guidance_receipt.model_history)
+                except (ValueError, OSError, RecursionError, KeyError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+                if not valid:
+                    raise _ReplayChanged(_BAD)
             if guidance_receipt.sales_warning:
                 from src.holdings_repeat_draft import still_matches as same_sales
                 try:
@@ -2620,6 +2630,10 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             if replay:
                 render_error_replay(st, preview, replay)
             revenue, guidance = render_draft_guidance(st, project_root, preview, history=history, firsts=firsts)
+            model_history = ()
+            if rule_context and inventory and active and basis not in _INCOME:
+                from src.holdings_draft_benchmark import preview as preview_model
+                model_history = preview_model(st, profile, active, preview, rule_context)
             sales_warning = ()
             if rule_context and inventory and preview.low_usd and basis not in _INCOME:
                 from src.holdings_repeat_draft import preview as preview_sales
@@ -2633,11 +2647,12 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             stored = st.session_state.get("personal-sec-filings:local") if earlier else None
             monitor = stored[2][1] if stored and len(stored) == 3 and stored[2] else None
             # An ordinary draft can show a different comparison even when the source itself is unchanged.
-            compared = bool(prior or previous or guidance or margins or replay or history or prediction_ranges
+            compared = bool(prior or previous or guidance or margins or replay or history or prediction_ranges or model_history
                             or prior_measures or analogies or thesis_warning or first_range or pair_warning or sales_warning)
             st.session_state[preview_key] = scope, _GuidancePreview(
                 revenue, operating, _test_signature(preview, compared=compared), earlier, monitor, margins,
                 replay, baseline, prior, compared=compared, previous_quarter=previous, challenge=challenge,
                 calibration=calibration, calibrated=calibrate, prediction_ranges=prediction_ranges,
                 prior_measures=prior_measures, analogies=analogies, thesis_warning=thesis_warning,
-                first_range=first_range, pair_warning=pair_warning, sales_warning=sales_warning)
+                first_range=first_range, pair_warning=pair_warning, sales_warning=sales_warning,
+                model_history=model_history)
