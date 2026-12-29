@@ -325,7 +325,7 @@ def render_business_review(st, issuers, profile, root, now, *, checks, inventori
     if st.checkbox("How much operating cash went to investment?", key=_scope("interim", profile.revision)):
         from src.holdings_interim_cash import render as interim_cash
         interim_cash(st, profile, companies, context,
-                     review_sources if len(journal_rows) > len(companies) else None)
+                     review_sources if len(journal_rows) > len(companies) else None, selected=selected)
         return
     if st.checkbox("Compare annual cash and reinvestment", key=_scope("reinvestment", profile.revision)):
         from src.holdings_reinvestment import render_reinvestment

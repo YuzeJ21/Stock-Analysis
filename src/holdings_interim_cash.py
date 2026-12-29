@@ -136,7 +136,7 @@ def _bridge(st, results):
                    "Check investment timing and working capital before assuming the change will persist.")
 
 
-def render(st, profile, companies, context, review_sources=None):
+def render(st, profile, companies, context, review_sources=None, *, selected=None):
     results = {k: review(c, context["snapshots"].get(k), context["inventories"].get(k), context["now"])
                if k not in context["incomplete"] else (None, None) for k, c in companies.items()}
     st.caption("Each company’s latest checked 10-Q · Cumulative figures cover the dates shown, which can "
@@ -157,6 +157,9 @@ def render(st, profile, companies, context, review_sources=None):
         return
     _bridge(st, results)
     token = _scope("interim-cash", profile.revision, results)
+    if selected in results:
+        from src.holdings_interim_growth import render as growth
+        growth(st, profile, context, results, selected, token)
     limit = st.number_input("Review PP&E above this share of operating cash (%)", min_value=0, max_value=1000,
                             value=100, step=5, key=token+"-limit")
     groups = {name: [] for name in ("Above limit", "At or below", "Nonpositive operating cash", "Unknown")}
