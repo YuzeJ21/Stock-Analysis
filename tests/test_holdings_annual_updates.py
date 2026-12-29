@@ -25,8 +25,8 @@ def _fixture(sales_pair, monkeypatch):
     monkeypatch.setattr(updates.forecasts, "expectations", lambda _: (entries, None))
     item = SimpleNamespace(old=dict(period_end="2025-12-31"), current=dict(period_end="2026-12-31"),
                            progress=SimpleNamespace(current_usd=Decimal(159), definition=("us-gaap", "Revenues")))
-    a = Estimate(old.saved, 0, 0, Decimal(150))
-    b = Estimate(latest.saved, .1, .088, Decimal("163.20"))
+    a = Estimate(old.saved, 0, 0, Decimal(150), Decimal(".2"))
+    b = Estimate(latest.saved, .1, .088, Decimal("163.20"), Decimal(".2"))
     now = datetime(2027, 2, 10, tzinfo=timezone.utc)
     return (context["issuers"][company.key], item, a, b, saves, latest.inventory, now, entries), reports
 

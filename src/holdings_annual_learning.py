@@ -17,6 +17,7 @@ class Estimate:
     requested: float
     applied: float
     amount: Decimal
+    margin: Decimal
 
 
 def trajectory(candidates, annual, outcome, checked):
@@ -44,7 +45,8 @@ def trajectory(candidates, annual, outcome, checked):
                 ctx.prec = 64
                 amount = outcome.progress.prior_usd * (1+Decimal(str(item.growth[0])))
                 rows.append(Estimate(item.saved, item.requested, item.growth[0],
-                                     amount.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)))
+                                     amount.quantize(Decimal(".01"), rounding=ROUND_HALF_UP),
+                                     Decimal(str(item.margin))))
     except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError, RecursionError):
         return ()
     return tuple(rows) if rows[-1].saved == outcome.saved else ()
@@ -76,7 +78,7 @@ def summary(st, revisions, outcomes):
         rows.append((ticker, item.current["period_end"], count, view.money(series[0].amount),
                      view.money(series[-1].amount), label, view.pct(points, unit=" pp"), closest))
     st.caption("Earliest and last retained models use the same original 10-K and were saved before the next fiscal "
-               "year’s last date. Only applied year-one sales are tested. Hypothetical cases may represent different "
+               "year’s last date. This table tests applied year-one sales. Hypothetical cases may represent different "
                "scenarios. Their order alone cannot establish that you revised your beliefs.")
     missing = sorted(name for name, series in revisions.items() if not series)
     if missing:
@@ -115,6 +117,9 @@ def detail(st, issuer, item, series, root, now, revision, saves, inventory):
     st.html(view._wrap(view._table("Alternatives on the same reported year",
                                   ("Method", "Projected sales", "Absolute error"), values)))
     token = _scope(issuer.ticker, issuer.sec_cik, series, item, revision)
+    if st.checkbox("Did the sales revision also improve my cash forecast?", key=token+"-cash"):
+        from src.holdings_annual_cash import render
+        render(st, issuer.ticker, item, series, token)
     if root and st.checkbox("Did the revision beat updating just the filed quarters?", key=token+"-updates"):
         from src.holdings_annual_updates import render
         render(st, issuer, item, series, root, now, saves, inventory, token)

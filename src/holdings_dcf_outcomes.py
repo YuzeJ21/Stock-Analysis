@@ -1,11 +1,12 @@
 """Compare the first projected sales year in a saved DCF with a subsequent original 10-K."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isclose, isfinite
 
 from src import holdings_review as view
 from src.company_operating_metrics import _same_year_interval
 from src.company_sec_online_preview import _iso_date, _utc_timestamp
 from src.holding_disclosures import original_period_filing
+from src.holdings_annual_cash import CashBasis, cash_basis
 from src.holdings_dashboard import FILING_MAX_AGE
 from src.holdings_drivers import checked_annual_drivers
 from src.holdings_fundamentals import conflicting_facts
@@ -40,6 +41,7 @@ class Outcome:
     carry: Path
     required: float | None
     rejoin: Path | None
+    cash: CashBasis | None = None
 
     @property
     def base(self):
@@ -172,6 +174,8 @@ def review(issuer, saves, inventory, check, status, now, *, state=None, revision
         if revisions is not None:
             from src.holdings_annual_learning import trajectory
             revisions[issuer.ticker] = trajectory(candidates, first["annual"], outcome, checked)
+            if revisions[issuer.ticker]:
+                outcome = replace(outcome, cash=cash_basis(latest["annual"], inspected, saves, checked, now))
         return outcome, ""
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError, RecursionError):
         return None, "Could not verify the original assumptions and comparable annual sales."
