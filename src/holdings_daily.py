@@ -116,7 +116,7 @@ def _quarter_priority(review, target, higher_growth_close=None):
 def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, inbox, confirmed, now, result_targets,
                  assumptions=(), thesis_targets=None, rising=None, can_compare=False, profile=None, project_root=None,
                  follow_up_forecast=None, portfolio_context=None, agenda_dates=None, searches=None, comparisons=None,
-                 locks=None, shared=(), model_history=None, gap_inputs=None, note_inputs=None):
+                 locks=None, shared=(), model_history=None, gap_inputs=None, note_inputs=None, priority_inputs=None):
     if result["historical"] or result.get("history_unverified") or not _private_evidence_available():
         return
     positions = {(r["ticker"], r["sec_cik"]): r for r in result["positions"]}
@@ -134,6 +134,7 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
     partial = []
     signals = []
     priorities_due = []
+    priority_reports = ()
     followed = ()
     overlaps = []
     pair_gaps = ()
@@ -193,7 +194,17 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
                 if identity in reasons:
                     reasons[identity].append("Followed business question changed")
         try:
-            priorities_due = due_priorities(project_root, profile, portfolio_context["issuers"], now)
+            upcoming_reviews = []
+            priorities_due = due_priorities(project_root, profile, portfolio_context["issuers"], now,
+                                            upcoming=upcoming_reviews)
+            if upcoming_reviews and priority_inputs:
+                from src.holdings_priority_filings import discover as early_reports
+                stored = st.session_state.get("personal-sec-filings:local")
+                priority_reports = early_reports(upcoming_reviews, portfolio_context, stored[1] if stored else (),
+                                                 *priority_inputs)
+                for cue in priority_reports:
+                    if cue.pair[1] in reasons:
+                        reasons[cue.pair[1]].append(cue.title)
         except (OSError, ValueError, RecursionError):
             gaps.append("Research priority history unavailable")
         try:
@@ -413,6 +424,7 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         questions.extend(item.reading() for item in pair_followups)
         questions.extend(item.reading() for item in note_cues)
         questions.extend(item.reading() for item in capital_updates)
+        questions.extend(item.reading(profile.revision) for item in priority_reports)
         if render_session(st, project_root, profile, questions, values=values, as_of=result["as_of"],
                           reports=reports, comparisons=comparisons, context=portfolio_context):
             return
@@ -461,6 +473,9 @@ def render_daily(st, result, *, alerts, calendar, reports, followups, coverage, 
         st.button(f"Review {identity[0]} portfolio test · {day} ET", key=f"hp-portfolio-due-{ref}-{identity[1]}",
                   on_click=st.session_state.update, args=({"hp-section": "Business review",
                       "hp-portfolio-focus": (profile.revision, ref, identity)},))
+    for cue in priority_reports:
+        st.button(cue.title, key="hp-priority-reports-"+cue.saved, on_click=st.session_state.update,
+                  args=(cue.route(profile.revision),))
     for day, pair, stamp in priorities_due:
         st.button(f"Revisit {pair[0][0]} vs {pair[1][0]} research priority · {day} ET",
                   key=f"hp-priority-due-{stamp}", on_click=st.session_state.update,

@@ -146,7 +146,7 @@ def render_priority(st, root, profile, key, candidate, watchlist, checks, now, p
         st.warning("Private research decisions unavailable. The candidate review is still available.")
         return
     if focus:
-        _, pair, stamp = focus
+        _, pair, stamp = focus[:3]
         latest = next((r for r in reversed(history) if r.pair == pair), None)
         if not latest or latest.saved_at != stamp or pair[0] != key or pair[1] not in incumbents:
             st.warning("This comparison changed. Reopen Daily research.")
@@ -166,11 +166,17 @@ def render_priority(st, root, profile, key, candidate, watchlist, checks, now, p
     except (ValueError, TypeError, AttributeError):
         current, issue = None, "Check the source links and values for both companies."
     prior = [r for r in history if r.pair == pair]
+    reports = focus[3] if focus and len(focus) > 3 else None
+    if reports and not reports.matches(current):
+        st.warning("The expected filing pair is unavailable or changed. Verify the latest statements in Financials.")
+        return
     prefix = _scope(scope, holding, revision)
     snapshots = []
     if prior:
         from src.holdings_priority_history import render as render_history
         _history(st, prior[-1], current)
+        if reports and reports.interim:
+            st.session_state[prefix+"-interim"] = True
         if (prior[-1].candidate.form == "10-K" and current and current[0].form == "10-Q"
                 and st.checkbox("Check interim evidence for this annual priority", key=prefix+"-interim")):
             from src.holdings_priority_interim import render as interim

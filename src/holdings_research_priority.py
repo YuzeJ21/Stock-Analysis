@@ -222,11 +222,13 @@ def eligible(pair, profile, tracked):
                     for p in profile.positions))
 
 
-def due_priorities(root, profile, tracked, now):
+def due_priorities(root, profile, tracked, now, *, upcoming=None):
     rows, _ = load_priorities(root, now)
-    current = {r.pair: r for r in rows}
-    return sorted((r.due, pair, r.saved_at) for pair, r in current.items()
-                  if r.due <= _market_day(now).isoformat() and eligible(pair, profile, tracked))
+    current = {r.pair: r for r in rows if eligible(r.pair, profile, tracked)}
+    today = _market_day(now).isoformat()
+    if upcoming is not None:
+        upcoming.extend(r for r in current.values() if r.due > today)
+    return sorted((r.due, pair, r.saved_at) for pair, r in current.items() if r.due <= today)
 
 
 def comparison_issue(previous, current):

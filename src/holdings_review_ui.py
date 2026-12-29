@@ -763,7 +763,7 @@ def render_holdings(st, rows, updates, checks, *, profile_key, project_root):
                                  portfolio_context=evidence, agenda_dates=agenda_dates, searches=searches, locks=estimates,
                                  comparisons=comparisons, shared=tuple(findings(shared, profile.revision)),
                                  model_history=versions, gap_inputs=(benchmarks, current_notes),
-                                 note_inputs=(current_notes, research),
+                                 note_inputs=(current_notes, research), priority_inputs=(rows, updates),
                                  confirmed=profile.confirmed, now=now, result_targets=targets,
                                  rising=rising, can_compare=bool(versions) and not profile.unmatched,
                                  thesis_targets={k: t for k, t in thesis_targets.items() if k not in incomplete},
