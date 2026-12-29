@@ -87,7 +87,7 @@ def completed_scores(key, entries, saves, context, state, revision, *, paths=Non
             closing = ClosedYear(outcome.current, model.amount, progress.current_usd, tuple(reports))
             item = sales_mix(entry, model.saved, outcome.old, old, q, progress.prior_usd, model.amount,
                              revision=(series[-1].amount, series[-1].saved), closing=closing)
-            rows.append(replace(item, following=pairs[index+1:]))
+            rows.append(replace(item, following=pairs[index+1:], preceding=pairs[:index]))
         if rows and paths is not None:
             paths[key] = (series, progress.prior_usd)
         return tuple(rows), "" if rows else "No matching sales lock after a verified model and before the 10-Q."

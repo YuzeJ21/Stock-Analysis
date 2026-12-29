@@ -172,6 +172,8 @@ def render(st, profile, root, context, results, sets, values, token, history, *,
     token = token+"-"+key[0]
     decision(st, root, item, token)
     profit.detail(st, item.result, cases.get(key), token)
+    from src.holdings_profit_hurdle import reported
+    reported(st, item.result, token)
     from src.holdings_profit_followup import render as follow_profit
     follow_profit(st, item.result, token)
     row, model = item.result, item.operating

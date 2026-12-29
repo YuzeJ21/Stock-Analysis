@@ -43,6 +43,7 @@ class Score:
     revised_at: str
     closing: ClosedYear | None = None
     following: tuple[tuple[forecasts.ReportedQuarter, forecasts.ReportedQuarter], ...] = ()
+    preceding: tuple[tuple[forecasts.ReportedQuarter, forecasts.ReportedQuarter], ...] = ()
 
     def gain(self, reference):
         return abs(reference - Fraction(self.actual)) - abs(Fraction(self.entry.usd) - Fraction(self.actual))
@@ -126,7 +127,9 @@ def _company(key, entries, saves, context, state, revision, *, operating=None):
                         from src.holdings_filing_impact import basis
                         operating[entry.end] = basis(row, model, case.year, pace)
                     later = zip(case.year.reports[i+1:], pace.pairs[i+1:], strict=True)
-                    yield replace(row, following=tuple((p.prior, report) for report, p in later))
+                    earlier = zip(case.year.reports[:i], pace.pairs[:i], strict=True)
+                    yield replace(row, following=tuple((p.prior, report) for report, p in later),
+                                  preceding=tuple((p.prior, report) for report, p in earlier))
 
 
 def _pp(value):
@@ -233,6 +236,8 @@ def render(st, profile, root, history, context, *, summaries=None):
         linked(st, profile, root, context, summaries, tuple(scores.values()), token)
     label = st.selectbox("Trace a quarterly forecast comparison", tuple(scores), key=token+"-trace")
     _detail(st, scores[label], _scope(token, label))
+    from src.holdings_profit_hurdle import reported
+    reported(st, scores[label], _scope(token, label, "profit-hurdle"))
     from src.holdings_profit_followup import render as follow_profit
     follow_profit(st, scores[label], _scope(token, label, "profit"))
     if scores[label].closing:

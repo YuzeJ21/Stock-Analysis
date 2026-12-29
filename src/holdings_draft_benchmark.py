@@ -162,6 +162,8 @@ def preview(st, profile, rows, draft, context, guidance=None):
     token = _scope(result)
     from src.holdings_draft_sales_plan import render as sales_plan
     sales_plan(st, draft, result, guidance, token)
+    from src.holdings_profit_hurdle import preview as profit_hurdle
+    profit_hurdle(st, draft, result, token)
     if not prior:
         return profile.revision, _monitor_revision(st), token
     point = Fraction(draft.usd)

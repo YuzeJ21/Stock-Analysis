@@ -88,6 +88,8 @@ def _trace(st, calls, token, focus):
         st.text("Alternative · "+entry.alternative, width="stretch")
     if entry.review_when:
         st.caption(f"Review {entry.review_when.lower()} {_money(entry.review_usd)}. Equality stays quiet.")
+    from src.holdings_profit_hurdle import preview as profit_hurdle
+    profit_hurdle(st, entry, case, _scope(token, name), locked=True)
     if case.prior:
         row = case.prior
         st.text(f"Year-ago model {row.saved} · Estimate locked {row.entry.saved_at}\n"
