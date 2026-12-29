@@ -123,7 +123,7 @@ def _company(key, entries, saves, context, state, revision, *, operating=None):
                 if row:
                     if operating is not None:
                         from src.holdings_filing_impact import basis
-                        operating[entry.end] = basis(row, model, case.year)
+                        operating[entry.end] = basis(row, model, case.year, pace)
                     yield row
 
 

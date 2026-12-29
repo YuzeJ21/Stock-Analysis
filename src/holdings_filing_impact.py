@@ -1,5 +1,5 @@
 """Separate observed closes around a 10-Q from a change to one sales assumption in the frozen DCF."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from fractions import Fraction
 
@@ -33,6 +33,7 @@ class Basis:
     earlier_sales: Fraction
     earlier_reports: tuple
     next_acceptance: datetime | None
+    matched: tuple = ()
 
     @property
     def temporary(self):
@@ -48,7 +49,7 @@ class Basis:
         return self.temporary + share * (self.lasting - self.temporary)
 
 
-def basis(score, model, year):
+def basis(score, model, year, pace):
     """Reproduce the rounded first-year target and the exact, unrounded quarterly share at lock."""
     try:
         if (model.saved != score.saved
@@ -60,7 +61,7 @@ def basis(score, model, year):
         result = sales_case(score, model, before, tuple(earlier),
                             year.reports[index+1].accepted_at if index+1 < len(year.reports) else None)
         if result and result.surprise == Fraction(score.actual) - score.original:
-            return result
+            return replace(result, matched=tuple(zip(year.reports, pace.pairs, strict=True)))
     except (KeyError, ValueError, ArithmeticError, TypeError, AttributeError, IndexError):
         return
 

@@ -49,14 +49,17 @@ class Learning:
 
     @property
     def verdict(self):
-        gains = self.gain(self.mix), self.gain(self.lock)
-        if min(gains) > 0:
-            return "Improved against both"
-        if max(gains) < 0:
-            return "Worse against both"
-        if not any(gains):
-            return "Tied against both"
-        return "Depends on baseline"
+        return verdict(self.gain(self.mix), self.gain(self.lock))
+
+
+def verdict(mix, lock):
+    if min(mix, lock) > 0:
+        return "Improved against both"
+    if max(mix, lock) < 0:
+        return "Worse against both"
+    if not mix and not lock:
+        return "Tied against both"
+    return "Depends on baseline"
 
 
 def assess(score, path, saves, context):

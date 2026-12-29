@@ -145,6 +145,9 @@ def render(st, profile, root, context, filed, history, token, sets, values):
     if len(verified) >= 2:
         from src.holdings_revision_exposure import render as exposure
         exposure(st, verified, filed, sets, values, scope)
+    if any(case.locked.next_acceptance for case in verified.values()):
+        from src.holdings_revision_evidence import render as subsequent
+        subsequent(st, verified, filed, sets, values, scope)
     key = st.selectbox("Trace the model revision", tuple(verified), format_func=lambda k: k[0], key=scope+"-trace")
     case, item = verified[key], filed[key]
     prior = case.prior
