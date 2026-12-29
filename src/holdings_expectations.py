@@ -374,6 +374,7 @@ class _GuidancePreview:
     thesis_warning: tuple = ()
     first_range: tuple = ()
     pair_warning: tuple = ()
+    sales_warning: tuple = ()
 
 
 def _current_inventory(key, inventory, cutoff, *, coverage=None, checks=None):
@@ -409,7 +410,8 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
           low_usd="", high_usd="", lesson_ref="", lesson_change="", before_lesson_usd="", snapshot=None, inventory=None,
           review_when="", review_usd="", review_by="", guidance_receipt=None, measure_ref="", measure_rule="",
           history=(), lesson_context=None, kpi_context=None, filing_context=None, judgment=None,
-          filing_review_ref="", filing_change="", before_review_usd="", rule_context=None, range_confidence=""):
+          filing_review_ref="", filing_change="", before_review_usd="", rule_context=None, range_confidence="",
+          repeat_state=None):
     if not positions_enabled("local") or key not in identities:
         raise ValueError(_BAD)
     with _list_directory(root) as fd:
@@ -457,6 +459,15 @@ def _save(root, identities, revision, key, start, end, basis, usd, *, reason="",
                     or (measure_ref and not guidance_receipt.operating)):
                 raise _GuidanceChanged(_BAD)
             revenue, operating = guidance_receipt.revenue, guidance_receipt.operating
+            if guidance_receipt.sales_warning:
+                from src.holdings_repeat_draft import still_matches as same_sales
+                try:
+                    valid = same_sales(root, fd, sheet, row, rule_context, now, repeat_state,
+                                       guidance_receipt.sales_warning)
+                except (ValueError, OSError, RecursionError, KeyError) as exc:
+                    raise _ReplayChanged(_BAD) from exc
+                if not valid:
+                    raise _ReplayChanged(_BAD)
             if guidance_receipt.pair_warning:
                 from src.holdings_pair_draft import still_matches as same_pair
                 try:
@@ -2544,7 +2555,7 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
                               guidance_receipt=receipt, history=history, lesson_context=lesson_context,
                               kpi_context=kpi_context, filing_context=filing_review[1] if filing_review else None,
                               judgment=judgment, rule_context=rule_context, range_confidence=chance,
-                              **measure, **test, **filing)
+                              repeat_state=st.session_state, **measure, **test, **filing)
                         st.session_state["hp-expectation-saved"] = ids
                         st.session_state.pop(preview_key, None)
                         st.rerun()
@@ -2609,6 +2620,10 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             if replay:
                 render_error_replay(st, preview, replay)
             revenue, guidance = render_draft_guidance(st, project_root, preview, history=history, firsts=firsts)
+            sales_warning = ()
+            if rule_context and inventory and preview.low_usd and basis not in _INCOME:
+                from src.holdings_repeat_draft import preview as preview_sales
+                sales_warning = preview_sales(st, profile, preview, guidance, rule_context)
             render_review_examples(st, preview, guidance)
             operating = render_preview(st, project_root, preview) if confirmed else None
             earlier = baseline = ""
@@ -2619,10 +2634,10 @@ def render_expectations(st, issuers, snapshots, *, today, inventories, profile_k
             monitor = stored[2][1] if stored and len(stored) == 3 and stored[2] else None
             # An ordinary draft can show a different comparison even when the source itself is unchanged.
             compared = bool(prior or previous or guidance or margins or replay or history or prediction_ranges
-                            or prior_measures or analogies or thesis_warning or first_range or pair_warning)
+                            or prior_measures or analogies or thesis_warning or first_range or pair_warning or sales_warning)
             st.session_state[preview_key] = scope, _GuidancePreview(
                 revenue, operating, _test_signature(preview, compared=compared), earlier, monitor, margins,
                 replay, baseline, prior, compared=compared, previous_quarter=previous, challenge=challenge,
                 calibration=calibration, calibrated=calibrate, prediction_ranges=prediction_ranges,
                 prior_measures=prior_measures, analogies=analogies, thesis_warning=thesis_warning,
-                first_range=first_range, pair_warning=pair_warning)
+                first_range=first_range, pair_warning=pair_warning, sales_warning=sales_warning)

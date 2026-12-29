@@ -54,38 +54,51 @@ def _eligible(profile, context, versions, entries):
             continue
         candidates = [e for e in locks if e.end == latest["period_end"]]
         if len(candidates) == 1:
-            yield key, candidates[0], checked
+            yield key, candidates[0]
+
+
+def before_lock(profile, key, lock, saves, context, state):
+    """Choose the available model before considering the direction of the earlier sales error."""
+    if (not profile.confirmed or profile.unmatched or key not in context["issuers"] or key in context["incomplete"]
+            or len(saves) < 2 or key != (lock.ticker, lock.sec_cik)):
+        return
+    through = _utc_timestamp(lock.saved_at) - timedelta(microseconds=1)
+    case, _ = verified_dcf(key, saves, context, state, profile.revision, saved_through=through)
+    if not case:
+        return
+    item, _ = review(context["issuers"][key], saves, case.inventory, context["checks"][key], context["coverage"][key],
+                     context["now"], state=state, revision=profile.revision)
+    if not item:
+        return
+    try:
+        year = _interim(case, key, saves, context)
+        if not year:
+            return
+        result = replay(item, case, year)
+    except ValueError:
+        return
+    if result.revised >= result.target:
+        return
+    matched = matched_sales(context, {key: saves}, {key: year}, {key[0]: case}).get(key)
+    if matched:
+        return case, item, result, matched
 
 
 def _reviews(profile, root, versions, context, state, entries, *, only=None):
     outlooks = None
-    for key, lock, checked in _eligible(profile, context, versions, entries):
+    for key, lock in _eligible(profile, context, versions, entries):
         if only and key != only:
             continue
         if outlooks is None:
             outlooks, _ = guidance.saved_guidance(root)
         if not any(g.identity == key and g.end == lock.end and g.basis == lock.basis for g in outlooks):
             continue
-        saves = versions[key]
-        through = _utc_timestamp(lock.saved_at) - timedelta(microseconds=1)
-        case, _ = verified_dcf(key, saves, context, state, profile.revision, saved_through=through)
-        if not case:
+        prior = before_lock(profile, key, lock, versions[key], context, state)
+        if not prior:
             continue
-        item, _ = review(context["issuers"][key], saves, checked, context["checks"][key], context["coverage"][key],
-                         context["now"], state=state, revision=profile.revision)
-        if not item:
-            continue
-        try:
-            year = _interim(case, key, saves, context)
-            if not year or len(year.reports) < 2 or year.reports[-1].period.end != lock.end:
-                continue
-            result = replay(item, case, year)
-        except ValueError:
-            continue
-        if result.revised >= result.target:
-            continue
-        matched = matched_sales(context, versions, {key: year}, {key[0]: case}).get(key)
-        if not matched:
+        case, item, result, matched = prior
+        year = matched[0].year
+        if len(year.reports) < 2 or year.reports[-1].period.end != lock.end:
             continue
         observed = evaluate(*matched, result.revised, len(year.reports)-1, entries, outlooks)
         if (not observed or observed.test.entry != lock
