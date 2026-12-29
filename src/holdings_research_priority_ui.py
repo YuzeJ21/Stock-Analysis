@@ -171,6 +171,10 @@ def render_priority(st, root, profile, key, candidate, watchlist, checks, now, p
     if prior:
         from src.holdings_priority_history import render as render_history
         _history(st, prior[-1], current)
+        if (prior[-1].candidate.form == "10-K" and current and current[0].form == "10-Q"
+                and st.checkbox("Check interim evidence for this annual priority", key=prefix+"-interim")):
+            from src.holdings_priority_interim import render as interim
+            interim(st, prior[-1], records, tuple(watchlist[k][0] for k in pair), checks, profile, now, prefix)
         render_history(st, prior, current, records, tuple(watchlist[k][0] for k in pair),
                        checks, profile, now, prefix)
         _recall_origin(st, root, prior, now, prefix)

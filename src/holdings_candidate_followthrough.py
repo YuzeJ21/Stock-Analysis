@@ -15,12 +15,17 @@ def subsequent(left, right, business, item):
     if (not left or len(left) != len(right) or business.windows != item.windows
             or business.sales.definition != item.progress.definition):
         return ()
-    _, base_start, base_end = item.windows[-1]
+    accepted = max(business.accepted[-1], _utc_timestamp(item.current["accepted_at"]))
+    expected = REVENUE_LABELS.get(business.sales.definition[1], "Revenue")
+    return aligned_quarters(left, right, *item.windows[-1][1:], expected, accepted)
+
+
+def aligned_quarters(left, right, base_start, base_end, expected, accepted):
+    if not left or len(left) != len(right):
+        return ()
     start = _iso_date(base_end) + timedelta(days=1)
     prior = _iso_date(base_start)
-    accepted = max(business.accepted[-1], _utc_timestamp(item.current["accepted_at"]))
     previous = (accepted, accepted)
-    expected = REVENUE_LABELS.get(business.sales.definition[1], "Revenue")
     pairs = []
     for a, b in zip(reversed(left), reversed(right), strict=True):
         dates = _utc_timestamp(a.accepted), _utc_timestamp(b.accepted)
